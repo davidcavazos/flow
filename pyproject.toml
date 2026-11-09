@@ -15,10 +15,16 @@ dependencies = [
     "mlx-lm",
     "mlx-kquant",
     "gguf",
+    "jinja2",
+    "tokenizers",
+    "psutil",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["llama-cpp-python", "pytest"]
+
+[project.scripts]
+flow = "flow.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["flow*"]
