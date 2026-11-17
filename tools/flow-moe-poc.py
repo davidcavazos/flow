@@ -86,8 +86,9 @@ class ExpertStore:
     ``tensors`` maps each streamed GGUF tensor to ``(codec, logical_dims,
     bytes_per_expert)``; the arena it gets is ``(slots, out, bytes_per_row)``, which
     is why the per-expert range and the arena slot have to agree (asserted). Slots
-    come from the budget split evenly across the tensors, so a bigger budget means
-    more residency, not bigger arenas.
+    come from the budget split evenly across the tensors and capped at each tensor's
+    table (``allocate``), so a bigger budget means more residency, not bigger arenas,
+    and a budget past the corpus allocates the corpus.
 
     The arena is what the kernels reference, so the resident set *is* the arena and
     the engine's expert ids come back remapped to slots. The budget is the whole
@@ -97,7 +98,7 @@ class ExpertStore:
     """
 
     def __init__(self, path, tensors, budget, top_k, slots=0, min_slots=16,
-                 nocache=False, lanes=4):
+                 nocache=False, lanes=4, layer_resolve=True):
         self.tensors = tensors
         self.fd = os.open(str(path), os.O_RDONLY)
         self.ranges = tensor_offsets(path)
@@ -111,16 +112,22 @@ class ExpertStore:
             fcntl_mod.fcntl(self.fd, F_RDAHEAD, 0)
         self.lanes = max(1, int(lanes))
         self.pool = ThreadPoolExecutor(max_workers=self.lanes) if self.lanes > 1 else None
+        # a layer's three projections route the same experts, so one resolve can fill all
+        # three arenas and read every miss in one batch (see slots_for); the flag is the
+        # A/B -- off, each projection resolves and reads for itself
+        self.layer_resolve = bool(layer_resolve)
+        self.group = {n: [n] + [m for m in tensors if m.split(".")[1] == n.split(".")[1]
+                                and m != n] for n in tensors}
         # an arena has to hold more than one call's routed set, or there is nothing to
         # evict that the current call is not about to use
         self.min_slots = max(int(min_slots), 2 * top_k)
-        self.share = budget / len(tensors)
+        self.slots = self.allocate(budget, slots)
         self.arenas = {}
         self.hot, self.free = {}, {}
         self.hit = self.miss = self.bytes_read = 0
         self.read_s = self.resolves = 0
         for name, (codec, dims, per) in tensors.items():
-            n = slots or max(min_slots, int(self.share // per))
+            n = self.slots[name]
             shape = [n, dims[1], bytes_per_row(codec, dims[2])]
             assert n * shape[1] * shape[2] == n * per, name
             arr, view = kq.arena_alloc(shape, 1)
@@ -138,6 +145,32 @@ class ExpertStore:
                 self.hot[name] = OrderedDict((e, e) for e in range(dims[0]))
                 self.free[name] = list(range(dims[0], n))
 
+    def allocate(self, budget, slots=0):
+        """Arena slots per tensor: an even byte split, capped at the tensor's own table
+        -- a tensor cannot hold more resident experts than it has experts, so an arena
+        bigger than the table is memory the cache cannot use, and a budget past the size
+        of the whole expert corpus should cost the corpus, not the budget. The bytes the
+        caps free go back to the tensors that can still use them, so a budget the size
+        of the corpus fills every arena exactly (the ceiling the budget cannot beat).
+        ``--slots`` pins the count, still capped at the table.
+        """
+        room = {n: d[0] for n, (_, d, _) in self.tensors.items()}
+        if slots:
+            return {n: min(r, int(slots)) for n, r in room.items()}
+        live, left, out = set(self.tensors), float(budget), {}
+        while live:
+            share = left / len(live)
+            capped = [n for n in live if share >= room[n] * self.tensors[n][2]]
+            if not capped:
+                for n in live:
+                    out[n] = max(self.min_slots, int(share // self.tensors[n][2]))
+                break
+            for n in capped:
+                left -= room[n] * self.tensors[n][2]
+                out[n] = room[n]
+                live.discard(n)
+        return out
+
     def wire(self, name):
         """The arena array the gather kernels read, and its writable twin."""
         return self.arenas[name]
@@ -146,18 +179,40 @@ class ExpertStore:
         """Expert ids -> arena slots, in the order asked. Whole-call, so eviction can
         skip what this call is about to use, and distinct, because a call routes to the
         same hot expert from several rows all the time -- resolving it once is the
-        difference between one read and fifteen."""
+        difference between one read and fifteen.
+
+        A layer's three projections route the same experts (measured: identical id lists
+        92.5% of the time), so one resolve fills all three arenas and reads every miss in
+        one batch -- the queue depth the lanes want, 10.7 jobs per batch instead of 3.4,
+        measured +31% at 2 GB and +32% at 1 GB. The call that pays for it is the one that was
+        going to wait anyway; the other two find their arena warm and read nothing. Off
+        (--no-layer-resolve), each projection resolves and reads for itself.
+        """
         self.resolves += 1
-        hot, free = self.hot[name], self.free[name]
-        hits = 0
-        jobs = []
         want = list(dict.fromkeys(int(e) for e in ids))
+        group = self.group[name] if self.layer_resolve else [name]
+        if len(want) > min(self.slots[n] for n in group):
+            # a set sized for this arena (an in_fits fit is) can overflow a sibling's
+            # smaller one, so batch only what every arena in the group can hold
+            group = [name]
+        jobs = []
+        for n in group:
+            jobs += self.reserve(n, want)
+        self.read_many(jobs)        # the call's misses, several lanes deep
+        hot = self.hot[name]
+        return [hot[int(e)] for e in ids]
+
+    def reserve(self, name, want):
+        """One tensor's LRU pass over a call's distinct experts: the hits move to the
+        end of the LRU, the misses get a slot and come back as read jobs."""
+        hot, free = self.hot[name], self.free[name]
+        jobs = []
         assert len(want) <= len(hot) + len(free), \
             f"{name}: {len(want)} distinct experts in a {len(hot) + len(free)}-slot arena"
         for e in want:
             if e in hot:
                 hot.move_to_end(e)                      # the Zipf head should stay put
-                hits += 1
+                self.hit += 1
                 continue
             if free:
                 slot = free.pop(0)
@@ -169,9 +224,7 @@ class ExpertStore:
             jobs.append((name, e, slot))
             hot[e] = slot                               # insert at the LRU's end
             self.miss += 1
-        self.hit += hits
-        self.read_many(jobs)        # the call's misses, several lanes deep
-        return [hot[int(e)] for e in ids]
+        return jobs
 
     def read_many(self, jobs):
         """A call's misses, read concurrently. Lanes are the only queue depth there is
@@ -333,7 +386,8 @@ def build(path, engine, template, ns):
                                        info[1] // logical_dims(shapes, n)[0])
                                    for n, info in streamed.items()},
                             ns.cache_mb * 1_000_000, int(pyval(cfg["num_experts_per_tok"])),
-                            ns.slots, ns.min_slots, ns.nocache, ns.lanes)
+                            ns.slots, ns.min_slots, ns.nocache, ns.lanes,
+                            ns.layer_resolve)
         if ns.wire and not store.wire_residency():
             print("warn: the residency set is unavailable (macOS 15+)", file=sys.stderr)
 
@@ -400,7 +454,8 @@ def metrics(size, load_s, run_, loader, ns):
             ("resident:", f"{poc.human_bytes(loader['stream_bytes'])} in {loader['loaded']}"
                           f" tensors, {loader['modules'] - loader['streamed']} kquant modules"),
             ("streamed:", f"{poc.human_bytes(streamed_bytes(store))} in {loader['streamed']}"
-                          f" arenas at {slots_line(store)} slots, LRU, reads "
+                          f" arenas at {slots_line(store)} slots, LRU"
+                          f"{'/layer' if store.layer_resolve else '/projection'}, reads "
                           f"{'F_NOCACHE' if store.nocache else 'page cache'}"
                           f"{', wired' if ns.wire else ''}" if store else
                           "nothing -- everything resident, no store")]
@@ -481,7 +536,13 @@ def main(argv=None):
                     help="load everything resident -- no store, no host sync")
     ap.add_argument("--lanes", type=int, default=8,
                     help="concurrent readers (threads are the only queue depth here); "
-                         "measured 1.3 GB/s at 1 lane, 4.8 at 4, 4.2 at 8")
+                         "measured 1.3 GB/s at 1 lane, 4.8 at 4, 4.2 at 8 -- cold, that "
+                         "is: warm, lanes 1/4/8/16 are within noise at a 1 GB budget")
+    ap.add_argument("--no-layer-resolve", dest="layer_resolve", action="store_false",
+                    default=True,
+                    help="resolve each projection on its own (the shipped shape) instead "
+                         "of resolving a layer once and reading all three projections' "
+                         "misses in one batch; the A/B, worth +31 pct at 2 GB and +32 pct at 1 GB")
     ap.add_argument("--nocache", action="store_true",
                     help="read misses through fcntl F_NOCACHE (48) + no readahead: the "
                          "arena is the cache, not the page cache")
