@@ -15,7 +15,6 @@ dependencies = [
     "mlx-lm",
     "mlx-vlm",
     "mlx-kquant",
-    "vllm-mlx",
     "gguf",
     "jinja2",
     "tokenizers",
@@ -23,7 +22,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["llama-cpp-python", "pytest"]
+dev = [
+    "llama-cpp-python",
+    "vllm-mlx",
+    "pytest"
+]
 
 [project.scripts]
 flow = "flow.cli:main"
