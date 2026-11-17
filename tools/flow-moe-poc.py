@@ -40,6 +40,7 @@ convention), so shas do not match ``tools/reference-poc.py``'s by design.
 """
 
 import argparse
+import fcntl as fcntl_mod
 import hashlib
 import importlib.util
 import os
@@ -47,6 +48,7 @@ import shutil
 import sys
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import mlx.core as mx
@@ -60,7 +62,10 @@ from mlx_kquant.nn import KQuantSwitchLinear, install_kquant_modules
 
 from flow.gguf import logical_dims, pyval, tensor_offsets
 
-F_NOCACHE = 0x0080            # <sys/fcntl.h>; python's os has no Darwin O_NOCACHE
+# macOS's real cache knobs, from <sys/fcntl.h>: they are fcntl *commands*, not open
+# flags (the BSD O_NOCACHE 0x0080 that open() takes is legacy and does nothing here --
+# measured). Both are per-fd, so one fd serves every lane.
+F_RDAHEAD, F_NOCACHE = 45, 48
 
 
 def load_seam():
@@ -92,11 +97,20 @@ class ExpertStore:
     """
 
     def __init__(self, path, tensors, budget, top_k, slots=0, min_slots=16,
-                 nocache=False):
+                 nocache=False, lanes=4):
         self.tensors = tensors
-        self.fd = os.open(str(path), os.O_RDONLY | (F_NOCACHE if nocache else 0))
+        self.fd = os.open(str(path), os.O_RDONLY)
         self.ranges = tensor_offsets(path)
         self.nocache = nocache
+        if nocache:
+            # the arena is the cache, so the file bytes do not need a second home; and
+            # the access is random, so the kernel's sequential guess is wrong. Measured
+            # on the 35B's expert ranges: +45% and +33% at one lane, and they stop
+            # mattering once the reads run several lanes deep.
+            fcntl_mod.fcntl(self.fd, F_NOCACHE, 1)
+            fcntl_mod.fcntl(self.fd, F_RDAHEAD, 0)
+        self.lanes = max(1, int(lanes))
+        self.pool = ThreadPoolExecutor(max_workers=self.lanes) if self.lanes > 1 else None
         # an arena has to hold more than one call's routed set, or there is nothing to
         # evict that the current call is not about to use
         self.min_slots = max(int(min_slots), 2 * top_k)
@@ -136,6 +150,7 @@ class ExpertStore:
         self.resolves += 1
         hot, free = self.hot[name], self.free[name]
         hits = 0
+        jobs = []
         want = list(dict.fromkeys(int(e) for e in ids))
         assert len(want) <= len(hot) + len(free), \
             f"{name}: {len(want)} distinct experts in a {len(hot) + len(free)}-slot arena"
@@ -151,11 +166,27 @@ class ExpertStore:
                 assert victim is not None, \
                     f"{name}: nothing to evict that this call wants"
                 slot = hot.pop(victim)                  # the victim's slot is the room
-            self.read(name, e, slot)
+            jobs.append((name, e, slot))
             hot[e] = slot                               # insert at the LRU's end
             self.miss += 1
         self.hit += hits
+        self.read_many(jobs)        # the call's misses, several lanes deep
         return [hot[int(e)] for e in ids]
+
+    def read_many(self, jobs):
+        """A call's misses, read concurrently. Lanes are the only queue depth there is
+        (macOS has no io_uring; pread releases the GIL, so threads are the lanes) -- and
+        they are the biggest lever on this path: 1.3 GB/s at one lane, 4.8 at four, 4.2
+        at eight. The reads still have to *finish* before the leaf enqueues its kernel,
+        so the pool is joined here, inside the call, on the host round-trip the leaf
+        already pays for."""
+        if not jobs:
+            return
+        if self.pool is None or len(jobs) == 1:
+            for job in jobs:
+                self.read(*job)
+            return
+        list(self.pool.map(lambda job: self.read(*job), jobs))
 
     def read(self, name, expert, slot):
         """One expert's byte range, off the file, into the slot that holds it. The
@@ -302,7 +333,7 @@ def build(path, engine, template, ns):
                                        info[1] // logical_dims(shapes, n)[0])
                                    for n, info in streamed.items()},
                             ns.cache_mb * 1_000_000, int(pyval(cfg["num_experts_per_tok"])),
-                            ns.slots, ns.min_slots, ns.nocache)
+                            ns.slots, ns.min_slots, ns.nocache, ns.lanes)
         if ns.wire and not store.wire_residency():
             print("warn: the residency set is unavailable (macOS 15+)", file=sys.stderr)
 
@@ -426,7 +457,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="tools/flow-moe-poc.py")
     ap.add_argument("model", help="the GGUF (a directory checkpoint has no seam here)")
     ap.add_argument("prompt", help="the prompt, or the user message")
-    ap.add_argument("--engine", choices=("vllm-mlx", "mlx-vlm"), default="vllm-mlx")
+    ap.add_argument("--engine", choices=("vllm-mlx", "mlx-vlm"), default="mlx-vlm")
     ap.add_argument("-c", "--ctx-size", type=int, default=4096)
     ap.add_argument("--max-tokens", type=int, default=None, help="default unlimited")
     ap.add_argument("--temp", type=float, default=0.8)
@@ -438,7 +469,7 @@ def main(argv=None):
                     help="auto (from the model), off (raw prompt), or a template path")
     ap.add_argument("--guard", type=int, default=5_000,
                     help="RSS ceiling in MB; shouts on stderr, never kills")
-    ap.add_argument("--cache-mb", type=int, default=768,
+    ap.add_argument("--cache-mb", type=int, default=1024,
                     help="byte budget for the expert arenas, split across the tensors")
     ap.add_argument("--slots", type=int, default=0,
                     help="arena slots per streamed tensor (default: from the budget)")
@@ -448,8 +479,12 @@ def main(argv=None):
                     help="which GGUF tensor names stream (default: the routed experts)")
     ap.add_argument("--no-stream", action="store_true",
                     help="load everything resident -- no store, no host sync")
+    ap.add_argument("--lanes", type=int, default=8,
+                    help="concurrent readers (threads are the only queue depth here); "
+                         "measured 1.3 GB/s at 1 lane, 4.8 at 4, 4.2 at 8")
     ap.add_argument("--nocache", action="store_true",
-                    help="read misses F_NOCACHE: the arena is the cache, not the page cache")
+                    help="read misses through fcntl F_NOCACHE (48) + no readahead: the "
+                         "arena is the cache, not the page cache")
     ap.add_argument("--wire", action="store_true",
                     help="put the arenas in Metal's residency set (macOS 15+)")
     ns = ap.parse_args(list(argv) if argv is not None else None)
