@@ -24,6 +24,7 @@ The GGUF conventions the seam has to undo, all of them the converter's:
   A_log      stored -exp(A_log) -> log(-x)
   conv1d     [C,K]              -> (C,K,1), mlx's layout
   v-side     stored tiled       -> unpermute to grouped (a no-op at r == 1)
+  gate rows  stored flat       -> (1, n): the shared-expert gate is a 1-output Linear
   prefix     mlx-lm ``model.`` / mlx-vlm ``language_model.model.``
 
 Sampling is the engine's own ``make_sampler`` on the CLI's parameters, so the
@@ -82,6 +83,16 @@ SUFFIX = {
     ".ssm_beta.weight": ".linear_attn.in_proj_b.weight",
     ".ssm_a": ".linear_attn.A_log",
     ".ssm_dt.bias": ".linear_attn.dt_bias",
+    # the MoE block: the router gate, the stacked routed experts, and the shared
+    # expert (resident, per the plan -- it is on every token)
+    ".ffn_gate_inp.weight": ".mlp.gate.weight",
+    ".ffn_gate_inp_shexp.weight": ".mlp.shared_expert_gate.weight",
+    ".ffn_gate_exps.weight": ".mlp.switch_mlp.gate_proj.weight",
+    ".ffn_up_exps.weight": ".mlp.switch_mlp.up_proj.weight",
+    ".ffn_down_exps.weight": ".mlp.switch_mlp.down_proj.weight",
+    ".ffn_gate_shexp.weight": ".mlp.shared_expert.gate_proj.weight",
+    ".ffn_up_shexp.weight": ".mlp.shared_expert.up_proj.weight",
+    ".ffn_down_shexp.weight": ".mlp.shared_expert.down_proj.weight",
 }
 PLAIN = {"token_embd.weight": "model.embed_tokens.weight",
          "output_norm.weight": "model.norm.weight",
@@ -145,6 +156,12 @@ def config_from_gguf(meta, shapes):
             qkv = logical_dims(shapes, "blk.0.attn_qkv.weight")[0]
             kdim = (qkv - inner) // 2
             cfg["linear_key_head_dim"] = kdim // cfg["linear_num_key_heads"]
+    if (experts := g("expert_count")) is not None:
+        cfg["num_experts"] = int(pyval(experts))
+        cfg["num_experts_per_tok"] = int(pyval(g("expert_used_count")))
+        cfg["moe_intermediate_size"] = int(pyval(g("expert_feed_forward_length")))
+        cfg["shared_expert_intermediate_size"] = int(
+            pyval(g("expert_shared_feed_forward_length")))
     if (interval := g("full_attention_interval")) is not None:
         cfg["full_attention_interval"] = interval
     # a checkpoint can carry a multi-token-prediction block as its last block; the
@@ -217,6 +234,19 @@ def unpermute(t, k, r, head_dim, axis):
     return mx.take(t, idx, axis=axis)
 
 
+def path_for(name, prefix=""):
+    """The engine's module path a GGUF name maps to, or ``None`` when the name map
+    does not cover it. ``prefix`` is the engine's own root: mlx-lm's plain text
+    model wants ``""``, mlx-vlm and mlx-lm's ``qwen3_5_moe`` want
+    ``"language_model."``."""
+    key = "." + name.split(".", 2)[2] if name.startswith("blk.") else "." + name
+    if key not in SUFFIX and name not in PLAIN:
+        return None
+    base = PLAIN[name] if name in PLAIN else \
+        f"model.layers.{name.split('.')[1]}" + SUFFIX[key]
+    return prefix + base
+
+
 def weights_from_gguf(arrays, codecs, shapes, cfg, prefix="", skip_block=None):
     """(path, array) pairs, the per-tensor codec map the install seam keys on, and the
     paths that stopped being mmap views. Nothing is dequantized and nothing stored is
@@ -235,14 +265,9 @@ def weights_from_gguf(arrays, codecs, shapes, cfg, prefix="", skip_block=None):
                 and int(name.split(".")[1]) == skip_block:
             continue                                        # the MTP block
         key = "." + name.split(".", 2)[2] if name.startswith("blk.") else "." + name
-        if key not in SUFFIX and name not in PLAIN:
+        path = path_for(name, prefix)
+        if path is None:
             continue                                        # not in the name map
-        if name in PLAIN:
-            path = PLAIN[name]
-        else:
-            path = f"model.layers.{name.split('.')[1]}" + SUFFIX[key]
-        if prefix:
-            path = prefix + path
 
         quantized = name in codecs
         scales = arrays[f"{name.rsplit('.', 1)[0]}.scales"] if quantized else None
@@ -270,6 +295,8 @@ def weights_from_gguf(arrays, codecs, shapes, cfg, prefix="", skip_block=None):
             data = mx.log(-data)                  # a graph node on the view, not a copy
         if key == ".ssm_conv1d.weight" and not quantized and data.ndim == 2:
             data = data.reshape(*data.shape, 1)   # mlx's conv layout (a view)
+        if key == ".ffn_gate_inp_shexp.weight" and data.ndim == 1:
+            data = data.reshape(1, *data.shape)   # a 1-output Linear, stored flat (a view)
         if was_stored:
             stored.append(path)
 
