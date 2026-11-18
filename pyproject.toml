@@ -12,19 +12,19 @@ license = { file = "LICENSE" }
 authors = [{ name = "David Cavazos" }]
 dependencies = [
     "mlx",
-    "mlx-lm",
-    "mlx-vlm",
     "mlx-kquant",
+    "mlx-vlm",
     "gguf",
     "jinja2",
     "tokenizers",
-    "psutil",
+    "transformers"
 ]
 
 [project.optional-dependencies]
 dev = [
     "llama-cpp-python",
-    "vllm-mlx",
+    "mlx-lm",
+    "psutil",
     "pytest"
 ]
 
