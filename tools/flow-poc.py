@@ -1,125 +1,434 @@
 #!/usr/bin/env python
-"""Flow's proof of concept: the GGUF seam, an optional expert store, mlx-vlm.
+"""Flow: run GGUF and MLX checkpoints on mlx-vlm, streaming what will not fit.
 
-What is Flow's lives under the leaf -- mlx-kquant's mmap loader, the codecs, the name
-map, the tokenizer, the chat-template renderer -- plus the handful of conventions the
-llama.cpp converter applied on the way to disk, undone. The model class, the module
-tree, the ops and the generation loop are the engine's: mlx-vlm, the architecture
-library, whose own ``generate`` takes the model and processor this file builds and runs
-them with its own code. A checkpoint directory goes through the engine's own loader
-untouched.
+Everything that already has a library is a library call:
 
-  *the seam*. One method-shaped hole: the engine would normally call ``mlx_vlm.load``
-  on a directory of safetensors, so this file hands it the (model, tokenizer) pair it
-  built from a GGUF itself and lets the engine's loop run it.
+  the header      the stdlib's -- mmap, struct and a walk of the kv pairs and tensor infos, in
+                  plain Python, once per file (the libraries' readers pay a per-element numpy
+                  view for the 250k-entry vocabulary the GGUF carries in its header)
+  the config      ``AutoConfig.from_pretrained(dir, gguf_file=...)`` -- transformers' fast
+                  builders where they have the arch, gguf-py's legacy reader for every other
+  the name map    ``get_gguf_conversion_mapping`` -- transformers' per-arch mapping, whose
+                  renamings and ops are run here, in mlx, on the file's own bytes
+  the tokenizer   ``AutoTokenizer.from_pretrained(dir, gguf_file=...)`` in mlx-vlm's
+                  ``TokenizerWrapper``
+  the model       mlx-vlm's own ``get_model_and_args``, ``ModelConfig``, module tree,
+                  ``sanitize`` and ``load_weights`` -- the path its ``load`` takes for a
+                  checkpoint directory, so any arch mlx-vlm runs, flow runs
+  the codecs      mlx-kquant: ``load_gguf`` (zero-copy mmap views), ``install_kquant_modules``,
+                  ``arena_alloc``, and the gather kernels
 
-  *the store* (optional, and the only reason a larger-than-RAM MoE runs at all). One
-  arena per streamed tensor -- ``kq.arena_alloc`` hands back page-aligned host memory
-  wrapped no-copy in a Metal buffer, the same bytes as a writable memoryview for the
-  reader and a uint8 wire-byte array for the gather kernels. A hit is a slot number. A
-  miss is one ``preadv`` of that expert's byte range straight into the slot it lands in,
-  then insert and evict. GGUF already stacks experts (one tensor per projection,
-  ``blk.N.ffn_gate_exps.weight`` = ``[256 experts, 512, 2048]``), so one expert is a
-  contiguous byte range and no repack is needed -- that is the whole gift, and it is why
-  the reads are large and contiguous instead of latency-bound. Above the leaf stays the
-  engine's: the router, the shared expert, the attention, the sampler, the loop. With
-  no streamed tensors the model is simply resident, which is what a dense checkpoint
-  gets.
+What is Flow's is one thing: **the store** -- a byte-budgeted LRU of the tensors that will
+not fit, read straight off the file. One arena per streamed tensor, page-aligned host memory
+wrapped no-copy in a Metal buffer, so the same bytes are a writable memoryview for the reader
+and a uint8 wire-byte array for the gather kernels. A hit is a slot number; a miss is one
+``preadv`` of that row's byte range straight into the slot it lands in. MoE experts are the
+obvious case (GGUF stacks them, so one expert is one contiguous range and no repack is
+needed); the n-gram/PLE table runs the same code with a zero-byte arena by default, since its
+lookups are a dozen ~90-byte rows a token and those bytes are cheaper to re-read than to keep.
 
-The GGUF conventions the seam has to undo, all of them the converter's:
+Nothing here imports the ``flow`` package, and nothing on the prefill/decode path uses numpy:
+arenas are mlx arrays, ids cross to the host once per call (the LRU has to see them) and come
+back as mlx arrays, and flow's own gather is the one thing it compiles.
 
-  names      blk.N.*            -> the engine's module paths
-  norms      already +1'd       -> pass through; no sanitize runs
-  A_log      stored -exp(A_log) -> log(-x)
-  conv1d     [C,K]              -> (C,K,1), mlx's layout
-  v-side     stored tiled       -> unpermute to grouped (a no-op at r == 1)
-  gate rows  stored flat       -> (1, n): the shared-expert gate is a 1-output Linear
-  prefix     mlx-vlm ``language_model.model.``
-
-Sampling is the engine's own ``make_sampler`` on the CLI's parameters, so the default
-(0.8 / 40 / 0.95 / 0.05) is not greedy and the ``sha256:`` row only compares against the
-same command run twice. ``--temp 0`` is deterministic; against ``tools/reference-poc.py``,
-whose run is greedy, it is not -- the reference does not ``model.eval()``, and the
-gated-delta layers choose a different path by that flag. Streaming is a *cache*, so the
-same command at two cache sizes must print the same sha: that is the correctness gate.
-
-``mx.compile`` covers flow's own code and nothing else: the gather at the bottom of a
-streamed leaf (``gather`` / ``GATHER``) -- one compile, built once at import, with the
-arrays it reads passed in as arguments so every leaf shares one graph. ``--no-compile``
-runs that function eager; what the engine compiles for itself (mlx-vlm's own decorated
-helpers) is untouched either way, which is what makes the flag a clean A/B of our code,
-and a dense run -- no streamed leaves -- reports it as n/a. Both arms must print the same
-sha, and they do, exactly (max|diff| 0 on real wire bytes). The gain is per call, in us:
-at the decode shape (top_k 8) iq2_s 195 -> 154, iq3_s 178 -> 166, q4_k 272 -> 169. End to
-end on this box it is noise either way (13.1-13.5 compiled vs 13.4-15.1 eager at a 1 GB
-budget) because a streaming run spends its decode waiting on reads: compile saves
-dispatch, and a stalled pipeline has no dispatch to save.
-
-    tools/flow-poc.py MODEL.gguf "Tell me a short story"
-    tools/flow-poc.py MODEL.gguf "Tell me a short story" --temp 0 --no-compile
-    tools/flow-poc.py MODEL.gguf "..." --cache-mb 1024 --max-tokens 256
-    tools/flow-poc.py ~/models/Qwen3.5-0.8B-MLX-4bit "Tell me a short story"
+    tools/flow-poc.py MODEL.gguf                                  # --plan is the default
+    tools/flow-poc.py MODEL.gguf "Tell me a short story" --run
+    tools/flow-poc.py MODEL.gguf "Tell me a short story" --run --moe-cache-gb 2
+    tools/flow-poc.py ~/models/Qwen3.5-0.8B-MLX-4bit "hi" --run
 """
 
+import time
+
+_T0 = time.perf_counter()       # stamped before the imports, so import cost is visible
+
 import argparse
-import fcntl as fcntl_mod
+import fcntl
 import hashlib
 import importlib
+import math
+import mmap
 import os
 import resource
-import shutil
+import struct
 import sys
-import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
+import jinja2
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
-import psutil
+from gguf.constants import GGMLQuantizationType, MODEL_ARCH, MODEL_ARCH_NAMES
+from gguf.tensor_mapping import get_tensor_name_map
 from mlx.utils import tree_flatten, tree_map_with_path
-
+from transformers import AutoConfig, AutoTokenizer
+from transformers.integrations.gguf.gguf_config_mapping import GGUF_CONFIG_ARCHS
+from transformers.integrations.gguf.gguf_tokenizer_mapping import (
+    GGUF_TOKENIZER_MAPPING, convert_gguf_tokenizer)
 import mlx_kquant as kq
-from mlx_kquant.codec_geometry import bytes_per_row
-from mlx_kquant.nn import KQuantSwitchLinear, install_kquant_modules
+from mlx_kquant.codec_geometry import CODEC_GEOMETRY, bytes_per_row as kq_bytes_per_row
+from mlx_kquant.nn import KQuantEmbedding, KQuantSwitchLinear, install_kquant_modules
+from mlx_vlm.tokenizer_utils import TokenizerWrapper
+from mlx_vlm.utils import get_model_and_args, update_module_configs
 
-from flow.gguf import logical_dims, pyval, tensor_offsets
-from flow.tokenizer import Tokenizer
+# The header walk is the stdlib's (mmap + struct, below): transformers' GGUF reader imports torch
+# at module scope and this tool runs on mlx alone, and gguf-py's torch-free reader costs a numpy
+# view per element of every metadata array -- 3.3 s on a file that ships its vocabulary. The name
+# map and the codec ids stay gguf-py's, and every other torch-free building block transformers
+# has (its config builders, its tokenizer builder) is called directly.
+NATIVE = {0: ("float32", 4), 1: ("float16", 2), 30: ("bfloat16", 2),
+          24: ("int8", 1), 25: ("int16", 2), 26: ("int32", 4), 27: ("int64", 8)}
+BYTES = {"float32": 4, "float16": 2, "bfloat16": 2, "int8": 1, "int16": 2, "int32": 4, "int64": 8}
+# gguf-py names 34 of the codecs on the wire; mlx-kquant decodes a few newer ones, and it is the
+# authority on those (it is the code that decodes them) -- q2_0 (ggml type 42) among them.
+# Type 43 is deliberately absent: stq1_0 and mxfp8 share it and mlx-kquant's loader tells them
+# apart by the tensor's span, which a table of ids cannot.
+EXTRA_IDS = {39: "mxfp4", 40: "nvfp4", 42: "q2_0", 142: "pq2_0", 143: "ptq1_0"}
+GGML_NAME = {int(v): k.lower() for k, v in GGMLQuantizationType.__members__.items()}
+GGML_NAME |= EXTRA_IDS
+
+F_RDAHEAD, F_NOCACHE = 45, 48  # macOS's real cache knobs, from <sys/fcntl.h>: fcntl commands
+GRAY, RESET = "\033[90m", "\033[0m"
 
 
-def gather(x, slots, weight, scales, bias, codec):
-    """Flow's own MLX work: the whole GPU side of one streamed-leaf call -- the kquant
-    gather of the slots the LRU chose, plus the bias if the leaf has one. Arrays in,
-    array out, no numpy, no host round trip inside: the part compile is allowed to own.
-    The LRU stays on the host (the ids have to cross to be resolved), so the call that
-    reaches here already has its slots."""
-    y = kq.gather_qmm(x, weight, scales, codec, rhs_indices=slots, transpose=True)
-    if bias is not None:
-        y = y + mx.expand_dims(bias[slots], -2)
-    return y
+# ------------------------------------------------------------------ where the wall clock went
+def human_bytes(n) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if unit == "B" and n < 1000:
+            return f"{int(n)} B"
+        if n < 1000:
+            return f"{n:.2f} {unit}" if n < 10 else f"{n:.1f} {unit}"
+        n /= 1000.0
+    return f"{n:.1f} PB"
 
 
-# built once, at import -- not in a loop, and not per leaf: every leaf calls this with
-# its own arrays, so one graph serves the whole model (mlx caches the compiled function,
-# and the arrays are inputs, so nothing is captured as a stale constant -- verified exact
-# against eager on real wire bytes at two codecs)
-GATHER = mx.compile(gather)
-COMPILED = True       # --no-compile points the leaves at the eager one
+def human_seconds(s) -> str:
+    if s < 1:
+        return f"{s:.2f}s"
+    if s < 60:
+        return f"{s:.1f}s"
+    m, s = divmod(int(round(s)), 60)
+    if m < 60:
+        return f"{m}m {s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m {s:02d}s"
 
-# llama.cpp tensor name -> the engine's module path. The architecture file owns the
-# module tree; this is only its own naming, inverted. Keys are the converter's.
-SUFFIX = {
-    ".ffn_gate.weight": ".mlp.gate_proj.weight",
-    ".ffn_up.weight": ".mlp.up_proj.weight",
-    ".ffn_down.weight": ".mlp.down_proj.weight",
+
+def tick(label: str) -> None:
+    """Time since the previous tick, on stderr -- one line per phase, so the slow one is named."""
+    global _T0
+    now = time.perf_counter()
+    print(f"time  {label}: {now - _T0:.2f}s", file=sys.stderr)
+    _T0 = now
+
+
+# ------------------------------------------------------------------ the two registry patches
+# Transformers owns the GGUF->HF mapping for the architectures it knows. Adding one is a
+# registry entry, not a fork -- this is the whole qwen4exp patch, and the only one the test
+# corpus needs (llama.cpp's gguf-py has the authoritative multi-arch TensorNameMap including
+# qwen4exp; the installed 0.19 has neither it nor a size for q2_0).
+def qwen4exp_config(metadata: dict, tensor_names: tuple, prefix: str = "qwen4exp") -> dict:
+    key = lambda name: metadata[f"{prefix}.{name}"]  # noqa: E731
+    head_dim = key("attention.key_length")
+    return {
+        "model_type": "qwen4_exp_text",
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "vocab_size": metadata["tokenizer.ggml.tokens"],       # a length: the reader keeps counts
+        "hidden_size": key("embedding_length"),
+        "num_hidden_layers": key("block_count"),
+        "num_attention_heads": key("attention.head_count"),
+        "num_key_value_heads": key("attention.head_count_kv"),
+        "head_dim": head_dim,
+        "rms_norm_eps": key("attention.layer_norm_rms_epsilon"),
+        "max_position_embeddings": key("context_length"),
+        "full_attention_interval": key("full_attention_interval"),
+        "linear_conv_kernel_dim": key("ssm.conv_kernel"),
+        "linear_key_head_dim": key("ssm.state_size"),
+        "linear_num_key_heads": key("ssm.group_count"),
+        "linear_num_value_heads": key("ssm.inner_size") // key("ssm.state_size"),
+        "linear_value_head_dim": key("ssm.state_size"),
+        "num_experts": key("expert_count"),
+        "num_experts_per_tok": key("expert_used_count"),
+        "moe_intermediate_size": key("expert_feed_forward_length"),
+        "shared_expert_intermediate_size": key("expert_shared_feed_forward_length"),
+        # an all-MoE checkpoint has no dense FFN for llama.cpp to describe, so the key is
+        # absent and the mapping omits it; mlx-vlm requires it, and the shared expert is the
+        # only size it could be
+        "intermediate_size": key("expert_shared_feed_forward_length"),
+        "rope_parameters": {
+            "rope_theta": key("rope.freq_base"),
+            "mrope_section": [s for s in key("rope.dimension_sections") if s],
+            "partial_rotary_factor": key("rope.dimension_count") / head_dim,
+        },
+        "tie_word_embeddings": "output.weight" not in tensor_names,
+        # the model's eos, not the tokenizer's: llama.cpp's converter writes ple.eos_token_id
+        # straight from the HF config's eos, and this architecture needs it -- the n-gram layer
+        # hashes it (it is the context fill value). Generation still stops on the tokenizer's.
+        "eos_token_id": metadata.get("ple.eos_token_id")
+        or metadata.get("tokenizer.ggml.eos_token_id"),
+        "bos_token_id": metadata.get("tokenizer.ggml.bos_token_id"),
+        "pad_token_id": metadata.get("tokenizer.ggml.padding_token_id"),
+        # mlx-vlm's own fields, spelled its way
+        "hc_count": key("hyper_connection.count"),
+        "hc_lowrank": key("hyper_connection.low_rank"),
+        "indexer_n_heads": key("attention.indexer.head_count"),
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": key("attention.indexer.key_length"),
+        "indexer_budget": key("attention.indexer.top_k"),
+        "indexer_compress_ratio": next((c for c in key("attention.compress_ratios") if c), 4),
+        # llama.cpp numbers the PLE layers from zero, mlx-vlm from one
+        "ple_layer_ids": [int(x) + 1 for x in key("ple.layers")],
+        "ple_embed_dim": key("embedding_length_per_layer_input") * key("ple.heads_per_ngram")
+        * (key("ple.ngram_size") - 1),
+        "ple_conv_kernel_size": key("ple.conv_kernel"),
+        "ngram_size": key("ple.ngram_size"),
+        "heads_per_ngram": key("ple.heads_per_ngram"),
+        "ngram_vocab_size_base": min(key("ple.head_vocab_sizes")) - 1,
+        "layer_types": ["linear_attention" if r else "full_attention"
+                        for r in key("attention.recurrent_layers")],
+    }
+
+
+def qwen4exp_renamings(config) -> list:
+    """qwen4exp's name map. The pinned gguf-py has no entry for the architecture, and the
+    transformers path that would supply one needs torch -- so this table is flow's, and it is the
+    qwen4exp session's to finish. The config builder above is what runs today."""
+    raise NotImplementedError("qwen4exp's name map belongs to its own session")
+    from transformers.core_model_loading import WeightRenaming
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    return [WeightRenaming(rf"^blk\.{text.num_hidden_layers}\.", "mtp."),
+            *GGUF_ARCHS["qwen35"](config)] + [
+        WeightRenaming(r"\.ple_key\.", ".ple.key_proj."),
+        WeightRenaming(r"\.ple_value\.", ".ple.value_proj."),
+        WeightRenaming(r"\.ple_norm_key\.", ".ple.norm_key."),
+        WeightRenaming(r"\.ple_norm_query\.", ".ple.norm_query."),
+        WeightRenaming(r"\.ple_norm_conv\.", ".ple.norm_conv."),
+        WeightRenaming(r"\.ple_conv1d\.", ".ple.conv1d."),
+        WeightRenaming(r"\.hc_attn_down\.", ".attn_hyper_connection.input_mix_weight_down."),
+        WeightRenaming(r"\.hc_attn_up\.", ".attn_hyper_connection.input_mix_weight_up."),
+        WeightRenaming(r"\.hc_attn_inject\.", ".attn_hyper_connection.block_inject_weight."),
+        WeightRenaming(r"\.hc_attn_norm\.", ".attn_hyper_connection.hc_norm."),
+        WeightRenaming(r"\.hc_ffn_down\.", ".mlp_hyper_connection.input_mix_weight_down."),
+        WeightRenaming(r"\.hc_ffn_up\.", ".mlp_hyper_connection.input_mix_weight_up."),
+        WeightRenaming(r"\.hc_ffn_inject\.", ".mlp_hyper_connection.block_inject_weight."),
+        WeightRenaming(r"\.hc_ffn_norm\.", ".mlp_hyper_connection.hc_norm."),
+        # this checkpoint spells the indexer block with a dot; the converter writes an underscore
+        # for the arches transformers already knows
+        WeightRenaming(r"\.indexer\.q_norm\.", ".self_attn.indexer.q_layernorm."),
+        WeightRenaming(r"\.indexer\.k_norm\.", ".self_attn.indexer.k_layernorm."),
+        WeightRenaming(r"^output_hc_down\.", "model.hyper_connection_mixer.input_mix_weight_down."),
+        WeightRenaming(r"^output_hc_up\.", "model.hyper_connection_mixer.input_mix_weight_up."),
+        WeightRenaming(r"^output_hc_norm\.", "model.hyper_connection_mixer.hc_norm."),
+    ]
+
+
+# The arch-gated patches. A builder for an architecture transformers' registry cannot name at
+# all, and a fix for one whose config the registry builds wrong -- both keyed by arch, so an
+# architecture that needs neither runs on the libraries untouched, and a patch cannot move a
+# key that is a scalar somewhere else.
+CONFIG_PATCH = {"qwen4exp": qwen4exp_config}
+MAP_PATCH = {}        # nothing needs a name-map patch that the libraries cannot serve
+
+# Keys a GGUF physically cannot state, at the values HF's own dataclass defaults use -- a file
+# carries a rope theta, never a rope *type*. Transformers' builders can only set what the file
+# says, so they omit these; mlx-vlm's dataclasses require them, and its own __post_init__ turns
+# HF's spelling (rope_type) into its own (type). Filled, never overwriting: the file wins whenever
+# it says anything. This is the only generic patch; everything else is keyed by architecture.
+HF_DEFAULTS = {"rope_parameters": {"rope_type": "default"}}
+
+
+def fill_hf_defaults(config: dict) -> dict:
+    for key, defaults in HF_DEFAULTS.items():
+        if not isinstance(config.get(key), dict):
+            continue
+        for name, value in defaults.items():
+            config[key].setdefault(name, value)
+    return config
+
+
+def gemma4_config_fix(config: dict) -> dict:
+    """gemma4: the file states the kv heads as one number per layer (it is a hybrid); the config
+    class wants one int. transformers' own lfm2 builder takes the max for the same reason."""
+    for key in ("num_key_value_heads", "num_attention_heads"):
+        if isinstance(config.get(key), list):
+            config[key] = max(config[key])
+    return config
+
+
+CONFIG_FIX = {"gemma4": gemma4_config_fix, "gemma4_text": gemma4_config_fix}
+
+# mlx-vlm chooses its module by the config's model_type, and the GGUF config builders name the
+# text config (qwen3_5_text) where the canonical checkpoint names the wrapper (qwen3_5, with a
+# nested text_config). The wrapper is the canonical one, so that is the one to build -- keyed by
+# arch, and only where the two spellings exist at all.
+MODULE = {"qwen35": "qwen3_5", "qwen35moe": "qwen3_5_moe"}
+
+
+# ---------------------------------------------------------------------------- gguf, via libraries
+def shards(path: Path) -> list:
+    """Every file of a split checkpoint, in order: llama.cpp writes the metadata into the
+    first part only, and every part lists its own tensors."""
+    path = Path(path).expanduser()
+    if "-00001-of-" not in path.name:
+        return [path]
+    stem = path.name.split("-00001-of-")[0]
+    found = sorted(p for p in path.parent.glob(f"{stem}-*-of-*.gguf") if p.exists())
+    return found or [path]
+
+
+# The header walk, in the stdlib: two counts, ``kv_count`` (key, type, value) pairs,
+# ``tensor_count`` (name, ndims, dims, type, position) records, an alignment pad, the data. All
+# little-endian, all plain Python. gguf-py's reader is the library and reads the same bytes, but
+# it hands every element of every KV array a numpy view -- on a file whose 250k-entry vocabulary
+# lives in the header that costs 3.3 s a read (this file, measured), and the tool reads the header
+# three times. mmap keeps the walk to the pages the header actually touches: 0.1 s, once.
+SCALAR = {0: ("B", 1), 1: ("b", 1), 2: ("H", 2), 3: ("h", 2), 4: ("I", 4), 5: ("i", 4),
+          6: ("f", 4), 7: ("?", 1), 10: ("Q", 8), 11: ("q", 8), 12: ("d", 8)}
+STR, ARR, ALIGN = 8, 9, 32
+WALKED: dict[str, tuple] = {}
+
+
+def rd_str(buf, off: int) -> tuple[str, int]:
+    n = struct.unpack_from("<Q", buf, off)[0]
+    return bytes(buf[off + 8: off + 8 + n]).decode("utf-8"), 8 + n
+
+
+def header(path) -> tuple[dict, list, int, set]:
+    """``(metadata, [(name, dims, codec id, offset)], data_offset, string arrays)``, once a file.
+    Values are plain Python; the string-array keys are named separately because that is the one
+    thing transformers' reader convention changes about them."""
+    path = str(Path(path).expanduser())
+    if path in WALKED:
+        return WALKED[path]
+    f = open(path, "rb")
+    buf = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    magic, version, n_tensors, n_kv = struct.unpack_from("<4sIQQ", buf, 0)
+    assert magic == b"GGUF" and version in (2, 3), f"{path}: not a GGUF v2/v3 file"
+    off, meta, str_arrays = 24, {}, set()
+    for _ in range(n_kv):
+        key, n = rd_str(buf, off)
+        off += n
+        kind = struct.unpack_from("<I", buf, off)[0]
+        off += 4
+        if kind == STR:
+            meta[key], n = rd_str(buf, off)
+            off += n
+        elif kind in SCALAR:
+            fmt, size = SCALAR[kind]
+            meta[key] = struct.unpack_from("<" + fmt, buf, off)[0]
+            off += size
+        elif kind == ARR:
+            it, alen = (struct.unpack_from("<IQ", buf, off))
+            off += 12
+            if it == STR:
+                out = []
+                for _ in range(alen):
+                    s, n = rd_str(buf, off)
+                    off += n
+                    out.append(s)
+                str_arrays.add(key)
+            else:
+                fmt, size = SCALAR[it]
+                out = list(struct.unpack_from(f"<{alen}{fmt}", buf, off)) if alen else []
+                off += alen * size
+            meta[key] = out
+        else:
+            raise ValueError(f"kv type {kind} for {key}")
+    tensors = []
+    for _ in range(n_tensors):
+        name, n = rd_str(buf, off)
+        off += n
+        nd = struct.unpack_from("<I", buf, off)[0]
+        off += 4
+        dims = list(struct.unpack_from(f"<{nd}Q", buf, off))
+        off += 8 * nd
+        codec, pos = struct.unpack_from("<IQ", buf, off)
+        off += 12
+        tensors.append((name, dims, codec, pos))
+    out = (meta, tensors, off + (-off % meta.get("general.alignment", ALIGN)), str_arrays)
+    WALKED[path] = out
+    return out
+
+
+def read_metadata(path, keep=()) -> tuple[dict, tuple]:
+    """``(metadata, tensor names)``, spelled the way transformers' own reader spells it so its
+    torch-free builders can be handed the result: numeric arrays as lists, string arrays as their
+    length unless named in ``keep`` (the vocabulary and the merge table are what its tokenizer
+    builder asks for), everything else as its value."""
+    meta, tensors, _, str_arrays = header(path)
+    return ({k: (len(v) if k in str_arrays and k not in keep else v)
+             for k, v in meta.items()}, tuple(n for n, _, _, _ in tensors))
+
+
+def headers(paths) -> dict:
+    """``{name: (shard, absolute_offset, nbytes, logical_dims, codec)}`` across every part --
+    the header walk only, so a 40 GB part costs its header. Shapes come back logical
+    (outermost first); the file writes them innermost-first."""
+    table = {}
+    for i, path in enumerate(paths):
+        _meta, tensors, data_offset, _sa = header(path)
+        for name, dims, codec_id, pos in tensors:
+            codec = NATIVE.get(codec_id, (None,))[0] or GGML_NAME[codec_id]
+            shape = tuple(reversed(dims))            # the file writes them innermost-first
+            # the wire size of the whole tensor: rows x the bytes one row costs, mlx-kquant's
+            # own arithmetic for a codec (an element's size for a native one)
+            table[name] = (i, data_offset + pos,
+                           math.prod(shape[:-1]) * bytes_per_row(codec, shape[-1]),
+                           shape, codec)
+    return table
+
+
+def bytes_per_row(codec: str, in_dims: int) -> int:
+    """Wire-byte width of one row -- mlx-kquant's own arithmetic for a codec, else an element."""
+    return kq_bytes_per_row(codec, in_dims) if codec in CODEC_GEOMETRY else in_dims * BYTES[codec]
+
+
+def allocate_slots(capacity: dict, budgets: dict, min_slots: int = 16) -> dict:
+    """Slots per streamed tensor, the budget split evenly across the tensors that share it and
+    capped at each tensor's own table -- a tensor cannot hold more slices than it has -- with the
+    bytes a cap frees going back to the tensors that can still use them, so a budget past the
+    corpus allocates the corpus. ``capacity`` is ``{name: (slices, bytes per slice)}``, and a
+    tensor with no budget gets no arena at all: every lookup reads the file."""
+    out, groups = {}, {}
+    for name, budget in budgets.items():
+        groups.setdefault(budget, []).append(name)
+    for budget, group in sorted(groups.items()):
+        live, left = list(group), float(budget)
+        while live:
+            share = left / len(live)
+            capped = [n for n in live if share >= capacity[n][0] * capacity[n][1]]
+            if not capped:
+                for n in live:                # the floor only applies to a tensor with a budget
+                    out[n] = max(min_slots if budget else 0, int(share // capacity[n][1]))
+                break
+            for n in capped:
+                left -= capacity[n][0] * capacity[n][1]
+                out[n] = capacity[n][0]
+                live.remove(n)
+    return out
+
+
+def bytes_per_slot(codec: str, dims: tuple):
+    """Wire bytes of one addressable slice, which is what the store counts slots in: the last dim
+    is the row an id addresses, so a slice is the rows above it -- one row for a table, a whole
+    expert for a stacked one."""
+    return math.prod(dims[1:-1]) * bytes_per_row(codec, dims[-1])
+
+
+# ------------------------------------------------------------------ the name table
+# gguf-py's TensorNameMap -- llama.cpp's own map, and torch-free -- is the general case. It
+# spells names the way *transformers'* tree spells them, and mlx-vlm's tree was written apart
+# from that on the gated-delta block, the router and the stacked experts (measured on the 0.8B:
+# none of gguf-py's qwen35 names land on an mlx-vlm parameter). So the library's map runs where
+# it agrees with the tree mlx-vlm built, and this table is the delta -- keyed by arch, so an
+# architecture the libraries agree on needs nothing. Every landing is checked against the tree.
+NAME_TABLE = {"qwen35": {
     ".attn_q.weight": ".self_attn.q_proj.weight",
     ".attn_k.weight": ".self_attn.k_proj.weight",
     ".attn_v.weight": ".self_attn.v_proj.weight",
     ".attn_output.weight": ".self_attn.o_proj.weight",
-    ".attn_norm.weight": ".input_layernorm.weight",
-    ".post_attention_norm.weight": ".post_attention_layernorm.weight",
     ".attn_q_norm.weight": ".self_attn.q_norm.weight",
     ".attn_k_norm.weight": ".self_attn.k_norm.weight",
     ".attn_qkv.weight": ".linear_attn.in_proj_qkv.weight",
@@ -131,8 +440,12 @@ SUFFIX = {
     ".ssm_beta.weight": ".linear_attn.in_proj_b.weight",
     ".ssm_a": ".linear_attn.A_log",
     ".ssm_dt.bias": ".linear_attn.dt_bias",
-    # the MoE block: the router gate, the stacked routed experts, and the shared
-    # expert (resident, per the plan -- it is on every token)
+    ".attn_norm.weight": ".input_layernorm.weight",
+    ".post_attention_norm.weight": ".post_attention_layernorm.weight",
+    ".ffn_gate.weight": ".mlp.gate_proj.weight",
+    ".ffn_up.weight": ".mlp.up_proj.weight",
+    ".ffn_down.weight": ".mlp.down_proj.weight",
+    # the MoE block: the router gate, the stacked routed experts, the shared expert
     ".ffn_gate_inp.weight": ".mlp.gate.weight",
     ".ffn_gate_inp_shexp.weight": ".mlp.shared_expert_gate.weight",
     ".ffn_gate_exps.weight": ".mlp.switch_mlp.gate_proj.weight",
@@ -141,138 +454,428 @@ SUFFIX = {
     ".ffn_gate_shexp.weight": ".mlp.shared_expert.gate_proj.weight",
     ".ffn_up_shexp.weight": ".mlp.shared_expert.up_proj.weight",
     ".ffn_down_shexp.weight": ".mlp.shared_expert.down_proj.weight",
-}
-PLAIN = {"token_embd.weight": "model.embed_tokens.weight",
-         "output_norm.weight": "model.norm.weight",
-         "output.weight": "lm_head.weight"}
+}}
+NAME_TABLE["qwen35moe"] = NAME_TABLE["qwen35"]
+# The wrapper archs (mlx-vlm's qwen3_5 / qwen3_5_moe, the canonical spelling) put the text model
+# under language_model., and their sanitize_key only renames the *checkpoint* spellings
+# (model.language_model.*, model.visual*, lm_head*) -- not a plain model.* path. So the names
+# arrive at the tree already prefixed, the way the reference's loader prefixes them.
+PREFIX = {"qwen35": "language_model.", "qwen35moe": "language_model."}
 
-# The v-side tensors the converter reorders: axis, head_dim, and the rows at the
-# front that are not v-side (the qkv projection is [q | k | v], and only the V
-# portion moves -- "2kd" is the [q | k] prefix width).
+ROOT_TABLE = {"token_embd.weight": "model.embed_tokens.weight",
+              "output_norm.weight": "model.norm.weight",
+              "output.weight": "lm_head.weight"}
+
+# The few layout ops that are neither the mapping's to give (torch) nor the model's own sanitize
+# to do (norms, the conv moveaxis): the conv layout as a view, the gate stored as -exp(A_log),
+# and the router of a 1-output Linear, stored flat. All three only apply to a tensor that is not
+# quantized -- a quantized one stays on the wire and its leaf does the arithmetic.
+OPS = {".ssm_conv1d.weight": "reshape_last", ".ple_conv1d.weight": "reshape_last",
+       ".ssm_a": "log_negate", ".ffn_gate_inp_shexp.weight": "reshape_row"}
+
+# The v-side reorder: the converter stores the gated-delta projections with the v-side rows
+# tiled per head group and the tree wants them grouped, the [q | k] prefix rows left where they
+# are. It is a row permutation, so on a quantized tensor every row is a self-contained block and
+# it runs on the wire bytes. It only exists when there are more v heads than key heads (r > 1).
 REORDER = {".attn_gate.weight": (0, 128, 0), ".ssm_alpha.weight": (0, 1, 0),
            ".ssm_beta.weight": (0, 1, 0), ".ssm_a": (0, 1, 0),
            ".ssm_dt.bias": (0, 1, 0), ".ssm_out.weight": (1, 128, 0),
            ".attn_qkv.weight": (0, 128, "2kd"), ".ssm_conv1d.weight": (0, 128, "2kd")}
-
-# the engine's module holding each model class: the GGUF's architecture name is
-# llama.cpp's spelling; mlx-vlm spells the same architectures with underscores
-MODULE = {"qwen35": "qwen3_5", "qwen35moe": "qwen3_5_moe", "qwen4exp": "qwen4_exp"}
-
-WIDTH, GATE = 8, 8
-GRAY, RESET = "\033[90m", "\033[0m"
-PROC = psutil.Process()
-
-# macOS's real cache knobs, from <sys/fcntl.h>: they are fcntl *commands*, not open
-# flags (the BSD O_NOCACHE 0x0080 that open() takes is legacy and does nothing here --
-# measured). Both are per-fd, so one fd serves every lane.
-F_RDAHEAD, F_NOCACHE = 45, 48
+REORDER_ARCHS = {"qwen35", "qwen35moe"}
 
 
-
-# --------------------------------------------------------------------- the config
-def config_from_gguf(meta, shapes):
-    """The engine's model config, from the GGUF metadata: the keys llama.cpp writes
-    under its architecture namespace, plus what only the tensor shapes know (the
-    vocab, and the head split of the fused v-side projections)."""
-    arch = meta["general.architecture"]
-    g = lambda key, default=None: pyval(meta.get(f"{arch}.{key}", default))
-    head_dim = g("attention.key_length")
-    sections = [int(x) for x in (g("rope.dimension_sections") or [])][:3]
-    rot = g("rope.dimension_count") or head_dim
-
-    cfg = {
-        "model_type": arch,
-        "hidden_size": g("embedding_length"),
-        "intermediate_size": g("feed_forward_length"),
-        "num_hidden_layers": g("block_count"),
-        "num_attention_heads": g("attention.head_count"),
-        "num_key_value_heads": g("attention.head_count_kv"),
-        "head_dim": head_dim,
-        "rms_norm_eps": g("attention.layer_norm_rms_epsilon"),
-        "vocab_size": logical_dims(shapes, "token_embd.weight")[0],
-        "max_position_embeddings": g("context_length"),
-        "tie_word_embeddings": "output.weight" not in shapes,
-        "attention_bias": bool(g("attention.bias", False)),
-        "eos_token_id": pyval(meta.get("tokenizer.ggml.eos_token_id")),
-        "rope_parameters": {
-            "rope_type": "default",
-            "rope_theta": g("rope.freq_base", g("rope.theta", 10000.0)),
-            "partial_rotary_factor": rot / head_dim,
-            "mrope_section": sections or [11, 11, 10],
-        },
-    }
-
-    # the gated-delta block, when the checkpoint has one: head counts and dims fall
-    # out of the metadata and the fused projections' shapes
-    if (inner := g("ssm.inner_size")) is not None:
-        state = pyval(g("ssm.state_size"))
-        cfg["linear_value_head_dim"] = state
-        cfg["linear_num_value_heads"] = inner // state
-        cfg["linear_num_key_heads"] = g("ssm.group_count")
-        cfg["linear_conv_kernel_dim"] = g("ssm.conv_kernel")
-        if "blk.0.attn_qkv.weight" in shapes:
-            qkv = logical_dims(shapes, "blk.0.attn_qkv.weight")[0]
-            kdim = (qkv - inner) // 2
-            cfg["linear_key_head_dim"] = kdim // cfg["linear_num_key_heads"]
-    if (experts := g("expert_count")) is not None:
-        cfg["num_experts"] = int(pyval(experts))
-        cfg["num_experts_per_tok"] = int(pyval(g("expert_used_count")))
-        cfg["moe_intermediate_size"] = int(pyval(g("expert_feed_forward_length")))
-        cfg["shared_expert_intermediate_size"] = int(
-            pyval(g("expert_shared_feed_forward_length")))
-    if (interval := g("full_attention_interval")) is not None:
-        cfg["full_attention_interval"] = interval
-    # a checkpoint can carry a multi-token-prediction block as its last block; the
-    # engine's text model does not build it, so it is reported and left on disk
-    n = g("block_count")
-    if f"blk.{n - 1}.nextn.eh_proj.weight" in shapes:
-        cfg["num_hidden_layers"] = n - 1
-        cfg["mtp_block"] = n - 1
-    return cfg
+def name_map(paths, config, arch: str) -> dict:
+    """``{gguf_name: (hf_path, [ops])}`` -- the table where mlx-vlm and gguf-py spell the name
+    apart, gguf-py's map everywhere else, plus the reorder the converter needs undoing. The last
+    hop is the model's own sanitize, run once over the whole dict in main."""
+    meta, names = read_metadata(paths[0])
+    table = NAME_TABLE.get(arch)
+    tmap = get_tensor_name_map(getattr(MODEL_ARCH, arch.upper()),
+                               meta[f"{arch}.block_count"]) if table is None else None
+    aliased = {canon: key for key, (t, canon) in tmap.mapping.items() if key != canon} \
+        if tmap else {}
+    k = config.get("linear_num_key_heads")
+    r = (config.get("linear_num_value_heads") or 0) // k if k else 1   # the tiling factor
+    out = {}
+    for name in names:
+        suffix = "." + name.split(".", 2)[2] if name.startswith("blk.") else name
+        base = name[: -len(".weight")] if name.endswith(".weight") else name
+        if table and suffix in table:
+            path = f"model.layers.{name.split('.')[1]}{table[suffix]}"
+        elif name in ROOT_TABLE:
+            path = ROOT_TABLE[name]
+        elif aliased.get(base):
+            path = aliased[base]
+        else:
+            path = name
+        if arch in PREFIX:
+            path = PREFIX[arch] + path
+        ops = [(OPS[suffix],)] if suffix in OPS else []
+        if arch in REORDER_ARCHS and r > 1 and suffix in REORDER:
+            axis, hd, front = REORDER[suffix]
+            front = 2 * config["linear_key_head_dim"] * k if front == "2kd" else front
+            ops.append(("reorder", axis, hd, front, k, r))
+        out[name] = (path, ops)
+    return out
 
 
-def arch_module(cfg):
-    """The engine's module holding the model class, spelled mlx-vlm's way."""
-    return MODULE.get(cfg["model_type"].replace("_", ""), cfg["model_type"])
+def packed_axis(ops) -> bool:
+    """An op that permutes along the packed axis: a row there is a whole quant block, so it can
+    only run on values -- the tensor leaves the wire and its leaf stays stock."""
+    return any(op[0] == "reorder" and op[1] for op in ops)
 
 
-# ------------------------------------------------------------------- the GGUF seam
+def run_ops(value, ops, config, quantized=False):
+    """The layout ops, run in mlx on the file's own bytes -- graph nodes on mmap views, nothing
+    materialized. A reorder along the packed axis is the one that cannot: a row there is a whole
+    quant block, so it runs on values and the leaf stays stock."""
+    for op in ops:
+        kind = op[0]
+        if kind == "reshape_last" and not quantized and value.ndim == 2:
+            value = value.reshape(*value.shape, 1)      # mlx's conv layout, a view
+        elif kind == "reshape_row" and not quantized and value.ndim == 1:
+            value = value.reshape(1, *value.shape)      # a 1-output Linear, stored flat
+        elif kind == "log_negate" and not quantized:
+            value = mx.log(-value)                      # the gate, stored as -exp(A_log)
+        elif kind == "reorder":
+            _, axis, hd, front, k, r = op
+            idx = mx.array([b * hd + d for b in [j * k + g for g in range(k) for j in range(r)]
+                            for d in range(hd)], dtype=mx.int32)
+            if axis:
+                value = mx.take(value, idx, axis=1)
+            else:
+                value = (mx.concatenate([value[: front], mx.take(value[front:], idx, axis=0)])
+                         if front else mx.take(value, idx, axis=0))
+        else:
+            raise ValueError(f"op {kind} is not wired")
+    return value
+
+
+# ------------------------------------------------------------------------------- the store
+class Store:
+    """A byte-budgeted LRU of the tensors that will not fit, read straight off the file.
+
+    One arena per streamed tensor: ``kq.arena_alloc`` hands back page-aligned host memory
+    wrapped no-copy in a Metal buffer, so the resident set *is* the arena and the engine's
+    expert ids come back remapped to slots. A hit is a slot number; a miss is one ``preadv``
+    of that row's byte range into the slot it lands in. The budget is split evenly across the
+    tensors and capped at each tensor's own table -- a tensor cannot hold more rows than it
+    has -- and the bytes the caps free go back to the tensors that can still use them, so a
+    budget past the corpus allocates the corpus.
+
+    ``stream`` names the tensors that get no cache at all -- the n-gram table, whose lookups
+    are a dozen ~90-byte rows a token. The arena there stages exactly the call's rows, every
+    lookup is a read, and the LRU has nothing to hold. Give such a tensor a budget and it is
+    an ordinary LRU again, same code, for a machine that can afford it.
+
+    Ids cross to the host once per call (the LRU has to see them) and go back as mlx arrays;
+    that sync is the per-layer tax the design measures at ~1-10 ms/token, and it is why the
+    leaf skips the host entirely when the arena is the whole table.
+    """
+
+    def __init__(self, paths, tensors, top_k, moe_budget=0.0, ple_budget=0.0,
+                 threads=8, nocache=False, layer_resolve=True, min_slots=16, stream_rows=8192):
+        self.tensors = tensors          # name -> (codec, logical_dims, bytes per slice)
+        self.paths = [Path(p).expanduser() for p in paths]
+        self.fds = {i: os.open(str(p), os.O_RDONLY) for i, p in enumerate(self.paths)}
+        self.ranges = headers(self.paths)
+        self.moe_budget, self.ple_budget = moe_budget, ple_budget
+        self.stream = {n: int(stream_rows) for n, b in self.budgets().items() if not b}
+        self.nocache, self.threads, self.layer_resolve = nocache, max(1, int(threads)), layer_resolve
+        if nocache:
+            for fd in self.fds.values():        # the arena is the cache, not the page cache
+                fcntl.fcntl(fd, F_NOCACHE, 1)
+                fcntl.fcntl(fd, F_RDAHEAD, 0)
+        self.pool = ThreadPoolExecutor(max_workers=self.threads) if self.threads > 1 else None
+        self.min_slots = max(int(min_slots), 2 * top_k)
+        # a layer's projections route the same experts (measured: identical id lists ~93% of the
+        # time), so one resolve fills all three arenas and reads every miss in one batch
+        self.group = {n: [n] + [m for m in tensors if m.split(".")[1] == n.split(".")[1]
+                                and m != n] for n in tensors}
+        self.slots = self.allocate()
+        self.arenas, self.hot, self.free = {}, {}, {}
+        self.hit = self.miss = self.bytes_read = 0
+        self.read_s = self.resolves = 0
+        for name, (codec, dims, per) in tensors.items():
+            n = self.slots[name]
+            shape = [max(n, self.stream.get(name, 0))] + list(dims[1:-1]) + [
+                bytes_per_row(codec, dims[-1])]
+            assert math.prod(shape) == max(n, self.stream.get(name, 0)) * per, name
+            arr, view = kq.arena_alloc(shape, 1)
+            self.arenas[name] = (arr, view)
+            self.hot[name], self.free[name] = OrderedDict(), list(range(n))
+            if n and n >= dims[0]:      # an arena the size of the table is filled once, right here
+                fd = self.fds[self.ranges[name][0]]
+                got = os.preadv(fd, [view[: dims[0] * per]], self.ranges[name][1])
+                assert got == dims[0] * per, (name, got)
+                self.bytes_read += got
+                self.hot[name] = OrderedDict((e, e) for e in range(dims[0]))
+                self.free[name] = list(range(dims[0], n))
+
+    def budgets(self) -> dict:
+        """Bytes each streamed tensor may keep: the n-gram table answers to --ple-cache-gb and the
+        rest to --moe-cache-gb. A tensor with no budget gets no arena -- every lookup reads."""
+        return {n: (self.ple_budget if n.endswith("per_layer_token_embd.weight")
+                    else self.moe_budget) * 1e9 for n in self.tensors}
+
+    def allocate(self) -> dict:
+        return allocate_slots({n: (d[1][0], d[2]) for n, d in self.tensors.items()},
+                              self.budgets(), self.min_slots)
+
+    def slots_for(self, name, ids) -> list:
+        """Engine ids -> arena slots, in the order asked. Whole-call, so eviction can skip what
+        this call is about to use, and distinct, because a call routes to the same hot expert
+        from several rows all the time -- resolving it once is the difference between one read
+        and fifteen."""
+        if name in self.stream:                       # no cache: every lookup is a read
+            self.resolves += 1
+            want = [int(i) for i in (ids.tolist() if hasattr(ids, "tolist") else ids)]
+            assert len(want) <= self.stream[name], f"{name}: {len(want)} rows in a staged arena"
+            self.miss += len(want)
+            self.read_many([(name, e, i) for i, e in enumerate(want)])
+            return list(range(len(want)))             # slot == position in the call
+        self.resolves += 1
+        want = list(dict.fromkeys(int(i) for i in (ids.tolist() if hasattr(ids, "tolist") else ids)))
+        group = self.group[name] if self.layer_resolve else [name]
+        if len(want) > min(self.slots[n] for n in group):
+            group = [name]    # a set one arena fits can overflow a sibling's smaller one
+        self.read_many([job for n in group for job in self.reserve(n, want)])
+        hot = self.hot[name]
+        return [hot[int(i)] for i in (ids.tolist() if hasattr(ids, "tolist") else ids)]
+
+    def reserve(self, name, want) -> list:
+        """One tensor's LRU pass over a call's distinct experts: hits move to the end of the
+        LRU, misses get a slot and come back as read jobs."""
+        hot, free, jobs = self.hot[name], self.free[name], []
+        assert len(want) <= len(hot) + len(free), \
+            f"{name}: {len(want)} distinct in a {len(hot) + len(free)}-slot arena"
+        for e in want:
+            if e in hot:
+                hot.move_to_end(e)                    # the Zipf head should stay put
+                self.hit += 1
+                continue
+            if free:
+                slot = free.pop(0)
+            else:
+                victim = next((k for k in hot if k not in want), None)
+                assert victim is not None, f"{name}: nothing to evict that this call wants"
+                slot = hot.pop(victim)                # the victim's slot is the room
+            jobs.append((name, e, slot))
+            hot[e] = slot
+            self.miss += 1
+        return jobs
+
+    def read_many(self, jobs):
+        """A call's misses, read concurrently. Lanes are the only queue depth there is (macOS
+        has no io_uring; pread releases the GIL, so threads are the lanes)."""
+        if not jobs:
+            return
+        if self.pool is None or len(jobs) == 1:
+            for job in jobs:
+                self.read(*job)
+            return
+        list(self.pool.map(lambda job: self.read(*job), jobs))
+
+    def read(self, name, expert, slot):
+        """One row's byte range, off the file, into the slot that holds it. The memoryview is
+        the whole allocation seen as bytes -- the array is the same memory seen as the arena."""
+        _, view = self.arenas[name]
+        shard, off, _ = self.ranges[name][:3]
+        per = self.tensors[name][2]
+        start = time.perf_counter()
+        got = os.preadv(self.fds[shard], [view[slot * per:(slot + 1) * per]], off + expert * per)
+        self.read_s += time.perf_counter() - start
+        self.bytes_read += got
+        assert got == per, (name, expert, got, per)
+
+    def resident_bytes(self) -> int:
+        return sum(self.tensors[n][2] * (len(self.hot[n]) + len(self.free[n]))
+                   for n in self.tensors)
+
+
+# flow's own MLX work: the whole GPU side of one streamed-leaf call, arrays in and array out,
+# no numpy and no host round trip inside, so compile can own it. Built once, at import -- every
+# leaf calls it with its own arrays, so one graph serves the whole model.
+def gather(x, slots, weight, scales, bias, codec):
+    y = kq.gather_qmm(x, weight, scales, codec, rhs_indices=slots, transpose=True)
+    if bias is not None:
+        y = y + mx.expand_dims(bias[slots], -2)
+    return y
+
+
+GATHER = mx.compile(gather)     # mlx-vlm compiles its own; this one is flow's
+
+
+class StreamingSwitch(KQuantSwitchLinear):
+    """mlx-kquant's switch leaf with the file replaced by an arena.
+
+    The call contract is the engine's (mlx-vlm's SwitchGLU hands the leaf ``x`` and its per-row
+    expert ids, sorted when it has enough rows to have sorted them): rows of ``x`` correspond
+    one-to-one with rows of ``indices``, so resolving the ids to slots and keeping everything in
+    the same order is the whole job. When the arena *is* the whole table nothing needs the host
+    and the leaf is mlx-kquant's again.
+    """
+
+    def __init__(self, n_experts, out_dims, in_dims, bias, codec, store, name):
+        super().__init__(n_experts, out_dims, in_dims, bias, codec)
+        self.store, self.tname, self.table = store, name, n_experts
+        self.weight, self.view = store.arenas[name]
+        self.arena = self.weight.shape[0]
+
+    def __call__(self, x, indices, sorted_indices=False, x_rows=None):
+        if self.table <= self.arena:            # the arena is the whole table: no host
+            return super().__call__(x, indices, sorted_indices, x_rows)
+        ids = mx.array(indices).reshape(-1).tolist()      # the sync; the LRU needs them
+        if len(set(ids)) > self.arena:
+            return self.in_fits(x, ids, x, x_rows)       # more experts than the arena holds
+        slots = mx.array(self.store.slots_for(self.tname, ids), dtype=mx.uint32) \
+            .reshape(mx.array(indices).shape)
+        # the slots are in the incoming rows' order, which is not sorted, so the plain per-row
+        # gather path is the honest one, at prefill sizes as at decode
+        if x_rows is not None:
+            x = mx.take(x.reshape(-1, x.shape[-1]), mx.array(x_rows).reshape(-1), axis=0)[:, None, :]
+        return GATHER(x, slots, self.weight, self.scales, self.get("bias"), self.kquant_type)
+
+    def in_fits(self, x, ids, indices, x_rows):
+        """The call routes to more experts than the arena holds -- an unchunked prefill does --
+        so run it in fits: at most an arena's worth of experts at a time, reading each one as its
+        group comes up. The bytes read are the same; only the batching changes, and the rows stay
+        in the order the call asked for."""
+        shape = mx.array(indices).shape
+        xflat = x.reshape(-1, x.shape[-1])
+        if x_rows is not None:
+            xflat = mx.take(xflat, mx.array(x_rows).reshape(-1), axis=0)
+        # which activation row each pair uses: one per pair when the call handed us sorted rows,
+        # one per token broadcast over its experts otherwise
+        paired = xflat.shape[0] == len(ids)
+        pair_row = list(range(len(ids))) if paired else [
+            i for i in range(xflat.shape[0]) for _ in range(len(ids) // xflat.shape[0])]
+        fits, seen, cur = [], [], []
+        for p, e in enumerate(ids):
+            if e not in seen:
+                if len(seen) == self.arena:               # this fit is full: start one
+                    fits.append((seen, cur))
+                    seen, cur = [], []
+                seen.append(int(e))
+            cur.append(p)                                 # the pairs this fit answers
+        if cur:
+            fits.append((seen, cur))
+        out = []
+        for experts, pairs in fits:
+            slots = dict(zip(experts, self.store.slots_for(self.tname, experts)))
+            fit = GATHER(mx.take(xflat, mx.array([pair_row[p] for p in pairs]), axis=0)[:, None, :],
+                         mx.array([slots[int(ids[p])] for p in pairs], dtype=mx.uint32),
+                         self.weight, self.scales, self.get("bias"), self.kquant_type)
+            # the next fit's reads overwrite the arena, so this fit's rows have to be off the
+            # buffer before they happen -- mlx would otherwise run every fit against the last's
+            mx.eval(fit)
+            out.append(fit)
+        y = out[0] if len(out) == 1 else mx.concatenate(out)
+        return y.reshape((len(ids), 1, y.shape[-1]) if paired else tuple(shape) + (y.shape[-1],))
+
+
+class StreamingEmbedding(KQuantEmbedding):
+    """mlx-kquant's embedding leaf with the table replaced by an arena.
+
+    The n-gram table is the one part of a checkpoint that is not a per-expert byte range: it is
+    one huge tensor, and a token asks for a dozen rows of it. mlx-vlm keeps it sharded so a
+    lookup touches only the shards its indices fall in, and hands the leaf its rows on the host
+    -- so the rows are already off the graph here, and the store can read them. ``offset`` is
+    this shard's place in the whole table, the only thing the leaf adds, since the store wants
+    the tensor's own row numbers.
+    """
+
+    def __init__(self, num_embeddings, dims, codec, store, name, offset):
+        super().__init__(num_embeddings, dims, codec)   # scales stay the placeholder:
+        self.store, self.tname, self.offset = store, name, offset   # this codec keeps its scale
+        self.weight, self.view = store.arenas[name]     # inside every wire block
+
+    def __call__(self, x):
+        rows = [self.offset + int(i) for i in mx.array(x).reshape(-1).tolist()]
+        return super().__call__(mx.array(self.store.slots_for(self.tname, rows), dtype=mx.int32))
+
+
+# ----------------------------------------------------------------------------------- tokenizer
+def _raise(message):
+    """The ``raise_exception`` global HF chat templates call."""
+    raise ValueError(message)
+
+
+def _strftime(format, *a, **kw):
+    """The ``strftime`` global, called as ``strftime(format, date, utc=...)``."""
+    import datetime
+
+    date = a[0] if a else datetime.datetime.now()
+    return date.strftime(format)
+
+
+def tokenizer_of(paths):
+    """``(tokenizer, tokenizer_config, ids)`` for a file, built by transformers' own GGUF builder
+    -- fed the metadata the header walk read. The library's ``get_gguf_tokenizer`` is these lines
+    plus a call to its own reader, and its reader is the thing that imports torch.
+    """
+    meta, _ = read_metadata(paths[0], ("tokenizer.ggml.tokens", "tokenizer.ggml.merges"))
+    grouped = {group: {name: meta[f"tokenizer.{key}"] for key, name in renames.items()
+                       if f"tokenizer.{key}" in meta}
+               for group, renames in GGUF_TOKENIZER_MAPPING.items()}
+    arch, tokenizer, config = meta["general.architecture"], grouped["tokenizer"], \
+        grouped["tokenizer_config"]
+    if tokenizer.get("tokenizer_type") == "llama":
+        # older files have no flag, and llama.cpp adds BOS to a sentencepiece vocabulary that
+        # does not say otherwise
+        config.setdefault("add_bos_token", True)
+    elif tokenizer.get("tokenizer_type") == "gemma4":
+        config["add_bos_token"] = False       # the reference tokenizer adds no BOS
+    for name, key in (("bos_token", "bos_token_id"), ("eos_token", "eos_token_id"),
+                      ("unk_token", "unknown_token_id"), ("pad_token", "padding_token_id")):
+        tid = meta.get(f"tokenizer.ggml.{key}")
+        config[name] = tokenizer["tokens"][tid] if tid is not None else None
+    tok, _ = convert_gguf_tokenizer(arch, tokenizer)
+    return tok, config, {k: meta.get(f"tokenizer.ggml.{k}") for k in
+                         ("eos_token_id", "bos_token_id", "padding_token_id")}
+
+
 class GGUFTokenizer:
-    """``flow.tokenizer`` behind the interface the engine wants: ``get_vocab``,
-    ``apply_chat_template``, ``encode``/``decode``, ``pad_token``/``eos_token``, and
-    the HF-style ``__call__`` mlx-vlm's text-only input prep uses. The vocab is what
-    the GGUF carries; the template is the GGUF's own, rendered by flow's renderer."""
+    """transformers' builder's tokenizer behind the interface mlx-vlm asks its tokenizers for:
+    ``get_vocab``, ``apply_chat_template``, ``encode``/``decode``, the special ids, and the
+    HF-style ``__call__`` its input prep uses. Building the tokenizer is the library's; the
+    renderer is jinja2 with the two globals the templates call, and the ids are the file's.
+    """
 
-    def __init__(self, fields):
-        self.tok = Tokenizer(fields)
-        self.fields = fields
-        self.chat_template = fields.get("tokenizer.chat_template")
-        self.eos_token_id = pyval(fields.get("tokenizer.ggml.eos_token_id"))
-        self.bos_token_id = pyval(fields.get("tokenizer.ggml.bos_token_id"))
-        self.pad_token = None
-        self.pad_token_id = self.eos_token_id
-        self.eos_token = None
-        self.bos_token = None
+    def __init__(self, tok, config, ids):
+        self.tok, self.config = tok, config
+        self.chat_template = config.get("chat_template")
+        self.eos_token_id, self.bos_token_id, self.pad_token_id = (
+            ids.get("eos_token_id"), ids.get("bos_token_id"), ids.get("padding_token_id"))
+        self.eos_token, self.bos_token, self.pad_token = (None, None, None)
         self.all_special_ids = []
         self.tokenizer = self
 
     def get_vocab(self):
-        return {t: i for i, t in enumerate(self.fields["tokenizer.ggml.tokens"])}
+        return self.tok.get_vocab()
 
     def encode(self, text, add_special_tokens=True):
-        return self.tok.encode(text, add_special_tokens=add_special_tokens)
+        return self.tok.encode(text, add_special_tokens=add_special_tokens).ids
 
     def decode(self, ids):
         return self.tok.decode(list(ids))
 
+    def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        env.globals.update({"raise_exception": _raise, "strftime": _strftime})
+        context = {"messages": messages, "tools": tools,
+                   "add_generation_prompt": add_generation_prompt}
+        context.update(kwargs)
+        return env.from_string(self.chat_template).render(**context)
+
     def apply_chat_template(self, messages, tools=None, add_generation_prompt=True,
                             tokenize=True, **kwargs):
-        out = self.tok.render(messages, tools=tools,
-                              add_generation_prompt=add_generation_prompt, **kwargs)
+        out = self.render(messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                          **kwargs)
         return self.encode(out, add_special_tokens=False) if tokenize else out
 
-    def __call__(self, prompts, add_special_tokens=True, padding=True,
-                 padding_side="left", return_tensors="mlx", **kwargs):
+    def __call__(self, prompts, add_special_tokens=True, padding=True, padding_side="left",
+                 return_tensors="mlx", **kwargs):
         batch = prompts if isinstance(prompts, list) else [prompts]
         ids = [self.encode(p, add_special_tokens=add_special_tokens) for p in batch]
         width = max(len(i) for i in ids)
@@ -286,705 +889,443 @@ class GGUFTokenizer:
         return SimpleNamespace(input_ids=mx.array(rows), attention_mask=mx.array(mask))
 
 
-def unpermute(t, k, r, head_dim, axis):
-    """Tiled order -> grouped order, the converter's reorder inverted. Whole head
-    blocks move together, so on wire bytes it is a permutation of self-contained
-    rows and stays lazy; the one axis where it cannot (the packed axis of a quantized
-    tensor, which is ``ssm_out``) has to run on dequantized bytes instead."""
-    blocks = [j * k + g for g in range(k) for j in range(r)]
-    idx = mx.array([b * head_dim + d for b in blocks for d in range(head_dim)],
-                   dtype=mx.int32)
-    return mx.take(t, idx, axis=axis)
-
-
-def path_for(name, prefix=""):
-    """The engine's module path a GGUF name maps to, or ``None`` when the name map
-    does not cover it. ``prefix`` is the engine's own root: mlx-vlm's text stack hangs
-    off ``language_model.``, and a checkpoint directory has no prefix at all."""
-    key = "." + name.split(".", 2)[2] if name.startswith("blk.") else "." + name
-    if key not in SUFFIX and name not in PLAIN:
-        return None
-    base = PLAIN[name] if name in PLAIN else \
-        f"model.layers.{name.split('.')[1]}" + SUFFIX[key]
-    return prefix + base
-
-
-def weights_from_gguf(arrays, codecs, shapes, cfg, prefix="", skip_block=None):
-    """(path, array) pairs, the per-tensor codec map the install seam keys on, and the
-    paths that stopped being mmap views. Nothing is dequantized and nothing stored is
-    copied -- the arrays are mmap views and the rewrites are graph nodes on them. The
-    one exception is a reorder along the packed axis: it cannot be done on wire bytes,
-    so it dequantizes, costs a copy, and leaves the leaf stock rather than kquant."""
-    k = cfg.get("linear_num_key_heads")
-    r = (cfg.get("linear_num_value_heads") or 0) // k if k else 1
-    kd = cfg.get("linear_key_head_dim")
-
-    per_tensor, weights, stored = {}, [], []
-    for name in shapes:
-        if name not in arrays:
-            continue                                        # streamed: the store's, not ours
-        if name.startswith("blk.") and skip_block is not None \
-                and int(name.split(".")[1]) == skip_block:
-            continue                                        # the MTP block
-        key = "." + name.split(".", 2)[2] if name.startswith("blk.") else "." + name
-        path = path_for(name, prefix)
-        if path is None:
-            continue                                        # not in the name map
-
-        quantized = name in codecs
-        scales = arrays[f"{name.rsplit('.', 1)[0]}.scales"] if quantized else None
-        data, was_stored = arrays[name], False
-
-        if r > 1 and key in REORDER:
-            axis, hd, front = REORDER[key]
-            front = 2 * kd * k if front == "2kd" else front
-            idx = mx.array([b * hd + d for b in
-                            [j * k + g for g in range(k) for j in range(r)]
-                            for d in range(hd)], dtype=mx.int32)
-            if axis != 0:
-                # along the packed axis it cannot be a wire permutation: the rows are
-                # quant blocks, so this one runs on dequantized bytes, is a real copy,
-                # and has to load onto the stock module -- a kquant leaf wants wire bytes
-                data = unpermute(kq.dequantize(data, scales, codecs[name],
-                                               dtype=mx.float32), k, r, hd, axis)
-                quantized, was_stored = False, True
-            else:
-                # along the logical-out axis every row is a self-contained block, so
-                # the reorder is a permutation of wire bytes and stays a lazy view
-                moved = mx.take(data[front:], idx, axis=0)
-                data = mx.concatenate([data[:front], moved], axis=0) if front else moved
-        if key == ".ssm_a" and not quantized:     # stored -exp(A_log)
-            data = mx.log(-data)                  # a graph node on the view, not a copy
-        if key == ".ssm_conv1d.weight" and not quantized and data.ndim == 2:
-            data = data.reshape(*data.shape, 1)   # mlx's conv layout (a view)
-        if key == ".ffn_gate_inp_shexp.weight" and data.ndim == 1:
-            data = data.reshape(1, *data.shape)   # a 1-output Linear, stored flat (a view)
-        if was_stored:
-            stored.append(path)
-
-        if quantized:
-            per_tensor[path] = codecs[name]
-            weights.append((path, data))
-            weights.append((path.rsplit(".", 1)[0] + ".scales", scales))
-        else:
-            weights.append((path, data))
-    return weights, per_tensor, stored
-
-
-# ------------------------------------------------------------------- the expert store
-class ExpertStore:
-    """A byte-budgeted LRU of routed experts, read straight off the GGUF.
-
-    ``tensors`` maps each streamed tensor to ``(codec, logical_dims, bytes_per_expert)``;
-    the arena it gets is ``(slots, out, bytes_per_row)``, which is why the per-expert
-    range and the arena slot have to agree (asserted). Slots come from the budget split
-    evenly across the tensors and capped at each tensor's table (``allocate``), so a
-    bigger budget means more residency, not bigger arenas, and a budget past the corpus
-    allocates the corpus.
-
-    The arena is what the kernels reference, so the resident set *is* the arena and the
-    engine's expert ids come back remapped to slots. The budget is the whole game: the
-    reads are large and contiguous, and per-layer host resolution costs a sync -- which
-    is why the leaf skips the host entirely when the arena is the whole table.
+class Processor(TokenizerWrapper):
+    """mlx-vlm's own wrapper, made callable: ``prepare_inputs`` calls the processor on the text,
+    and ``__getattr__`` cannot forward a special method -- and it asks for ``.tokenizer``, which
+    the wrapper would forward to the *backend* rather than to the tokenizer itself. Two lines of
+    seam over the library's own class; everything else (encode, decode, apply_chat_template,
+    pad/eos tokens, the streaming detokenizer) is mlx-vlm's.
     """
 
-    def __init__(self, path, tensors, budget, top_k, slots=0, min_slots=16,
-                 nocache=False, lanes=4, layer_resolve=True):
-        self.tensors = tensors
-        self.fd = os.open(str(path), os.O_RDONLY)
-        self.ranges = tensor_offsets(path)
-        self.nocache = nocache
-        if nocache:
-            # the arena is the cache, so the file bytes do not need a second home; and
-            # the access is random, so the kernel's sequential guess is wrong. Measured
-            # on the 35B's expert ranges: +45% and +33% at one lane, and they stop
-            # mattering once the reads run several lanes deep.
-            fcntl_mod.fcntl(self.fd, F_NOCACHE, 1)
-            fcntl_mod.fcntl(self.fd, F_RDAHEAD, 0)
-        self.lanes = max(1, int(lanes))
-        self.pool = ThreadPoolExecutor(max_workers=self.lanes) if self.lanes > 1 else None
-        # a layer's three projections route the same experts, so one resolve can fill all
-        # three arenas and read every miss in one batch (see slots_for); the flag is the
-        # A/B -- off, each projection resolves and reads for itself
-        self.layer_resolve = bool(layer_resolve)
-        self.group = {n: [n] + [m for m in tensors if m.split(".")[1] == n.split(".")[1]
-                                and m != n] for n in tensors}
-        # an arena has to hold more than one call's routed set, or there is nothing to
-        # evict that the current call is not about to use
-        self.min_slots = max(int(min_slots), 2 * top_k)
-        self.slots = self.allocate(budget, slots)
-        self.arenas = {}
-        self.hot, self.free = {}, {}
-        self.hit = self.miss = self.bytes_read = 0
-        self.read_s = self.resolves = 0
-        for name, (codec, dims, per) in tensors.items():
-            n = self.slots[name]
-            shape = [n, dims[1], bytes_per_row(codec, dims[2])]
-            assert n * shape[1] * shape[2] == n * per, name
-            arr, view = kq.arena_alloc(shape, 1)
-            self.arenas[name] = (arr, view)
-            self.hot[name], self.free[name] = OrderedDict(), list(range(n))
-            if n >= dims[0]:
-                # an arena the size of the whole table is filled once, at build, and
-                # the leaf's no-host fast path is then the honest path: it reads the
-                # arena, and the arena has the file in it. One preadv per tensor.
-                fd = os.open(str(path), os.O_RDONLY)
-                got = os.preadv(fd, [view[:dims[0] * per]], self.ranges[name][0])
-                os.close(fd)
-                assert got == dims[0] * per, (name, got)
-                self.bytes_read += got
-                self.hot[name] = OrderedDict((e, e) for e in range(dims[0]))
-                self.free[name] = list(range(dims[0], n))
+    def __call__(self, *args, **kwargs):
+        return self._tokenizer(*args, **kwargs)
 
-    def allocate(self, budget, slots=0):
-        """Arena slots per tensor: an even byte split, capped at the tensor's own table
-        -- a tensor cannot hold more resident experts than it has experts, so an arena
-        bigger than the table is memory the cache cannot use, and a budget past the size
-        of the whole expert corpus should cost the corpus, not the budget. The bytes the
-        caps free go back to the tensors that can still use them, so a budget the size
-        of the corpus fills every arena exactly (the ceiling the budget cannot beat).
-        ``--slots`` pins the count, still capped at the table.
-        """
-        room = {n: d[0] for n, (_, d, _) in self.tensors.items()}
-        if slots:
-            return {n: min(r, int(slots)) for n, r in room.items()}
-        live, left, out = set(self.tensors), float(budget), {}
-        while live:
-            share = left / len(live)
-            capped = [n for n in live if share >= room[n] * self.tensors[n][2]]
-            if not capped:
-                for n in live:
-                    out[n] = max(self.min_slots, int(share // self.tensors[n][2]))
-                break
-            for n in capped:
-                left -= room[n] * self.tensors[n][2]
-                out[n] = room[n]
-                live.discard(n)
-        return out
-
-    def wire(self, name):
-        """The arena array the gather kernels read, and its writable twin."""
-        return self.arenas[name]
-
-    def slots_for(self, name, ids):
-        """Expert ids -> arena slots, in the order asked. Whole-call, so eviction can
-        skip what this call is about to use, and distinct, because a call routes to the
-        same hot expert from several rows all the time -- resolving it once is the
-        difference between one read and fifteen.
-
-        A layer's three projections route the same experts (measured: identical id lists
-        92.5% of the time), so one resolve fills all three arenas and reads every miss in
-        one batch -- the queue depth the lanes want, 10.7 jobs per batch instead of 3.4,
-        measured +31% at 2 GB and +32% at 1 GB. The call that pays for it is the one that
-        was going to wait anyway; the other two find their arena warm and read nothing.
-        Off (--no-layer-resolve), each projection resolves and reads for itself.
-        """
-        self.resolves += 1
-        want = list(dict.fromkeys(int(e) for e in ids))
-        group = self.group[name] if self.layer_resolve else [name]
-        if len(want) > min(self.slots[n] for n in group):
-            # a set sized for this arena (an in_fits fit is) can overflow a sibling's
-            # smaller one, so batch only what every arena in the group can hold
-            group = [name]
-        jobs = []
-        for n in group:
-            jobs += self.reserve(n, want)
-        self.read_many(jobs)        # the call's misses, several lanes deep
-        hot = self.hot[name]
-        return [hot[int(e)] for e in ids]
-
-    def reserve(self, name, want):
-        """One tensor's LRU pass over a call's distinct experts: the hits move to the
-        end of the LRU, the misses get a slot and come back as read jobs."""
-        hot, free = self.hot[name], self.free[name]
-        jobs = []
-        assert len(want) <= len(hot) + len(free), \
-            f"{name}: {len(want)} distinct experts in a {len(hot) + len(free)}-slot arena"
-        for e in want:
-            if e in hot:
-                hot.move_to_end(e)                      # the Zipf head should stay put
-                self.hit += 1
-                continue
-            if free:
-                slot = free.pop(0)
-            else:
-                victim = next((k for k in hot if k not in want), None)
-                assert victim is not None, \
-                    f"{name}: nothing to evict that this call wants"
-                slot = hot.pop(victim)                  # the victim's slot is the room
-            jobs.append((name, e, slot))
-            hot[e] = slot                               # insert at the LRU's end
-            self.miss += 1
-        return jobs
-
-    def read_many(self, jobs):
-        """A call's misses, read concurrently. Lanes are the only queue depth there is
-        (macOS has no io_uring; pread releases the GIL, so threads are the lanes) -- and
-        they are the biggest lever on this path: 1.3 GB/s at one lane, 4.8 at four, 4.2
-        at eight. The reads still have to *finish* before the leaf enqueues its kernel,
-        so the pool is joined here, inside the call, on the host round-trip the leaf
-        already pays for."""
-        if not jobs:
-            return
-        if self.pool is None or len(jobs) == 1:
-            for job in jobs:
-                self.read(*job)
-            return
-        list(self.pool.map(lambda job: self.read(*job), jobs))
-
-    def read(self, name, expert, slot):
-        """One expert's byte range, off the file, into the slot that holds it. The
-        memoryview is the whole allocation seen as bytes -- the array is the same
-        memory seen as the arena -- so the slot is a byte slice, not an index."""
-        _, view = self.arenas[name]
-        off, nbytes = self.ranges[name]
-        per = self.tensors[name][2]
-        start = time.perf_counter()
-        got = os.preadv(self.fd, [view[slot * per:(slot + 1) * per]], off + expert * per)
-        self.read_s += time.perf_counter() - start
-        self.bytes_read += got
-        assert got == per, (name, expert, got, per)
-
-    def wire_residency(self):
-        """Ask Metal to keep the arenas wired (``MTLResidencySet``, macOS 15+). The
-        arenas are what an over-RAM run cannot afford to have paged."""
-        for name in self.tensors:
-            kq.residency_insert(self.arenas[name][0])
-        return kq.residency_commit()
-
-
-class StreamingSwitch(KQuantSwitchLinear):
-    """mlx-kquant's switch leaf with the file replaced by an arena.
-
-    The call contract is the engine's (mlx-vlm's ``SwitchGLU`` hands the leaf ``x`` and
-    its per-row expert ids, sorted when it has enough rows to have sorted them): rows of
-    ``x`` correspond one-to-one with rows of ``indices``, so resolving the ids to slots
-    and keeping everything in the same order is the whole job. The ids have to reach the
-    host to be resolved, and that is a sync -- the per-layer tax the design measures at
-    ~1-10 ms/token. When the arena *is* the whole table nothing needs the host and the
-    leaf is mlx-kquant's again.
-    """
-
-    def __init__(self, n_experts, out_dims, in_dims, bias, codec, store, name):
-        super().__init__(n_experts, out_dims, in_dims, bias, codec)
-        self.store, self.tname, self.table = store, name, n_experts
-        self.weight, self.view = store.wire(name)
-        self.arena = self.weight.shape[0]               # slots
-        self.gather_fn = GATHER if COMPILED else gather     # flow's own, once
-
-    def _gather(self, x, slots):
-        """The per-row gather, through whichever version of flow's function is armed."""
-        return self.gather_fn(x, slots, self.weight, self.scales,
-                              self.get("bias"), self.kquant_type)
-
-    def __call__(self, x, indices, sorted_indices=False, x_rows=None):
-        if self.table <= self.arena:            # the arena is the whole table: no host
-            return super().__call__(x, indices, sorted_indices, x_rows)
-        ids = np.array(indices).reshape(-1)           # the sync; the LRU needs them
-        if len(set(int(e) for e in ids)) > self.arena:
-            return self.in_fits(x, indices, x_rows)   # more experts than the arena
-        # one slot per pair, in the pairs' own order -- slots_for resolves a repeated
-        # expert once and hands the per-pair list back in the order it was asked
-        slots = mx.array(np.asarray(self.store.slots_for(self.tname,
-                                                         [int(e) for e in ids]),
-                                    dtype=np.uint32).reshape(np.array(indices).shape))
-        # the slots are in the incoming rows' order, which is not sorted -- so the
-        # plain per-row gather path is the honest one, at prefill sizes as at decode
-        if x_rows is not None:      # the engine's own x_rows contract, and pure MLX
-            x = mx.take(x.reshape(-1, x.shape[-1]), x_rows.reshape(-1), axis=0)[:, None, :]
-        return self._gather(x, slots)
-
-    def in_fits(self, x, indices, x_rows):
-        """The call routes to more experts than the arena holds -- an unchunked prefill
-        does -- so run it in fits: gather at most an arena's worth of experts at a time,
-        reading each one as its group comes up. The bytes read are the same; only the
-        batching changes, and the rows stay in the order the call asked for."""
-        ids = np.array(indices).reshape(-1)
-        shape = np.array(indices).shape
-        xflat = x.reshape(-1, x.shape[-1])
-        if x_rows is not None:
-            xflat = mx.take(xflat, mx.array(np.array(x_rows).reshape(-1)), axis=0)
-        # which activation row each pair uses: one per pair when the call handed us
-        # sorted rows, one per token broadcast over its experts otherwise
-        paired = xflat.shape[0] == ids.size
-        pair_row = (np.arange(ids.size) if paired else
-                    np.repeat(np.arange(xflat.shape[0]), ids.size // xflat.shape[0]))
-        fits, seen, cur = [], [], []
-        for p, e in enumerate(ids):
-            if e not in seen:
-                if len(seen) == self.arena:               # this fit is full: start one
-                    fits.append((seen, cur))
-                    seen, cur = [], []
-                seen.append(int(e))
-            cur.append(p)                                # the pairs this fit answers
-        if cur:
-            fits.append((seen, cur))
-        out = []
-        for experts, pairs in fits:
-            slots = dict(zip(experts, self.store.slots_for(self.tname, experts)))
-            fit = self._gather(
-                mx.take(xflat, mx.array(pair_row[np.array(pairs)]), axis=0)[:, None, :],
-                mx.array(np.asarray([slots[int(ids[p])] for p in pairs], dtype=np.uint32)))
-            # the next fit's reads overwrite the arena, so this fit's rows have to be
-            # off the buffer before they happen -- mlx would otherwise run every fit
-            # against the last fit's bytes. The ids sync does this for a single fit;
-            # inside one call there is nothing else to order the fits.
-            mx.eval(fit)
-            out.append(fit)
-        y = out[0] if len(out) == 1 else mx.concatenate(out)
-        # the rows go back in the order the call listed them, in the shape its own
-        # gather would have answered with: one per pair, or one per token per expert
-        return y.reshape((ids.size, 1, y.shape[-1]) if paired
-                         else tuple(shape) + (y.shape[-1],))
+    @property
+    def tokenizer(self):
+        return self._tokenizer
 
 
 def install_streaming(model, store, by_path):
-    """Swap the streamed leaves for arena-backed ones. mlx-kquant's installer type-tests
-    mlx-lm's switch classes and will not recognize mlx-vlm's, so this pass keys on the
-    module path instead."""
+    """Swap the streamed leaves for arena-backed ones -- mlx-kquant's installer type-tests
+    mlx-lm's classes and will not recognise mlx-vlm's, so this pass keys on the module path.
+    ``by_path`` maps a leaf's path to ``(tensor, codec, shape, row_offset)``; the offset is a
+    shard's place in a table the module tree keeps split up, and 0 for a whole tensor."""
     def replace(path, module):
         if f"{path}.weight" not in by_path:
             return module
-        name, codec, dims = by_path[f"{path}.weight"]
-        return StreamingSwitch(dims[0], dims[1], dims[2], "bias" in module, codec,
+        name, codec, shape, offset = by_path[f"{path}.weight"]
+        assert tuple(module.weight.shape) == shape, (path, module.weight.shape, shape)
+        if len(shape) == 2:     # a row-addressable table: an n-gram shard
+            return StreamingEmbedding(shape[0], shape[1], codec, store, name, offset)
+        return StreamingSwitch(shape[0], shape[1], shape[2], "bias" in module, codec,
                                store, name)
 
-    leaves = tree_map_with_path(replace, model.leaf_modules(),
-                                is_leaf=nn.Module.is_module)
+    leaves = tree_map_with_path(replace, model.leaf_modules(), is_leaf=nn.Module.is_module)
     model.update_modules(leaves)
-    return sum(1 for _, m in tree_flatten(leaves) if isinstance(m, StreamingSwitch))
+    return sum(1 for _, m in tree_flatten(leaves)
+               if isinstance(m, (StreamingSwitch, StreamingEmbedding)))
 
 
-# ---------------------------------------------------------------------------- the build
-def build(path, template, ns):
-    """GGUF in, (model, tokenizer, report) out. The model class is the engine's, the
-    dense weights are mmap views, the routed experts are arenas, and the tokenizer is
-    flow's. Everything above the leaves is the engine's too."""
-    table = tensor_offsets(path)                        # the tensor table, header only
-    streamed = {} if ns.no_stream else {
-        n: info for n, info in table.items() if n.endswith(ns.stream_glob)}
-    arrays, codecs, meta, shapes = kq.load_gguf(str(path), skip=list(streamed))
-    cfg = config_from_gguf(meta, shapes)
-
-    arch = importlib.import_module(f"mlx_vlm.models.{arch_module(cfg)}")
-    config = arch.ModelConfig.from_dict({
-        "model_type": cfg["model_type"], "text_config": arch.TextConfig.from_dict(cfg),
-        "vision_config": arch.VisionConfig.from_dict({})})
-    model = arch.Model(config)                          # the vision tower stays lazy
-    prefix, strict = "language_model.", False
-
-    store = None
-    if streamed:
-        store = ExpertStore(path, {n: (codecs[n], logical_dims(shapes, n),
-                                       info[1] // logical_dims(shapes, n)[0])
-                                   for n, info in streamed.items()},
-                            ns.cache_mb * 1_000_000, int(pyval(cfg["num_experts_per_tok"])),
-                            ns.slots, ns.min_slots, ns.nocache, ns.lanes,
-                            ns.layer_resolve)
-        if ns.wire and not store.wire_residency():
-            print("warn: the residency set is unavailable (macOS 15+)", file=sys.stderr)
-
-    # the resident set through mlx-kquant's installer; the streamed set through the
-    # path-keyed pass above. weights_from_gguf never sees the streamed tensors: the
-    # loader hands back shapes and codecs for skipped names, not arrays.
-    weights, per_tensor, stored = weights_from_gguf(
-        arrays, codecs, shapes, cfg, prefix, cfg.get("mtp_block"))
-    n_kq = install_kquant_modules(model, per_tensor)
-    n_stream = install_streaming(model, store, {
-        path_for(n, prefix): (n, codecs[n], logical_dims(shapes, n))
-        for n in streamed}) if store else 0
-    model.load_weights(weights, strict=strict)          # does not eval: views stay views
-    model.eval()                                        # production convention
-
-    # what landed where: every loaded path has to be a parameter, and the parameters
-    # that were not loaded are exactly the arenas (the streamed leaves carry theirs)
-    flat = dict(tree_flatten(model.parameters()))
-    loaded = {k for k, _ in weights}
-    assert not (loaded - set(flat)), sorted(loaded - set(flat))[:4]
-
-    tok = GGUFTokenizer(meta)
-    if template != "auto":
-        tok.chat_template = None if template == "off" else Path(template).read_text()
-    # mlx-vlm's generate drives a processor that carries its own stopping criteria --
-    # the engine's class, built on the vocab the GGUF ships
-    from mlx_vlm.tokenizer_utils import TokenizerWrapper
-    from mlx_vlm.utils import StoppingCriteria
-
-    if tok.eos_token_id is not None:
-        tok.stopping_criteria = StoppingCriteria([tok.eos_token_id], tokenizer=tok)
-    return model, TokenizerWrapper(tok), {
-        "native": False, "modules": n_kq + n_stream, "tensors": len(weights),
-        "stored": stored, "arch": cfg["model_type"],
-        "mtp": cfg.get("mtp_block") is not None, "r": (
-            cfg.get("linear_num_value_heads") or 0) // (cfg.get("linear_num_key_heads") or 1),
-        "streamed": len(streamed), "store": store,
-        "resident": sum(i[1] for n, i in table.items() if n not in streamed),
-        "params": len(flat), "loaded": len(loaded), "unmatched": sorted(loaded - set(flat))[:4]}
-
-
-def build_native(path):
-    """No seam: the engine's own loader, on its own checkpoint directory."""
-    from mlx_vlm import load
-
-    model, tok = load(path)
-    return model, tok, {"native": True, "modules": 0, "tensors": 0, "stored": [],
-                        "arch": "checkpoint", "mtp": False, "r": 0, "streamed": 0,
-                        "store": None, "resident": checkpoint_size(path), "params": 0,
-                        "loaded": 0, "unmatched": []}
-
-
-# ----------------------------------------------------------------------- the engine
-class Engine:
-    """mlx-vlm's own generate, on the model and processor this file hands it."""
-
-    def __init__(self, model, tokenizer):
-        self.model, self.processor = model, tokenizer
-
-    def generate(self, prompt, ns, unlimited=10**9):
-        from mlx_vlm.generate import stream_generate
-
-        return stream_generate(self.model, self.processor, prompt,
-                               max_tokens=ns.max_tokens or unlimited,
-                               temperature=ns.temp, top_p=ns.top_p, top_k=ns.top_k,
-                               min_p=ns.min_p, max_kv_size=ns.ctx_size)
-
-
-def run(runner, tok, prompt, ns):
-    """Stream one prompt to stdout, one chunk per token, through the engine. A
-    Ctrl-C ends the run where it stands and the numbers survive it."""
-    start, first, stopped = now(), None, False
-    ids, texts = [], []
-    counted = None
+# -------------------------------------------------------------------------------- the build
+def plan_of(path: Path, ns) -> dict:
+    """What loading would do, worked out from the headers alone -- no GPU, no arenas, no
+    weights. This is what --plan prints and what the build itself runs on."""
+    gguf = path.suffix == ".gguf"
+    paths = shards(path) if gguf else [path]
+    table = headers(paths) if gguf else {}
+    arch = ""
+    if gguf:
+        meta, names = read_metadata(paths[0])
+        arch = meta["general.architecture"]
+        # the library builds the config wherever it can do it without torch -- its fast builders,
+        # fed the metadata the header walk read. Where its config path needs torch, the
+        # architecture is one this tool does not run yet.
+        builder = GGUF_CONFIG_ARCHS.get(arch) or CONFIG_PATCH.get(arch)
+        if not builder:
+            raise SystemExit(f"config: transformers cannot build a {arch!r} config without torch"
+                             " -- not supported yet")
+        config, source = builder(meta, tuple(names)), "transformers' builder (torch-free)"
+        if arch in CONFIG_PATCH:
+            source = "flow's builder (the library has no torch-free one)"
+        config = fill_hf_defaults(config)     # only the keys the file cannot state
+    else:
+        meta, names, source = {}, (), "the checkpoint's own config.json"
+        config = AutoConfig.from_pretrained(str(path)).to_dict()
+        table = {n: (0, 0, 0, tuple(int(x) for x in reversed(list(a.shape))), "mlx")
+                 for wf in sorted(path.glob("*.safetensors"))
+                 for n, a in mx.load(str(wf)).items()}
+    # canonical HF: the arch's own defaults, the file's keys on top, then the arch-gated fix
+    merged = {**AutoConfig.for_model(config.get("model_type", "")).to_dict(), **config}
+    fix = CONFIG_FIX.get(arch) or CONFIG_FIX.get(config.get("model_type", ""))
+    if fix:                     # arch-gated, never blanket: the same key is a scalar elsewhere
+        merged, source = fix(merged), source + " + flow's fix"
     try:
-        for chunk in runner.generate(prompt, ns):
-            first = first or now()
-            if getattr(chunk, "prompt_tokens", 0):
-                counted = chunk.prompt_tokens      # the engine's own count
-            token = chunk.token if isinstance(chunk.token, int) else int(chunk.token)
-            ids.append(token)
-            texts.append(chunk.text)
-            print(chunk.text, end="", flush=True)
-            if (rss := PROC.memory_info().rss) > ns.guard * 1e6:
-                print(f"warn: rss {human_bytes(rss)} over the {ns.guard} MB guard "
-                      f"at token {len(ids)}", file=sys.stderr)
-    except KeyboardInterrupt:
-        stopped = True
-    end = now()
-    print(flush=True)
-    if counted is None:
-        counted = len(tok.encode(prompt)) if hasattr(tok, "encode") else 0
-    n_prompt = counted
-    ttft = (first or end) - start
-    return {"stopped": stopped, "tokens": len(ids), "prompt_tokens": n_prompt,
-            "ids": ids, "texts": texts, "ttft_s": ttft, "wall_s": end - start,
-            "prefill_s": ttft, "decode_s": end - (first or end)}
+        _, resolved = get_model_and_args(config=dict(merged))
+    except (ValueError, KeyError, NotImplementedError, TypeError) as e:
+        resolved = f"NOT SUPPORTED YET ({str(e)[:50]})"
+    # the canonical checkpoint's config names the *wrapper* (model_type qwen3_5, with vision and a
+    # nested text_config); transformers' builder names the text config it just built. mlx-vlm
+    # chooses its module by model_type, so the canonical spelling is restored -- keyed by arch.
+    resolved = MODULE.get(arch, resolved)
+    mapping_ok = arch in NAME_TABLE or arch in MODEL_ARCH_NAMES
+    stream = sorted(n for n, t in table.items()
+                    if t[4] in CODEC_GEOMETRY and n.endswith(ns.stream_glob))
+    ple = sorted(n for n, t in table.items()
+                 if t[4] in CODEC_GEOMETRY and n.endswith(ns.ple_glob))
+    if ns.no_stream:
+        stream = ple = []
+    if ns.no_ple:
+        ple = []
+        merged["ple_layer_ids"] = []
+    return {"gguf": gguf, "paths": paths, "names": names, "table": table, "arch": arch,
+            "config": merged,
+            "config_source": source, "mlx_model": resolved, "generic_map": not mapping_ok,
+            "stream_moe": stream, "stream_ple": ple,
+            "resident": sum(t[2] for n, t in table.items() if n not in stream and n not in ple)}
 
 
-# ------------------------------------------------------------------------ the report
-def now():
-    """Monotonic clock reference for the harness timings."""
-    return time.perf_counter()
+def print_plan(plan, ns):
+    # every diagnostic goes to stderr; stdout is the model's answer and nothing else
+    emit = lambda *a, **k: print(*a, file=sys.stderr, **k)  # noqa: E731
+    g = lambda k, d=None: plan["config"].get(k, d)  # noqa: E731
+    gb = lambda n: human_bytes(n)  # noqa: E731
+    parts = plan["paths"]
+    emit(f"files      {len(parts)}: " + ", ".join(p.name for p in parts))
+    emit(f"architecture {plan['arch'] or 'mlx checkpoint'}")
+    emit(f"config     {plan['config_source']} -> mlx-vlm mlx_vlm.models.{plan['mlx_model']}")
+    emit(f"model      {g('num_hidden_layers')} layers, hidden {g('hidden_size')}, "
+          f"vocab {g('vocab_size')}, "
+          f"{g('num_experts', 0)} experts x {g('num_experts_per_tok', 0)}/token")
+    emit(f"tokenizer  {'transformers, fed the header walk' if plan['gguf'] else "the checkpoint's"}"
+          f" -- the library's own path, in mlx-vlm's TokenizerWrapper")
+    if plan["table"]:
+        codecs = {}
+        for _, (_, _, _, _, codec) in plan["table"].items():
+            codecs[codec] = codecs.get(codec, 0) + 1
+        emit(f"tensors    {len(plan['table'])}: " + ", ".join(
+            f"{c} x{n}" for c, n in sorted(codecs.items(), key=lambda kv: -kv[1])))
+    emit(f"name map   {"flow's table" if plan['arch'] in NAME_TABLE else "gguf-py's map"}"
+          f", then the model's own sanitize() -- norms, conv layout, expert un-fusing")
+    emit(f"\nresident   {gb(plan['resident'])}"
+          f"{'' if plan['stream_moe'] or plan['stream_ple'] else ' -- everything, no store'}")
+    for label, names, budget in (("MoE experts", plan["stream_moe"], ns.moe_cache_gb),
+                                 ("PLE n-gram", plan["stream_ple"], ns.ple_cache_gb)):
+        if not names:
+            continue
+        corpus = sum(plan["table"][n][2] for n in names)
+        # the store's own allocator, so the plan and the run cannot disagree about the split
+        capacity = {n: (plan["table"][n][3][0],
+                        bytes_per_slot(plan["table"][n][4], plan["table"][n][3]))
+                    for n in names}
+        slots = allocate_slots(capacity, {n: budget * 1e9 for n in names}, ns.min_slots)
+        emit(f"streamed   {label}: {gb(corpus)} in {len(names)} tensors, "
+              f"budget {budget} GB -> " + (
+                  f"no arena: every lookup reads the file ({ns.stream_rows} rows staged)"
+                  if not budget else
+                  f"{gb(sum(slots[n] * capacity[n][1] for n in names))} in "
+                  + "/".join(str(slots[n]) for n in names) + " slots"
+                  + (" (full -- the whole corpus fits)"
+                     if all(slots[n] == capacity[n][0] for n in names) else "")))
+    emit(f"reads      {ns.threads} lanes, "
+          f"{'F_NOCACHE + no readahead' if ns.nocache else 'page cache'}, "
+          f"{'one resolve per layer' if ns.layer_resolve else 'one per projection'}")
+    emit(f"compile    flow's own gather, built once (mlx-vlm compiles its own)")
+    emit(f"run        temp {ns.temp} seed {ns.seed} ctx {ns.ctx_size} "
+          f"max_tokens {ns.max_tokens} -- prints the plan and exits; add --run")
 
 
-def mem():
-    """``(peak_rss, current_rss)`` in bytes -- resource's high-water mark, psutil's now."""
-    return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss), PROC.memory_info().rss
+# ------------------------------------------------------------------------------- the loader
+def load_gguf(paths, skip=()) -> tuple:
+    """``(arrays, codecs)`` for a whole (possibly split) checkpoint: mlx-kquant's loader once
+    per part, merged. ``skip`` names are the store's -- no array is built for them, only the
+    shape and codec the header walk already gave. Metadata comes from the first part."""
+    arrays, codecs = {}, {}
+    for path in paths:
+        a, c, _meta, _shapes = kq.load_gguf(str(path), True, [n for n in skip])
+        arrays.update(a)
+        codecs.update(c)
+    return arrays, codecs
 
 
-def chain(ids, max_period=64):
-    """The project's degeneration gate: longest constant-period run, >= 8 is a loop."""
-    best = (1, 0)
-    for p in range(1, min(max_period, max(1, len(ids) // 3)) + 1):
-        run_ = 0
-        for i in range(len(ids) - p):
-            if ids[i] == ids[p + i]:
-                run_ += 1
-                best = max(best, (run_ + 1, p))
-            else:
-                run_ = 0
-    return best
+def weights_from_gguf(arrays, codecs, mapping, config, skip=()) -> tuple:
+    """``({hf_path: array}, {hf_path: codec})``, the mapping's ops run in mlx on the file's own
+    bytes. Nothing is dequantized and nothing stored is copied -- the arrays are mmap views and
+    the ops are graph nodes on them. The one exception is an op along the packed axis: it cannot
+    be done on wire bytes, so it runs on dequantized bytes, costs a copy, and leaves the leaf
+    stock rather than kquant. ``skip`` names are the store's -- they get no array here.
+
+    A mapping can put more than one source tensor on one target (the fused pair, the stacked
+    experts); those are grouped and joined in the order the mapping asks for.
+    """
+    weights, per_tensor = {}, {}
+    sources = {}
+    for name, (path, ops) in mapping.items():
+        if name not in arrays or name in skip:
+            continue
+        sources.setdefault(path, []).append(name)
+        # a quantized GGUF tensor is one tensor on the wire and two arrays in the loader: mlx-
+        # kquant splits the block into the wire bytes and their scales, and its leaf wants both.
+        # A tensor whose op needs values leaves the wire, so its leaf is stock and gets no scales.
+        companion = f"{name.rsplit('.', 1)[0]}.scales"          # mlx-kquant's own spelling
+        if companion in arrays and not packed_axis(mapping[name][1]):
+            weights[path[: -len(".weight")] + ".scales" if path.endswith(".weight")
+                     else f"{path}.scales"] = arrays[companion]
+    for path, group in sources.items():
+        ops = mapping[group[0]][1]
+        values = [arrays[n] for n in group]
+        if packed_axis(ops):      # an op that cannot run on packed bytes needs values: a copy,
+            # and the leaf stays stock -- a kquant leaf wants the wire bytes it no longer has
+            values = [kq.dequantize(v, arrays[f"{n.rsplit('.', 1)[0]}.scales"], codecs[n],
+                      dtype=mx.float32)
+                      if n in codecs and codecs[n] in CODEC_GEOMETRY else v
+                      for v, n in zip(values, group)]
+        value = values[0] if len(values) == 1 else mx.concatenate(values, axis=1)
+        for n in group:             # the codec, when the leaf stays on the wire
+            if codecs.get(n) and not packed_axis(ops):
+                per_tensor[path if path.endswith(".weight") else f"{path}.weight"] = codecs[n]
+        quantized = any(codecs.get(n) for n in group)
+        # a quantized tensor's wire bytes go in as they are -- the leaf decodes them, so this
+        # stays a graph node on an mmap view rather than a copy
+        weights[path] = run_ops(value, ops, config, quantized=quantized) if ops else value
+    return weights, per_tensor
 
 
-def gray(text):
-    return f"{GRAY}{text}{RESET}" if sys.stderr.isatty() else text
-
-
-def human_bytes(n):
-    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
-        if unit == "B" and n < 1000:
-            return f"{int(n)} B"
-        if n < 1000:
-            return f"{n:.2f} {unit}" if n < 10 else f"{n:.1f} {unit}"
-        n /= 1000.0
-    return f"{n:.1f} PB"
-
-
-def human_seconds(s):
-    if s < 1:
-        return f"{s:.2f}s"
-    if s < 60:
-        return f"{s:.1f}s"
-    m, s = divmod(int(round(s)), 60)
-    if m < 60:
-        return f"{m}m {s:02d}s"
-    h, m = divmod(m, 60)
-    return f"{h}h {m:02d}m {s:02d}s"
-
-
-def checkpoint_size(path):
-    """What the checkpoint costs on disk -- the file it is, or a directory's shards."""
-    if path.is_file():
-        return path.stat().st_size
-    shards = list(path.glob("*.safetensors")) + list(path.glob("*.bin"))
-    return sum(p.stat().st_size for p in shards)
-
-
-def streamed_bytes(store):
-    """What the arenas hold, in bytes -- the residency the budget bought."""
-    return sum(t[2] * (len(store.hot[n]) + len(store.free[n]))
-               for n, t in store.tensors.items()) if store else 0
-
-
-def slots_line(store):
-    """The arena sizes, which the budget derived unless --slots pinned them."""
-    return "/".join(str(s) for s in sorted(
-        {len(store.hot[n]) + len(store.free[n]) for n in store.tensors})) if store else "-"
-
-
-def metrics(size, load_s, run_, loader, ns):
-    """The run's numbers, on stderr, so stdout stays the answer alone."""
-    c, p = chain(run_["ids"])
-    sampler = ("greedy" if ns.temp == 0 else
-               f"temp {ns.temp} top_k {ns.top_k} top_p {ns.top_p} min_p {ns.min_p}")
-    seed = "random" if ns.seed is None else ns.seed
-    rate = (run_["tokens"] - 1) / run_["decode_s"] if run_["decode_s"] and run_["tokens"] > 1 else 0.0
-    store = loader["store"]
-    rows = [("load:", f"{human_bytes(size)} in {human_seconds(load_s)}"),
-            ("resident:", f"{human_bytes(loader['resident'])} in {loader['loaded']}"
-                          f" tensors, {loader['modules'] - loader['streamed']} kquant modules"),
-            ("streamed:", f"{human_bytes(streamed_bytes(store))} in {loader['streamed']}"
-                          f" arenas at {slots_line(store)} slots, LRU"
-                          f"{'/layer' if store.layer_resolve else '/projection'}, reads "
-                          f"{'F_NOCACHE' if store.nocache else 'page cache'}"
-                          f"{', wired' if ns.wire else ''}" if store else
-                          "nothing -- everything resident, no store")]
-    if store:
-        calls = store.hit + store.miss
-        rows.append(("store:", f"{store.hit}/{calls} hits "
-                               f"({100 * store.hit / calls if calls else 0:.0f}%), "
-                               f"{human_bytes(store.bytes_read)} read in "
-                               f"{human_seconds(store.read_s)}"
-                               + (f" [{100 * store.read_s / run_['decode_s']:.0f}% of decode]"
-                                  if run_["decode_s"] else "")
-                               + f", {store.resolves} resolves"))
-    rows += [
-        ("prefill:", f"{run_['prompt_tokens'] / run_['prefill_s'] if run_['prefill_s'] else 0:.1f}"
-                     f" tok/s, {run_['prompt_tokens']} tokens "
-                     f"in {human_seconds(run_['prefill_s'])}"),
-        ("decode:", f"{'>= ' if ns.temp else ''}{rate:.1f} tok/s, {run_['tokens']} tokens "
-                    f"in {human_seconds(run_['decode_s'])}"),
-        ("peak:", f"{human_bytes(mx.get_peak_memory())} MLX, {human_bytes(mem()[0])} RSS"),
-        ("engine:", f"mlx-vlm{' native loader' if loader['native'] else ' gguf seam'} "
-                    f"arch {loader['arch']} compile "
-                    f"{'on' if COMPILED else 'off'}{'' if loader['streamed'] else ' n/a'} "
-                    f"sampler {sampler} seed {seed} ctx {ns.ctx_size}"),
-        ("loader:", f"kquant modules {loader['modules']} tensors {loader['tensors']} "
-                    f"(r={loader['r']}{' mtp skipped' if loader['mtp'] else ''})"),
-        ("stored:", f"{len(loader['stored'])} copies"
-                    + ("" if not loader["stored"] else " -- " + ", ".join(loader["stored"][:4]))),
-        ("chain:", f"{c} period {p} -> {'LOOPS' if c >= GATE else 'COHERENT'} "
-                   f"(gate >= {GATE})"),
-        ("sha256:", hashlib.sha256("".join(run_["texts"]).encode()).hexdigest()[:16])]
-    if loader["unmatched"]:
-        rows.append(("unmatched:", ", ".join(loader["unmatched"])))
-    if run_["stopped"]:
-        rows.append(("stopped:", f"ctrl-c after {run_['tokens']} tokens"))
-    print(gray("-" * shutil.get_terminal_size((80, 24)).columns), file=sys.stderr)
-    for label, value in rows:
-        print(gray(f"{label:<{WIDTH}} {value}"), file=sys.stderr)
-
-
-# ---------------------------------------------------------------------------- main
+# ------------------------------------------------------------------------------------- main
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="tools/flow-poc.py")
-    ap.add_argument("model", help="the GGUF, or a checkpoint directory")
-    ap.add_argument("prompt", help="the prompt, or the user message")
-    ap.add_argument("-c", "--ctx-size", type=int, default=4096)
-    ap.add_argument("--max-tokens", type=int, default=None, help="default unlimited")
-    ap.add_argument("--temp", type=float, default=0.8)
-    ap.add_argument("--top-k", type=int, default=40)
-    ap.add_argument("--top-p", type=float, default=0.95)
-    ap.add_argument("--min-p", type=float, default=0.05)
-    ap.add_argument("-s", "--seed", type=int, default=None, help="default random")
-    ap.add_argument("--chat-template", default="auto",
-                    help="auto (from the model), off (raw prompt), or a template path")
-    ap.add_argument("--guard", type=int, default=6_000,
-                    help="RSS ceiling in MB; shouts on stderr, never kills")
-    ap.add_argument("--no-compile", dest="compile", action="store_false", default=True,
-                    help="run flow's own gather eager instead of compiled (the A/B). "
-                         "Compile covers flow's code only -- the leaf's gather; what the "
-                         "engine compiles for itself stays compiled either way")
-    ap.add_argument("--cache-mb", type=int, default=1024,
-                    help="byte budget for the expert arenas, split across the tensors")
-    ap.add_argument("--slots", type=int, default=0,
-                    help="arena slots per streamed tensor (default: from the budget)")
-    ap.add_argument("--min-slots", type=int, default=16,
-                    help="arena floor when the budget runs out; two top-k at least")
-    ap.add_argument("--stream-glob", default="_exps.weight",
-                    help="which GGUF tensor names stream (default: the routed experts)")
-    ap.add_argument("--no-stream", action="store_true",
-                    help="load everything resident -- no store, no host sync")
-    ap.add_argument("--lanes", type=int, default=8,
-                    help="concurrent readers (threads are the only queue depth here); "
-                         "measured 1.3 GB/s at 1 lane, 4.8 at 4, 4.2 at 8 -- cold, that "
-                         "is: warm, lanes 1/4/8/16 are within noise at a 1 GB budget")
-    ap.add_argument("--no-layer-resolve", dest="layer_resolve", action="store_false",
-                    default=True,
-                    help="resolve each projection on its own (the shipped shape) instead "
-                         "of resolving a layer once and reading all three projections' "
-                         "misses in one batch; the A/B, worth +31 pct at 2 GB and +32 pct "
-                         "at 1 GB")
+    ap = argparse.ArgumentParser(prog="tools/flow-poc.py",
+                                 description=__doc__.split("\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("model", help="a GGUF (or its first part), or an MLX checkpoint directory")
+    ap.add_argument("prompt", nargs="?", default="Tell me a short story")
+    ap.add_argument("--ctx-size", type=int, default=1024)
+    ap.add_argument("--max-tokens", type=int, default=265)
+    ap.add_argument("--temp", type=float, default=0.0)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--moe-cache-gb", type=float, default=1.0,
+                    help="byte budget for the expert arenas, capped at full residency")
+    ap.add_argument("--ple-cache-gb", type=float, default=0.0,
+                    help="byte budget for the n-gram table; 0 reads every lookup off the file")
+    ap.add_argument("--threads", type=int, default=8, help="I/O lanes for the store's reads")
+    ap.add_argument("--plan", action="store_true",
+                    help="print the plan and exit -- headers only, nothing loaded, no GPU")
+    ap.add_argument("--run", action="store_true", help="actually run the model")
+    # cross-validation and A/B levers
+    ap.add_argument("--top-k", type=int, default=1)
+    ap.add_argument("--top-p", type=float, default=1.0)
+    ap.add_argument("--min-p", type=float, default=0.0)
+    ap.add_argument("--chat-template", default="auto", help="auto, off (raw prompt), or a file")
+    ap.add_argument("--no-stream", action="store_true", help="load everything resident")
+    ap.add_argument("--no-ple", action="store_true", help="build with no PLE module (the ablation)")
+    ap.add_argument("--stream-glob", default="_exps.weight", help="which names are the experts")
+    ap.add_argument("--ple-glob", default="per_layer_token_embd.weight",
+                    help="which name is the n-gram table")
     ap.add_argument("--nocache", action="store_true",
-                    help="read misses through fcntl F_NOCACHE (48) + no readahead: the "
-                         "arena is the cache, not the page cache")
-    ap.add_argument("--wire", action="store_true",
-                    help="put the arenas in Metal's residency set (macOS 15+)")
+                    help="F_NOCACHE + no readahead: the arena is the cache, not the page cache")
+    ap.add_argument("--no-layer-resolve", dest="layer_resolve", action="store_false", default=True,
+                    help="resolve each projection on its own (the A/B) instead of once per layer")
+    ap.add_argument("--min-slots", type=int, default=16, help="arena floor when the budget runs out")
+    ap.add_argument("--stream-rows", type=int, default=8192,
+                    help="rows staged by a no-cache tensor: the biggest lookup one call can make")
+    ap.add_argument("--guard", type=int, default=6000,
+                    help="RSS ceiling in MB; shouts on stderr, never kills")
     ns = ap.parse_args(list(argv) if argv is not None else None)
 
-    global COMPILED
-    if not ns.compile:
-        COMPILED = False              # the leaves run flow's gather eager; the engine's
-                                      # own compiled functions are not touched
-
+    tick("imports")
+    path = Path(ns.model).expanduser()
+    plan = plan_of(path, ns)
     if ns.seed is not None:
         mx.random.seed(ns.seed)
+    tick("headers + config")
+    print_plan(plan, ns)
+    if not ns.run:
+        return 0
 
-    path = Path(ns.model).expanduser()
-    t0 = now()
-    if path.is_dir():
-        model, tok, loader = build_native(path)
+    # the model: mlx-vlm's own path, step for step -- its registry, its config dataclass, its
+    # module-config update, its Model. This is what its load() does for a checkpoint directory,
+    # so any architecture mlx-vlm runs, flow runs.
+    mod = importlib.import_module(f"mlx_vlm.models.{plan['mlx_model']}")
+    # mlx-vlm's own load path, step for step -- and it wants the config NESTED under
+    # text_config (config.setdefault("text_config", ...) then update_module_configs). Fed flat,
+    # the wrapper dataclass finds an empty text_config and silently uses its own defaults --
+    # another checkpoint's head counts -- which is what made the shapes disagree with the file.
+    if hasattr(mod, "TextConfig") and hasattr(mod, "VisionConfig"):
+        # the wrapper arch: mlx-vlm's own dataclasses, assembled the way its load does -- the text
+        # config from the file, the vision tower left lazy (a GGUF carries no vision weights)
+        # an MLX checkpoint's config.json IS the wrapper (a nested text_config and vision_config);
+        # a GGUF's builder hands back the text config flat, so the key is simply absent there
+        config = mod.ModelConfig.from_dict({
+            "model_type": plan["arch"] or plan["config"]["model_type"],
+            "text_config": mod.TextConfig.from_dict(
+                plan["config"].get("text_config") or plan["config"]),
+            "vision_config": mod.VisionConfig.from_dict(
+                plan["config"].get("vision_config") or {})})
+        nested = None
     else:
-        model, tok, loader = build(path, ns.chat_template, ns)
-    load_s = now() - t0
-    ns.rss_after_load = mem()[1]
+        # mlx-vlm wants the config NESTED under text_config (config.setdefault("text_config", ...)
+        # then update_module_configs). Fed flat, the wrapper dataclass finds an empty text_config
+        # and silently uses its own defaults -- another checkpoint's head counts.
+        nested = ({**plan["config"], "text_config": plan["config"], "vision_config": {}}
+                  if plan["gguf"] else plan["config"])
+        config = mod.ModelConfig.from_dict(dict(nested))
+        config = update_module_configs(
+            config, mod, dict(nested),
+            ["text", "vision", "perceiver", "projector", "audio"])
+    model = mod.Model(config)
+    tick("model tree")
 
-    runner = Engine(model, tok)
-    source = "template" if tok.chat_template else "raw"
-    stream = (f"{loader['streamed']} arenas, {ns.cache_mb} MB budget"
-              if loader["store"] else "off (everything resident)")
-    print(f"model:   {path}\nengine:  mlx-vlm ({'native loader' if loader['native'] else 'gguf seam'})"
-          f"\nstream:  {stream}\ncompile: {'on' if COMPILED else 'off'}"
-          f"{'' if loader['streamed'] else ' (n/a: nothing of ours to compile)'}"
-          f"\ntemplate: {ns.chat_template} -> {source}\nsampler: "
-          f"{'greedy' if ns.temp == 0 else f'temp {ns.temp}'}   seed: "
-          f"{'random' if ns.seed is None else ns.seed}\n", file=sys.stderr)
-    prompt = (tok.apply_chat_template([{"role": "user", "content": ns.prompt}],
-                                      add_generation_prompt=True, tokenize=False)
-              if source == "template" else ns.prompt)
+    # the tokenizer: the library's, in mlx-vlm's wrapper
+    tok = (GGUFTokenizer(*tokenizer_of(plan["paths"])) if plan["gguf"]
+           else AutoTokenizer.from_pretrained(str(path)))
+    if ns.chat_template != "auto":
+        tok.chat_template = None if ns.chat_template == "off" else Path(ns.chat_template).read_text()
+    # mlx-vlm's generate asks the processor for its stopping criteria; the library's tokenizer
+    # knows the end token (it read it from the file) but does not carry the criteria object
+    from mlx_vlm.utils import StoppingCriteria, load_model_weights
+    if getattr(tok, "eos_token_id", None) is not None:
+        tok.stopping_criteria = StoppingCriteria([tok.eos_token_id], tokenizer=tok)
+    tick("tokenizer")
 
-    run_ = run(runner, tok, prompt, ns)
-    metrics(checkpoint_size(path), load_s, run_, loader, ns)
-    return 130 if run_["stopped"] else 0
+    # the name map, once: the library's mapping for the arch (plus flow's patch), and mlx-vlm's
+    # own sanitize for the last hop -- the loader, the leaf swap and the store all ask it the same
+    # question, so they cannot disagree about where a tensor lands
+    mapping = name_map(plan["paths"], plan["config"], plan["arch"]) if plan["gguf"] else {}
+    tick("name map")
+
+    # the store: only for what will not fit, and nothing at all for a model that needs none
+    store, store_by_path = None, {}
+    if plan["stream_moe"] or plan["stream_ple"]:
+        tensors = {n: (plan["table"][n][4], plan["table"][n][3],
+                       bytes_per_slot(plan["table"][n][4], plan["table"][n][3]))
+                   for n in plan["stream_moe"] + plan["stream_ple"]}
+        store = Store(plan["paths"], tensors, int(plan["config"].get("num_experts_per_tok") or 1),
+                      ns.moe_cache_gb, ns.ple_cache_gb, ns.threads, ns.nocache,
+                      ns.layer_resolve, ns.min_slots, ns.stream_rows)
+        for n in plan["stream_moe"] + plan["stream_ple"]:
+            store_by_path[mapping[n][0]] = (n, tensors[n][0], tensors[n][1], 0)
+        # sanitize renames keys -- the store's leaves must be keyed the way the model names them
+        # one tensor, many leaves: mlx-vlm splits the n-gram table into shards so a lookup touches
+        # only the shards its indices fall in, and each leaf owns a slice of the rows -- so the
+        # leaf is told where its slice starts and the store keeps the whole tensor's ranges
+        if plan["stream_ple"]:
+            name = plan["stream_ple"][0]
+            container = next((p for p, _ in tree_flatten(model.leaf_modules())
+                              if p.endswith("ngram_embedding")), None)
+            assert container, f"no {container} container for the n-gram table"
+            params = dict(tree_flatten(model.parameters()))
+            leaves = sorted((p for p in params if p.startswith(container)),
+                            key=lambda p: int(p.split(".")[-2].removesuffix(".weight")))
+            run = 0
+            for p in leaves:
+                store_by_path[p] = (name, tensors[name][0], tuple(params[p].shape), run)
+                run += params[p].shape[0]
+            assert run == plan["table"][name][3][0], (run, plan["table"][name][3][0])
+            store_by_path.pop(mapping[name][0], None)   # many leaves, not one
+        print(f"store: {len(tensors)} arenas, {store.resident_bytes() / 1e9:.2f} GB resident",
+              file=sys.stderr)
+        tick("store")
+
+    # weights: mlx-kquant's loader for the resident set (skip = the store's), and mlx-vlm's own
+    # sanitize for names, norms and conv layout -- the path its load takes for a directory
+    if plan["gguf"]:
+        arrays, codecs = load_gguf(plan["paths"],
+                                   skip=plan["stream_moe"] + plan["stream_ple"])
+        tick("load_gguf (mmap views)")
+        weights, per_tensor = weights_from_gguf(arrays, codecs, mapping, plan["config"],
+                                                skip=set(plan["stream_moe"] + plan["stream_ple"]))
+        tick("weight ops")
+    else:
+        weights, per_tensor = {}, {}
+        for wf in sorted(path.glob("*.safetensors")):
+            weights.update(mx.load(str(wf)))
+    # mlx-vlm's own sanitize: norms, conv layout, expert un-fusing, tied heads. It renames keys,
+    # so run it on the values that go in AND on the keys the leaf swap needs -- the same call, so
+    # the two cannot disagree -- and only then do the bytes go in.
+    if hasattr(model, "sanitize"):
+        weights = model.sanitize(weights)
+        # the same call on the keys the two leaf swaps are keyed on -- sanitize renames
+        # (model.* -> language_model.model.* on a wrapper arch), so ask it one key at a time and
+        # keep the answer, rather than looking an original up in a dict of renamed keys
+        rename = {p: next(iter(model.sanitize({p: mx.zeros(1)})), p) for p in
+                  sorted(set(per_tensor) | set(store_by_path))}
+        per_tensor = {rename.get(p, p): c for p, c in per_tensor.items()}
+        store_by_path = {rename.get(p, p): v for p, v in store_by_path.items()}
+    # mlx-kquant's installer keys on "<module path>.weight" (its own loader normalizes the bare
+    # paths in a checkpoint's config to that) -- which is exactly the shape these keys are in
+    n_kq = install_kquant_modules(model, {(p if p.endswith(".weight") else f"{p}.weight"): c
+                                          for p, c in per_tensor.items()})
+    n_stream = install_streaming(model, store, store_by_path) if store else 0
+    tick("sanitize + install")
+    if plan["gguf"]:
+        model.load_weights(list(weights.items()), strict=False)
+    else:
+        # the library's own installer, the one its load() uses for a checkpoint directory: the
+        # checkpoint's config names which modules are quantized, and this is what builds them
+        load_model_weights(model, plan["config"], weights, path, strict=False)
+    model.eval()
+    tick("load_weights")
+    # strict=False is what lets a checkpoint carry tensors the model has no module for (the MTP
+    # block), so it cannot also be the thing that hides a name that matched nothing: every weight
+    # that landed must be a parameter, and the ones that did not are reported, not dropped
+    flat = dict(tree_flatten(model.parameters()))
+    missed = [k for k, v in weights.items()
+              if k not in flat and v.shape != (1,)]
+    if missed:
+        print(f"warn: {len(missed)} weights matched no module -- "
+              + ", ".join(sorted(missed)[:4]), file=sys.stderr)
+    print(f"loaded: {len(weights)} tensors, {n_kq} kquant modules, {n_stream} streaming",
+          file=sys.stderr)
+
+    from mlx_vlm.generate import stream_generate
+    runner = Processor(tok)
+    prompt = tok.apply_chat_template([{"role": "user", "content": ns.prompt}],
+                                     add_generation_prompt=True, tokenize=False) \
+        if tok.chat_template else ns.prompt
+    print(f"template: {'yes' if tok.chat_template else 'no'}\n", file=sys.stderr)
+    tick("chat template")
+    # the same call mlx-vlm's input prep makes; a tokenizer's __call__ returns a single row
+    # unbatched, so a bare sequence is already the row
+    ids = runner(prompt).input_ids
+    n_prompt = len(ids) if isinstance(ids, list) or getattr(ids, "ndim", 1) < 2 else len(ids[0])
+    num_tokens = 0
+    start, first, ids, texts = time.perf_counter(), None, [], []
+    try:
+        for chunk in stream_generate(model, runner, prompt, max_tokens=ns.max_tokens,
+                                     temperature=ns.temp, top_p=ns.top_p, top_k=ns.top_k,
+                                     min_p=ns.min_p, max_kv_size=ns.ctx_size):
+            if first is None:
+                first = time.perf_counter()
+                tick("prefill")
+            ids.append(int(chunk.token))
+            texts.append(chunk.text)
+            num_tokens += 1
+            print(chunk.text, end="", flush=True)
+    except KeyboardInterrupt:
+        print("\nstopped", file=sys.stderr)
+    tick("generate")
+    elapsed = time.perf_counter() - start
+    print(flush=True)
+    if store:
+        calls = store.hit + store.miss
+        print(f"store: {store.hit}/{calls} hits, {store.bytes_read / 1e6:.0f} MB read in "
+              f"{store.read_s:.1f}s, {store.resolves} resolves, {ns.threads} lanes",
+              file=sys.stderr)
+    # prefill is the prompt through the first token, decode is everything after it -- they are
+    # different costs (compute-bound vs byte-bound), so they get separate rates
+    prefill_s = first - start
+    decode_n, decode_s = num_tokens - 1, elapsed - prefill_s
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss      # bytes on macOS
+    print(f"peak:    {human_bytes(mx.get_peak_memory())} MLX | {human_bytes(rss)} RSS",
+          file=sys.stderr)
+    print(f"prefill: {n_prompt / prefill_s:.0f} tok/s | {n_prompt} tokens in "
+          f"{human_seconds(prefill_s)}", file=sys.stderr)
+    print(f"decode:  {decode_n / decode_s:.0f} tok/s | {decode_n} tokens in "
+          f"{human_seconds(decode_s)}", file=sys.stderr)
+    print(f"sha256:  {hashlib.sha256(''.join(texts).encode()).hexdigest()[:16]}",
+          file=sys.stderr)
+    if rss > ns.guard * 1e6:     # shouts, never kills -- the run already happened
+        print(f"guard: peak RSS {human_bytes(rss)} is over the {human_bytes(ns.guard * 1e6)} "
+              "ceiling", file=sys.stderr)
+    return 0
 
 
 if __name__ == "__main__":
