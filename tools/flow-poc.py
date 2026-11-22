@@ -69,8 +69,10 @@ from transformers.integrations.gguf.gguf_config_mapping import GGUF_CONFIG_ARCHS
 from transformers.integrations.gguf.gguf_tokenizer_mapping import (
     GGUF_TOKENIZER_MAPPING, convert_gguf_tokenizer)
 import mlx_kquant as kq
-from mlx_kquant.codec_geometry import CODEC_GEOMETRY, bytes_per_row as kq_bytes_per_row
-from mlx_kquant.nn import KQuantEmbedding, KQuantSwitchLinear, install_kquant_modules
+from mlx_kquant.codec_geometry import CODEC_GEOMETRY, GATHER_ONLY_CODECS as GATHER_ONLY
+from mlx_kquant.codec_geometry import bytes_per_row as kq_bytes_per_row
+from mlx_kquant.nn import (
+    KQuantEmbedding, KQuantLinear, KQuantSwitchLinear, install_kquant_modules)
 from mlx_vlm.tokenizer_utils import TokenizerWrapper
 from mlx_vlm.utils import get_model_and_args, update_module_configs
 
@@ -415,6 +417,13 @@ def bytes_per_row(codec: str, in_dims: int) -> int:
     return kq_bytes_per_row(codec, in_dims) if codec in CODEC_GEOMETRY else in_dims * BYTES[codec]
 
 
+def logical_in(codec: str, wire_last: int) -> int:
+    """The logical width a wire array of this codec stands in for: its columns are the codec's
+    blocks, ``bytes_per_block`` of them wide, and each block holds ``weights_per_block``."""
+    _gs, _bits, bytes_per_block, weights_per_block = CODEC_GEOMETRY[codec]
+    return wire_last // bytes_per_block * weights_per_block
+
+
 def allocate_slots(capacity: dict, budgets: dict, min_slots: int = 16) -> dict:
     """Slots per streamed tensor, the budget split evenly across the tensors that share it and
     capped at each tensor's own table -- a tensor cannot hold more slices than it has -- with the
@@ -544,8 +553,10 @@ FUSED = {"self_attn.indexer.index_qk_proj.weight":
 
 # The v-side reorder: the converter stores the gated-delta projections with the v-side rows
 # tiled per head group and the tree wants them grouped, the [q | k] prefix rows left where they
-# are. It is a row permutation, so on a quantized tensor every row is a self-contained block and
-# it runs on the wire bytes. It only exists when there are more v heads than key heads (r > 1).
+# are. It is a permutation, so it changes nothing -- but *where* it runs depends on the axis: on a
+# quantized tensor a row is a whole quant block (the row axis is free) while a column is one
+# element of a block (the packed axis is not). It only exists when r > 1, and on a quantized
+# tensor it runs in the leaf, on the activation -- see ``ReorderedKQuantLinear``.
 REORDER = {".attn_gate.weight": (0, 128, 0), ".ssm_alpha.weight": (0, 1, 0),
            ".ssm_beta.weight": (0, 1, 0), ".ssm_a": (0, 1, 0),
            ".ssm_dt.bias": (0, 1, 0), ".ssm_out.weight": (1, 128, 0),
@@ -553,7 +564,7 @@ REORDER = {".attn_gate.weight": (0, 128, 0), ".ssm_alpha.weight": (0, 1, 0),
 REORDER_ARCHS = {"qwen35", "qwen35moe", "qwen4exp"}
 # qwen4exp is in it: the converter's qwen4exp class inherits the same
 # _LinearAttentionVReorderBase as qwen35, so its v-side rows are tiled the same way (16 key heads
-# x 3), and the reorder on out_proj fires on quantized bytes -- that is the dequantize path.
+# x 3), so out_proj's reorder fires on quantized bytes -- the one the wire cannot reorder.
 
 
 def name_map(paths, config, arch: str) -> dict:
@@ -596,34 +607,46 @@ def name_map(paths, config, arch: str) -> dict:
 
 
 def packed_axis(ops) -> bool:
-    """An op that permutes along the packed axis: a row there is a whole quant block, so it can
-    only run on values -- the tensor leaves the wire and its leaf stays stock."""
+    """An op that permutes along the packed axis: a column there is one element of a quant block,
+    not a whole one, so the wire bytes cannot be reordered in place."""
     return any(op[0] == "reorder" and op[1] for op in ops)
+
+
+def needs_values(ops, codec) -> bool:
+    """A quantized tensor that has to leave the wire to take its reorder: only a codec with no
+    matmul (mlx-kquant decodes its rows and rejects the matmul ops), whose leaf stays stock. Every
+    other quantized landing keeps its bytes and has the permutation applied in the leaf."""
+    return packed_axis(ops) and codec in GATHER_ONLY
+
+
+def reorder_index(op) -> list:
+    """The permutation a reorder applies to the axis it reorders: the first ``front`` elements
+    stay where the converter left them, the rest are tiled per head group."""
+    _, _axis, hd, front, k, r = op
+    tiled = [b * hd + d for b in [j * k + g for g in range(k) for j in range(r)]
+             for d in range(hd)]
+    return [*range(front), *(front + i for i in tiled)]
 
 
 def run_ops(value, ops, config, quantized=False):
     """The layout ops, run in mlx on the file's own bytes -- graph nodes on mmap views, nothing
-    materialized. A reorder along the packed axis is the one that cannot: a row there is a whole
-    quant block, so it runs on values and the leaf stays stock."""
+    materialized. A reorder on a quantized tensor is the one not run here: on the packed axis a
+    column is part of a block, and on the row axis a gather is still a copy, so the leaf applies
+    it to the activation instead -- see ``ReorderedKQuantLinear``."""
     for op in ops:
         kind = op[0]
-        if kind == "reshape_last" and not quantized and value.ndim == 2:
+        if kind == "reorder" and quantized:
+            continue                        # the leaf runs it, on the activation
+        if kind == "reshape_last" and value.ndim == 2:
             value = value.reshape(*value.shape, 1)      # mlx's conv layout, a view
-        elif kind == "reshape_row" and not quantized and value.ndim == 1:
+        elif kind == "reshape_row" and value.ndim == 1:
             value = value.reshape(1, *value.shape)      # a 1-output Linear, stored flat
-        elif kind == "log_negate" and not quantized:
+        elif kind == "log_negate":
             value = mx.log(-value)                      # the gate, stored as -exp(A_log)
-        elif kind == "minus_one" and not quantized:
+        elif kind == "minus_one":
             value = value - 1       # a zero-centred gamma, which the converter stored as 1 + w
         elif kind == "reorder":
-            _, axis, hd, front, k, r = op
-            idx = mx.array([b * hd + d for b in [j * k + g for g in range(k) for j in range(r)]
-                            for d in range(hd)], dtype=mx.int32)
-            if axis:
-                value = mx.take(value, idx, axis=1)
-            else:
-                value = (mx.concatenate([value[: front], mx.take(value[front:], idx, axis=0)])
-                         if front else mx.take(value, idx, axis=0))
+            value = mx.take(value, mx.array(reorder_index(op), dtype=mx.int32), axis=op[1])
         else:
             raise ValueError(f"op {kind} is not wired")
     return value
@@ -808,6 +831,57 @@ def gather(x, slots, weight, scales, bias, codec):
 
 
 GATHER = mx.compile(gather)     # mlx-vlm compiles its own; this one is flow's
+
+
+class ReorderedKQuantLinear(KQuantLinear):
+    """A kquant leaf that keeps the file's own wire bytes and applies the converter's reorder to
+    the activation instead of to the weight.
+
+    A reorder is a permutation, and on a quantized tensor a permuted axis costs a gather: a copy
+    the size of the tensor, of bytes the leaf only reads through anyway. So the leaf keeps its
+    bytes and moves the permutation to what the matmul multiplies them by -- on the row axis it
+    permutes its output (the same dot products, delivered in the model's order), on the packed axis
+    its input (the inverse permutation, so every block still meets the column it was quantized
+    against). The weights are the file's, exactly; nothing is dequantized, nothing copied, and the
+    matmul is mlx-kquant's own, reading the wire.
+
+    A leaf that permutes its rows cannot have a bias -- the bias would take the permutation with it,
+    and that is the mapping's job, not the leaf's. None of the architectures that reorder carry one
+    on these landings.
+    """
+
+    def __init__(self, in_dims, out_dims, bias, codec, perm_x=None, perm_y=None):
+        super().__init__(in_dims, out_dims, bias, codec)
+        # private, so the permutation stays out of the module's parameters -- load_weights would
+        # look for a tensor to put there
+        self._perm_x = mx.array(perm_x, dtype=mx.int32) if perm_x is not None else None
+        self._perm_y = mx.array(perm_y, dtype=mx.int32) if perm_y is not None else None
+
+    def __call__(self, x, lora=None):
+        if self._perm_x is not None:
+            x = mx.take(x, self._perm_x, axis=-1)
+        y = super().__call__(x, lora)
+        return y if self._perm_y is None else mx.take(y, self._perm_y, axis=-1)
+
+
+def install_reordered(model, perms) -> int:
+    """Swap the leaves whose reorder the wire cannot do for the permuted ones -- the weight stays
+    mlx-kquant's own view of the file and the permutation runs on the activation. ``perms`` maps a
+    leaf's path to ``(out_dims, in_dims, codec, perm_x, perm_y)``, the same shape the other leaf
+    swaps key on; run it after mlx-kquant's installer, which builds the leaf this one replaces."""
+    n = [0]
+
+    def replace(path, module):
+        if f"{path}.weight" not in perms:
+            return module
+        n[0] += 1
+        out_dims, in_dims, codec, perm_x, perm_y = perms[f"{path}.weight"]
+        assert perm_y is None or "bias" not in module, f"{path}: a permuted leaf cannot have a bias"
+        return ReorderedKQuantLinear(in_dims, out_dims, "bias" in module, codec, perm_x, perm_y)
+
+    leaves = tree_map_with_path(replace, model.leaf_modules(), is_leaf=nn.Module.is_module)
+    model.update_modules(leaves)
+    return n[0]
 
 
 class StreamingSwitch(KQuantSwitchLinear):
@@ -1176,16 +1250,18 @@ def load_gguf(paths, skip=()) -> tuple:
 
 
 def weights_from_gguf(arrays, codecs, mapping, config, skip=()) -> tuple:
-    """``({hf_path: array}, {hf_path: codec})``, the mapping's ops run in mlx on the file's own
-    bytes. Nothing is dequantized and nothing stored is copied -- the arrays are mmap views and
-    the ops are graph nodes on them. The one exception is an op along the packed axis: it cannot
-    be done on wire bytes, so it runs on dequantized bytes, costs a copy, and leaves the leaf
-    stock rather than kquant. ``skip`` names are the store's -- they get no array here.
+    """``({hf_path: array}, {hf_path: codec}, {hf_path: perm})``, the mapping's ops run in mlx on
+    the file's own bytes. Nothing is dequantized and nothing stored is copied -- the arrays are mmap views and
+    the ops are graph nodes on them. A reorder on a quantized tensor is not run on those bytes
+    either (on the packed axis a column is part of a block, and on the row axis a gather is a
+    copy), so the leaf applies it to the activation -- ``perm`` names the landings that need one.
+    Only a codec with no matmul leaves the wire: it is decoded narrow, and its leaf stays stock.
+    ``skip`` names are the store's -- they get no array here.
 
     A mapping can put more than one source tensor on one target (the fused pair, the stacked
     experts); those are grouped and joined in the order the mapping asks for.
     """
-    weights, per_tensor = {}, {}
+    weights, per_tensor, perms = {}, {}, {}
     sources = {}
     for name, (path, ops) in mapping.items():
         if name not in arrays or name in skip:
@@ -1195,7 +1271,7 @@ def weights_from_gguf(arrays, codecs, mapping, config, skip=()) -> tuple:
         # kquant splits the block into the wire bytes and their scales, and its leaf wants both.
         # A tensor whose op needs values leaves the wire, so its leaf is stock and gets no scales.
         companion = f"{name.rsplit('.', 1)[0]}.scales"          # mlx-kquant's own spelling
-        if companion in arrays and not packed_axis(mapping[name][1]):
+        if companion in arrays and not needs_values(mapping[name][1], codecs.get(name)):
             weights[path[: -len(".weight")] + ".scales" if path.endswith(".weight")
                      else f"{path}.scales"] = arrays[companion]
     for path, group in sources.items():
@@ -1204,23 +1280,37 @@ def weights_from_gguf(arrays, codecs, mapping, config, skip=()) -> tuple:
         if order:     # the module's row order, not the file's: [q | k], not whichever came first
             group = sorted(group, key=lambda n: order.index("." + n.split(".", 2)[2]))
         values = [arrays[n] for n in group]
-        if packed_axis(ops):      # an op that cannot run on packed bytes needs values: a copy,
+        if any(needs_values(ops, codecs.get(n)) for n in group):
+            # the one op that needs values: decoded no wider than the codec's own values are
+            # (the gather-only codecs decode wide -- their scales can pass the float16 range),
             # and the leaf stays stock -- a kquant leaf wants the wire bytes it no longer has
             values = [kq.dequantize(v, arrays[f"{n.rsplit('.', 1)[0]}.scales"], codecs[n],
-                      dtype=mx.float32)
+                      dtype=mx.bfloat16 if codecs[n] in GATHER_ONLY else mx.float16)
                       if n in codecs and codecs[n] in CODEC_GEOMETRY else v
                       for v, n in zip(values, group)]
         # a fused landing is rows: the module's Linear weight is [out, in] and the converter's
         # merge is torch.cat([...], dim=0) -- q's rows, then k's
         value = values[0] if len(values) == 1 else mx.concatenate(values, axis=0)
-        for n in group:             # the codec, when the leaf stays on the wire
-            if codecs.get(n) and not packed_axis(ops):
-                per_tensor[path if path.endswith(".weight") else f"{path}.weight"] = codecs[n]
         quantized = any(codecs.get(n) for n in group)
+        for n in group:             # the codec, when the leaf stays on the wire
+            if codecs.get(n) and not needs_values(ops, codecs[n]):
+                per_tensor[path if path.endswith(".weight") else f"{path}.weight"] = codecs[n]
+        # a quantized landing that needs a reorder keeps its bytes and permutes the activation
+        # instead: the row axis is the leaf's output, the packed axis its input -- and the input
+        # takes the inverse, so every block still meets the column it was quantized against
+        op = next((o for o in ops if o[0] == "reorder"), None)
+        if op is not None and quantized and not needs_values(ops, codecs[group[0]]):
+            idx = reorder_index(op)
+            if op[1]:   # read from the other side of the matmul, it is its own inverse
+                perms[path] = (value.shape[0], logical_in(codecs[group[0]], value.shape[-1]),
+                               codecs[group[0]], sorted(range(len(idx)), key=idx.__getitem__), None)
+            else:
+                perms[path] = (value.shape[0], logical_in(codecs[group[0]], value.shape[-1]),
+                               codecs[group[0]], None, idx)
         # a quantized tensor's wire bytes go in as they are -- the leaf decodes them, so this
         # stays a graph node on an mmap view rather than a copy
         weights[path] = run_ops(value, ops, config, quantized=quantized) if ops else value
-    return weights, per_tensor
+    return weights, per_tensor, perms
 
 
 # ---------------------------------------------------------------------------- the model tree
@@ -1470,11 +1560,12 @@ def main(argv=None):
         arrays, codecs = load_gguf(plan["paths"],
                                    skip=plan["stream_moe"] + plan["stream_ple"])
         tick("load_gguf (mmap views)")
-        weights, per_tensor = weights_from_gguf(arrays, codecs, mapping, plan["config"],
-                                                skip=set(plan["stream_moe"] + plan["stream_ple"]))
+        weights, per_tensor, perms = weights_from_gguf(
+            arrays, codecs, mapping, plan["config"],
+            skip=set(plan["stream_moe"] + plan["stream_ple"]))
         tick("weight ops")
     else:
-        weights, per_tensor = {}, {}
+        weights, per_tensor, perms = {}, {}, {}
         for wf in sorted(path.glob("*.safetensors")):
             weights.update(mx.load(str(wf)))
     # mlx-vlm's own sanitize: norms, conv layout, expert un-fusing, tied heads. It renames keys,
@@ -1486,13 +1577,15 @@ def main(argv=None):
         # (model.* -> language_model.model.* on a wrapper arch), so ask it one key at a time and
         # keep the answer, rather than looking an original up in a dict of renamed keys
         rename = {p: next(iter(model.sanitize({p: mx.zeros(1)})), p) for p in
-                  sorted(set(per_tensor) | set(store_by_path))}
+                  sorted(set(per_tensor) | set(store_by_path) | set(perms))}
         per_tensor = {rename.get(p, p): c for p, c in per_tensor.items()}
         store_by_path = {rename.get(p, p): v for p, v in store_by_path.items()}
+        perms = {rename.get(p, p): v for p, v in perms.items()}
     # mlx-kquant's installer keys on "<module path>.weight" (its own loader normalizes the bare
     # paths in a checkpoint's config to that) -- which is exactly the shape these keys are in
     n_kq = install_kquant_modules(model, {(p if p.endswith(".weight") else f"{p}.weight"): c
                                           for p, c in per_tensor.items()})
+    n_perm = install_reordered(model, perms) if perms else 0
     n_stream = install_streaming(model, store, store_by_path) if store else 0
     tick("sanitize + install")
     if plan["gguf"]:
@@ -1514,8 +1607,8 @@ def main(argv=None):
     if missed:
         print(f"warn: {len(missed)} weights matched no module -- "
               + ", ".join(sorted(missed)[:4]), file=sys.stderr)
-    print(f"loaded: {len(weights)} tensors, {n_kq} kquant modules, {n_stream} streaming",
-          file=sys.stderr)
+    print(f"loaded: {len(weights)} tensors, {n_kq} kquant modules ({n_perm} permuted), "
+          f"{n_stream} streaming", file=sys.stderr)
 
     from mlx_vlm.generate import stream_generate
     runner = Processor(tok)
