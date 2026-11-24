@@ -1,0 +1,121 @@
+"""qwen4exp: the PLE + hyper-connection + QSA-indexer variant of qwen35.
+
+transformers has no builder for it, so the config is flow's, built from the GGUF's own keys. The
+name map is qwen35's plus what only this architecture has.
+"""
+
+from . import qwen35
+
+ARCH = "qwen4exp"
+
+# keys the GGUF cannot state, at HF's own defaults (mlx-vlm's dataclass requires them)
+DEFAULTS = {"output_gate_type": "sigmoid", "split_ngram_parts": 128, "indexer_kv_heads": 1,
+            "rope_parameters": {"rope_type": "default"}}
+
+# HF config key -> GGUF metadata key
+KEYS = {"hidden_size": "embedding_length",
+        "num_hidden_layers": "block_count",
+        "num_attention_heads": "attention.head_count",
+        "num_key_value_heads": "attention.head_count_kv",
+        "head_dim": "attention.key_length",
+        "rms_norm_eps": "attention.layer_norm_rms_epsilon",
+        "max_position_embeddings": "context_length",
+        "full_attention_interval": "full_attention_interval",
+        "linear_conv_kernel_dim": "ssm.conv_kernel",
+        "linear_key_head_dim": "ssm.state_size",
+        "linear_num_key_heads": "ssm.group_count",
+        "num_experts": "expert_count",
+        "num_experts_per_tok": "expert_used_count",
+        "moe_intermediate_size": "expert_feed_forward_length",
+        "shared_expert_intermediate_size": "expert_shared_feed_forward_length",
+        "hc_count": "hyper_connection.count",
+        "hc_lowrank": "hyper_connection.low_rank",
+        "indexer_n_heads": "attention.indexer.head_count",
+        "indexer_head_dim": "attention.indexer.key_length",
+        "indexer_budget": "attention.indexer.top_k",
+        "ple_conv_kernel_size": "ple.conv_kernel",
+        "ngram_size": "ple.ngram_size",
+        "heads_per_ngram": "ple.heads_per_ngram"}
+
+# keys that need arithmetic, not a lookup
+DERIVED = {
+    # the only size an all-MoE checkpoint has for the dense FFN
+    "intermediate_size": lambda m, p: m[f"{p}.expert_shared_feed_forward_length"],
+    "linear_num_value_heads": lambda m, p: m[f"{p}.ssm.inner_size"] // m[f"{p}.ssm.state_size"],
+    "linear_value_head_dim": lambda m, p: m[f"{p}.ssm.state_size"],
+    # llama.cpp numbers the PLE layers from zero, mlx-vlm from one
+    "ple_layer_ids": lambda m, p: [int(x) + 1 for x in m[f"{p}.ple.layers"]],
+    "ngram_vocab_size_base": lambda m, p: min(m[f"{p}.ple.head_vocab_sizes"]) - 1,
+    "layer_types": lambda m, p: ["linear_attention" if r else "full_attention"
+                                 for r in m[f"{p}.attention.recurrent_layers"]],
+    "ple_embed_dim": lambda m, p: m[f"{p}.embedding_length_per_layer_input"] \
+        * m[f"{p}.ple.heads_per_ngram"] * (m[f"{p}.ple.ngram_size"] - 1),
+    "indexer_compress_ratio": lambda m, p: next((c for c in m[f"{p}.attention.compress_ratios"]
+                                                 if c), 4),
+    "rope_parameters": lambda m, p: {
+        "rope_type": "default", "rope_theta": m[f"{p}.rope.freq_base"],
+        "mrope_section": [s for s in m[f"{p}.rope.dimension_sections"] if s],
+        "partial_rotary_factor": m[f"{p}.rope.dimension_count"] / m[f"{p}.attention.key_length"]},
+}
+
+
+def build_config(metadata: dict, names: tuple, prefix: str = ARCH) -> dict:
+    key = lambda name: metadata[f"{prefix}.{name}"]  # noqa: E731
+    config = {"model_type": "qwen4_exp_text", "architectures": ["Qwen4ExpForConditionalGeneration"]}
+    for hf, gguf in KEYS.items():
+        if f"{prefix}.{gguf}" in metadata:
+            config[hf] = key(gguf)
+    for hf, derive in DERIVED.items():
+        config[hf] = derive(metadata, prefix)
+    config.update(DEFAULTS)
+    config["vocab_size"] = metadata["tokenizer.ggml.tokens"]       # a length: arrays are counts
+    config["tie_word_embeddings"] = "output.weight" not in names
+    # the model's eos, not the tokenizer's: the n-gram layer hashes it (it is the context fill value)
+    config["eos_token_id"] = key("ple.eos_token_id") or metadata.get("tokenizer.ggml.eos_token_id")
+    for name, key_name in (("bos_token_id", "tokenizer.ggml.bos_token_id"),
+                           ("pad_token_id", "tokenizer.ggml.padding_token_id")):
+        config[name] = metadata.get(key_name)
+    return config
+
+
+# qwen35's names, plus PLE, the hyper-connections (which replace every layer norm here) and the
+# QSA indexer -- whose one fused Linear the checkpoint writes as two, q rows then k rows
+NAME_MAP = qwen35.NAME_MAP | {
+    ".ple_key.weight": ".ple.key_proj.weight",
+    ".ple_value.weight": ".ple.value_proj.weight",
+    ".ple_norm_key.weight": ".ple.norm_key.weight",
+    ".ple_norm_query.weight": ".ple.norm_query.weight",
+    ".ple_norm_conv.weight": ".ple.norm_conv.weight",
+    ".ple_conv1d.weight": ".ple.conv1d.weight",
+    ".hc_attn_down.weight": ".attn_hyper_connection.input_mix_weight_down.weight",
+    ".hc_attn_up.weight": ".attn_hyper_connection.input_mix_weight_up.weight",
+    ".hc_attn_inject.weight": ".attn_hyper_connection.block_inject_weight.weight",
+    ".hc_attn_norm.weight": ".attn_hyper_connection.hc_norm.weight",
+    ".hc_ffn_down.weight": ".mlp_hyper_connection.input_mix_weight_down.weight",
+    ".hc_ffn_up.weight": ".mlp_hyper_connection.input_mix_weight_up.weight",
+    ".hc_ffn_inject.weight": ".mlp_hyper_connection.block_inject_weight.weight",
+    ".hc_ffn_norm.weight": ".mlp_hyper_connection.hc_norm.weight",
+    ".indexer.q_norm.weight": ".self_attn.indexer.q_layernorm.weight",
+    ".indexer.k_norm.weight": ".self_attn.indexer.k_layernorm.weight",
+    ".indexer.q_proj.weight": ".self_attn.indexer.index_qk_proj.weight",
+    ".indexer.k_proj.weight": ".self_attn.indexer.index_qk_proj.weight",
+}
+
+# the final hyper-connection mixer is the last op before the head -- there is no model.norm
+ROOT_MAP = qwen35.ROOT_MAP | {
+    "output_hc_down.weight": "model.hyper_connection_mixer.input_mix_weight_down.weight",
+    "output_hc_up.weight": "model.hyper_connection_mixer.input_mix_weight_up.weight",
+    "output_hc_norm.weight": "model.hyper_connection_mixer.hc_norm.weight",
+}
+
+MODEL_TYPE = "qwen4_exp"
+
+PREFIX = "language_model."
+
+# llama.cpp writes every norm as 1 + w because transformers' classes are zero-centred, and
+# mlx-vlm's are too, so the file's number has to come back down by one
+OPS = {name: "minus_one" for name in [
+    "output_hc_norm.weight", ".hc_attn_norm.weight", ".hc_ffn_norm.weight",
+    ".attn_q_norm.weight", ".attn_k_norm.weight", ".indexer.q_norm.weight",
+    ".indexer.k_norm.weight", ".ple_norm_key.weight", ".ple_norm_query.weight",
+    ".ple_norm_conv.weight"]} | qwen35.OPS

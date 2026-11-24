@@ -7,12 +7,11 @@ name = "flow"
 version = "0.0.1"
 description = "Streaming AI inference engine"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { file = "LICENSE" }
 authors = [{ name = "David Cavazos" }]
 dependencies = [
     "mlx",
-    "mlx-lm",
     "mlx-vlm",
     "mlx-kquant",
     "fastapi",
@@ -23,7 +22,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["psutil", "pytest"]
+dev = ["pytest"]
 
 [project.scripts]
 flow = "flow.cli:main"

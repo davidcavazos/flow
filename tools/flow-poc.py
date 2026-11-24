@@ -3,14 +3,13 @@
 
 Everything that already has a library is a library call:
 
-  the header      the stdlib's -- mmap, struct and a walk of the kv pairs and tensor infos, in
-                  plain Python, once per file (the libraries' readers pay a per-element numpy
-                  view for the 250k-entry vocabulary the GGUF carries in its header)
-  the config      ``AutoConfig.from_pretrained(dir, gguf_file=...)`` -- transformers' fast
-                  builders where they have the arch, gguf-py's legacy reader for every other
+  the header      flow's (flow.formats.gguf.header) -- mmap, struct and a walk of the kv pairs and
+                  tensor infos, in plain Python, once per file
+  the config      flow's (flow.formats.gguf.config) -- transformers' torch-free builders where they
+                  have the arch, flow's own architecture files where they do not
   the name map    ``get_gguf_conversion_mapping`` -- transformers' per-arch mapping, whose
                   renamings and ops are run here, in mlx, on the file's own bytes
-  the tokenizer   ``AutoTokenizer.from_pretrained(dir, gguf_file=...)`` in mlx-vlm's
+  the tokenizer   flow's (flow.tokenizer) -- transformers' builder fed the header walk, in mlx-vlm's
                   ``TokenizerWrapper``
   the model       mlx-vlm's own ``get_model_and_args``, ``ModelConfig``, module tree,
                   ``sanitize`` and ``load_weights`` -- the path its ``load`` takes for a
@@ -48,7 +47,6 @@ import fcntl
 import hashlib
 import importlib
 import math
-import mmap
 import os
 import resource
 import struct
@@ -59,17 +57,18 @@ from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
-import jinja2
 import mlx.core as mx
 import mlx.nn as nn
-from gguf.constants import GGMLQuantizationType, MODEL_ARCH, MODEL_ARCH_NAMES
+from gguf.constants import MODEL_ARCH, MODEL_ARCH_NAMES
 from gguf.tensor_mapping import get_tensor_name_map
 from mlx.utils import tree_flatten, tree_map_with_path
 from transformers import AutoConfig, AutoTokenizer
-from transformers.integrations.gguf.gguf_config_mapping import GGUF_CONFIG_ARCHS
-from transformers.integrations.gguf.gguf_tokenizer_mapping import (
-    GGUF_TOKENIZER_MAPPING, convert_gguf_tokenizer)
 import mlx_kquant as kq
+from flow.formats.gguf import config as flow_config
+from flow.formats.gguf import header as flow_header
+from flow.formats.gguf import models as flow_models
+from flow.formats.gguf.header import TOKEN_KEYS
+from flow.tokenizer import build_gguf
 from mlx_kquant.codec_geometry import CODEC_GEOMETRY, GATHER_ONLY_CODECS as GATHER_ONLY
 from mlx_kquant.codec_geometry import bytes_per_row as kq_bytes_per_row
 from mlx_kquant.nn import (
@@ -77,21 +76,7 @@ from mlx_kquant.nn import (
 from mlx_vlm.tokenizer_utils import TokenizerWrapper
 from mlx_vlm.utils import get_model_and_args, update_module_configs
 
-# The header walk is the stdlib's (mmap + struct, below): transformers' GGUF reader imports torch
-# at module scope and this tool runs on mlx alone, and gguf-py's torch-free reader costs a numpy
-# view per element of every metadata array -- 3.3 s on a file that ships its vocabulary. The name
-# map and the codec ids stay gguf-py's, and every other torch-free building block transformers
-# has (its config builders, its tokenizer builder) is called directly.
-NATIVE = {0: ("float32", 4), 1: ("float16", 2), 30: ("bfloat16", 2),
-          24: ("int8", 1), 25: ("int16", 2), 26: ("int32", 4), 27: ("int64", 8)}
-BYTES = {"float32": 4, "float16": 2, "bfloat16": 2, "int8": 1, "int16": 2, "int32": 4, "int64": 8}
-# gguf-py names 34 of the codecs on the wire; mlx-kquant decodes a few newer ones, and it is the
-# authority on those (it is the code that decodes them) -- q2_0 (ggml type 42) among them.
-# Type 43 is deliberately absent: stq1_0 and mxfp8 share it and mlx-kquant's loader tells them
-# apart by the tensor's span, which a table of ids cannot.
-EXTRA_IDS = {39: "mxfp4", 40: "nvfp4", 42: "q2_0", 142: "pq2_0", 143: "ptq1_0"}
-GGML_NAME = {int(v): k.lower() for k, v in GGMLQuantizationType.__members__.items()}
-GGML_NAME |= EXTRA_IDS
+NATIVE, BYTES, GGML_NAME = flow_header.NATIVE, flow_header.BYTES, flow_header.CODEC
 
 F_RDAHEAD, F_NOCACHE = 45, 48  # macOS's real cache knobs, from <sys/fcntl.h>: fcntl commands
 _libc = ctypes.CDLL(None)       # mlock/munlock live here; --pin pins the arenas with it
@@ -163,267 +148,33 @@ def tick(label: str) -> None:
     _T0 = now
 
 
-# ------------------------------------------------------------------ the two registry patches
-# Transformers owns the GGUF->HF mapping for the architectures it knows. Adding one is a
-# registry entry, not a fork -- this is the whole qwen4exp patch, and the only one the test
-# corpus needs (llama.cpp's gguf-py has the authoritative multi-arch TensorNameMap including
-# qwen4exp; the installed 0.19 has neither it nor a size for q2_0).
-def qwen4exp_config(metadata: dict, tensor_names: tuple, prefix: str = "qwen4exp") -> dict:
-    key = lambda name: metadata[f"{prefix}.{name}"]  # noqa: E731
-    head_dim = key("attention.key_length")
-    return {
-        "model_type": "qwen4_exp_text",
-        "architectures": ["Qwen4ExpForConditionalGeneration"],
-        "vocab_size": metadata["tokenizer.ggml.tokens"],       # a length: the reader keeps counts
-        "hidden_size": key("embedding_length"),
-        "num_hidden_layers": key("block_count"),
-        "num_attention_heads": key("attention.head_count"),
-        "num_key_value_heads": key("attention.head_count_kv"),
-        "head_dim": head_dim,
-        "rms_norm_eps": key("attention.layer_norm_rms_epsilon"),
-        "max_position_embeddings": key("context_length"),
-        "full_attention_interval": key("full_attention_interval"),
-        "linear_conv_kernel_dim": key("ssm.conv_kernel"),
-        "linear_key_head_dim": key("ssm.state_size"),
-        "linear_num_key_heads": key("ssm.group_count"),
-        "linear_num_value_heads": key("ssm.inner_size") // key("ssm.state_size"),
-        "linear_value_head_dim": key("ssm.state_size"),
-        "num_experts": key("expert_count"),
-        "num_experts_per_tok": key("expert_used_count"),
-        "moe_intermediate_size": key("expert_feed_forward_length"),
-        "shared_expert_intermediate_size": key("expert_shared_feed_forward_length"),
-        # an all-MoE checkpoint has no dense FFN for llama.cpp to describe, so the key is
-        # absent and the mapping omits it; mlx-vlm requires it, and the shared expert is the
-        # only size it could be
-        "intermediate_size": key("expert_shared_feed_forward_length"),
-        "rope_parameters": {
-            "rope_theta": key("rope.freq_base"),
-            "mrope_section": [s for s in key("rope.dimension_sections") if s],
-            "partial_rotary_factor": key("rope.dimension_count") / head_dim,
-        },
-        "tie_word_embeddings": "output.weight" not in tensor_names,
-        # the model's eos, not the tokenizer's: llama.cpp's converter writes ple.eos_token_id
-        # straight from the HF config's eos, and this architecture needs it -- the n-gram layer
-        # hashes it (it is the context fill value). Generation still stops on the tokenizer's.
-        "eos_token_id": metadata.get(f"{prefix}.ple.eos_token_id")
-        or metadata.get("tokenizer.ggml.eos_token_id"),
-        # two keys the GGUF cannot state, taken from the reference config.json (and mlx-vlm's own
-        # defaults, which agree): the gate activation on the gated-delta norm -- whose class raises
-        # on transformers' None -- and the n-gram table's shard count, 128 shards of 2,500,012
-        # rows. The shard count only moves leaf granularity, not values: the file writes the table
-        # as one tensor either way.
-        "output_gate_type": "sigmoid",
-        "split_ngram_parts": 128,
-        "bos_token_id": metadata.get("tokenizer.ggml.bos_token_id"),
-        "pad_token_id": metadata.get("tokenizer.ggml.padding_token_id"),
-        # mlx-vlm's own fields, spelled its way
-        "hc_count": key("hyper_connection.count"),
-        "hc_lowrank": key("hyper_connection.low_rank"),
-        "indexer_n_heads": key("attention.indexer.head_count"),
-        "indexer_kv_heads": 1,
-        "indexer_head_dim": key("attention.indexer.key_length"),
-        "indexer_budget": key("attention.indexer.top_k"),
-        "indexer_compress_ratio": next((c for c in key("attention.compress_ratios") if c), 4),
-        # llama.cpp numbers the PLE layers from zero, mlx-vlm from one
-        "ple_layer_ids": [int(x) + 1 for x in key("ple.layers")],
-        "ple_embed_dim": key("embedding_length_per_layer_input") * key("ple.heads_per_ngram")
-        * (key("ple.ngram_size") - 1),
-        "ple_conv_kernel_size": key("ple.conv_kernel"),
-        "ngram_size": key("ple.ngram_size"),
-        "heads_per_ngram": key("ple.heads_per_ngram"),
-        "ngram_vocab_size_base": min(key("ple.head_vocab_sizes")) - 1,
-        "layer_types": ["linear_attention" if r else "full_attention"
-                        for r in key("attention.recurrent_layers")],
-    }
-
-
-# qwen4exp's own rows of the name table, in the table's section below: PLE (the n-gram lookup),
-# hyper-connections (which replace every layer norm on this arch), and the QSA indexer. The
-# transformers path that would supply this map (GGUF_ARCHS["qwen4exp"]) needs torch, and the pinned
-# gguf-py has no entry for the architecture, so the table is flow's.
-QWEN4EXP = {
-    ".ple_key.weight": ".ple.key_proj.weight",
-    ".ple_value.weight": ".ple.value_proj.weight",
-    ".ple_norm_key.weight": ".ple.norm_key.weight",
-    ".ple_norm_query.weight": ".ple.norm_query.weight",
-    ".ple_norm_conv.weight": ".ple.norm_conv.weight",
-    ".ple_conv1d.weight": ".ple.conv1d.weight",
-    ".hc_attn_down.weight": ".attn_hyper_connection.input_mix_weight_down.weight",
-    ".hc_attn_up.weight": ".attn_hyper_connection.input_mix_weight_up.weight",
-    ".hc_attn_inject.weight": ".attn_hyper_connection.block_inject_weight.weight",
-    ".hc_attn_norm.weight": ".attn_hyper_connection.hc_norm.weight",
-    ".hc_ffn_down.weight": ".mlp_hyper_connection.input_mix_weight_down.weight",
-    ".hc_ffn_up.weight": ".mlp_hyper_connection.input_mix_weight_up.weight",
-    ".hc_ffn_inject.weight": ".mlp_hyper_connection.block_inject_weight.weight",
-    ".hc_ffn_norm.weight": ".mlp_hyper_connection.hc_norm.weight",
-    ".indexer.q_norm.weight": ".self_attn.indexer.q_layernorm.weight",
-    ".indexer.k_norm.weight": ".self_attn.indexer.k_layernorm.weight",
-    # the checkpoint splits the indexer's one fused Linear; the rows are [q | k] in that order
-    ".indexer.q_proj.weight": ".self_attn.indexer.index_qk_proj.weight",
-    ".indexer.k_proj.weight": ".self_attn.indexer.index_qk_proj.weight",
-}
-
-
-# The arch-gated patches. A builder for an architecture transformers' registry cannot name at
-# all, and a fix for one whose config the registry builds wrong -- both keyed by arch, so an
-# architecture that needs neither runs on the libraries untouched, and a patch cannot move a
-# key that is a scalar somewhere else.
-CONFIG_PATCH = {"qwen4exp": qwen4exp_config}
-# (an architecture whose name map the libraries cannot serve gets rows in NAME_TABLE, not a patch)
-
-# Keys a GGUF physically cannot state, at the values HF's own dataclass defaults use -- a file
-# carries a rope theta, never a rope *type*. Transformers' builders can only set what the file
-# says, so they omit these; mlx-vlm's dataclasses require them, and its own __post_init__ turns
-# HF's spelling (rope_type) into its own (type). Filled, never overwriting: the file wins whenever
-# it says anything. This is the only generic patch; everything else is keyed by architecture.
-HF_DEFAULTS = {"rope_parameters": {"rope_type": "default"}}
-
-
-def fill_hf_defaults(config: dict) -> dict:
-    for key, defaults in HF_DEFAULTS.items():
-        if not isinstance(config.get(key), dict):
-            continue
-        for name, value in defaults.items():
-            config[key].setdefault(name, value)
-    return config
-
-
-def gemma4_config_fix(config: dict) -> dict:
-    """gemma4: the file states the kv heads as one number per layer (it is a hybrid); the config
-    class wants one int. transformers' own lfm2 builder takes the max for the same reason."""
-    for key in ("num_key_value_heads", "num_attention_heads"):
-        if isinstance(config.get(key), list):
-            config[key] = max(config[key])
-    return config
-
-
-CONFIG_FIX = {"gemma4": gemma4_config_fix, "gemma4_text": gemma4_config_fix}
-
-# mlx-vlm chooses its module by the config's model_type, and the GGUF config builders name the
-# text config (qwen3_5_text) where the canonical checkpoint names the wrapper (qwen3_5, with a
-# nested text_config). The wrapper is the canonical one, so that is the one to build -- keyed by
-# arch, and only where the two spellings exist at all.
-MODULE = {"qwen35": "qwen3_5", "qwen35moe": "qwen3_5_moe", "qwen4exp": "qwen4_exp"}
-
+# ------------------------------------------------------------------ the registry patches
+# the config builders, the name tables and the tokenizer are flow's --
+# flow.formats.gguf.{config,models}; an architecture with no file in
+# flow.formats.gguf.models runs on the libraries untouched.
 
 # ---------------------------------------------------------------------------- gguf, via libraries
-def shards(path: Path) -> list:
-    """Every file of a split checkpoint, in order: llama.cpp writes the metadata into the
-    first part only, and every part lists its own tensors."""
-    path = Path(path).expanduser()
-    if "-00001-of-" not in path.name:
-        return [path]
-    stem = path.name.split("-00001-of-")[0]
-    found = sorted(p for p in path.parent.glob(f"{stem}-*-of-*.gguf") if p.exists())
-    return found or [path]
+shards = flow_header.shards   # every file of a split checkpoint, in order
 
-
-# The header walk, in the stdlib: two counts, ``kv_count`` (key, type, value) pairs,
-# ``tensor_count`` (name, ndims, dims, type, position) records, an alignment pad, the data. All
-# little-endian, all plain Python. gguf-py's reader is the library and reads the same bytes, but
-# it hands every element of every KV array a numpy view -- on a file whose 250k-entry vocabulary
-# lives in the header that costs 3.3 s a read (this file, measured), and the tool reads the header
-# three times. mmap keeps the walk to the pages the header actually touches: 0.1 s, once.
-SCALAR = {0: ("B", 1), 1: ("b", 1), 2: ("H", 2), 3: ("h", 2), 4: ("I", 4), 5: ("i", 4),
-          6: ("f", 4), 7: ("?", 1), 10: ("Q", 8), 11: ("q", 8), 12: ("d", 8)}
-STR, ARR, ALIGN = 8, 9, 32
-WALKED: dict[str, tuple] = {}
-
-
-def rd_str(buf, off: int) -> tuple[str, int]:
-    n = struct.unpack_from("<Q", buf, off)[0]
-    return bytes(buf[off + 8: off + 8 + n]).decode("utf-8"), 8 + n
-
-
-def header(path) -> tuple[dict, list, int, set]:
-    """``(metadata, [(name, dims, codec id, offset)], data_offset, string arrays)``, once a file.
-    Values are plain Python; the string-array keys are named separately because that is the one
-    thing transformers' reader convention changes about them."""
-    path = str(Path(path).expanduser())
-    if path in WALKED:
-        return WALKED[path]
-    f = open(path, "rb")
-    buf = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-    magic, version, n_tensors, n_kv = struct.unpack_from("<4sIQQ", buf, 0)
-    assert magic == b"GGUF" and version in (2, 3), f"{path}: not a GGUF v2/v3 file"
-    off, meta, str_arrays = 24, {}, set()
-    for _ in range(n_kv):
-        key, n = rd_str(buf, off)
-        off += n
-        kind = struct.unpack_from("<I", buf, off)[0]
-        off += 4
-        if kind == STR:
-            meta[key], n = rd_str(buf, off)
-            off += n
-        elif kind in SCALAR:
-            fmt, size = SCALAR[kind]
-            meta[key] = struct.unpack_from("<" + fmt, buf, off)[0]
-            off += size
-        elif kind == ARR:
-            it, alen = (struct.unpack_from("<IQ", buf, off))
-            off += 12
-            if it == STR:
-                out = []
-                for _ in range(alen):
-                    s, n = rd_str(buf, off)
-                    off += n
-                    out.append(s)
-                str_arrays.add(key)
-            else:
-                fmt, size = SCALAR[it]
-                out = list(struct.unpack_from(f"<{alen}{fmt}", buf, off)) if alen else []
-                off += alen * size
-            meta[key] = out
-        else:
-            raise ValueError(f"kv type {kind} for {key}")
-    tensors = []
-    for _ in range(n_tensors):
-        name, n = rd_str(buf, off)
-        off += n
-        nd = struct.unpack_from("<I", buf, off)[0]
-        off += 4
-        dims = list(struct.unpack_from(f"<{nd}Q", buf, off))
-        off += 8 * nd
-        codec, pos = struct.unpack_from("<IQ", buf, off)
-        off += 12
-        tensors.append((name, dims, codec, pos))
-    out = (meta, tensors, off + (-off % meta.get("general.alignment", ALIGN)), str_arrays)
-    WALKED[path] = out
-    return out
-
+# the header walk is flow's (flow.formats.gguf.header): mmap + struct, once a file
 
 def read_metadata(path, keep=()) -> tuple[dict, tuple]:
-    """``(metadata, tensor names)``, spelled the way transformers' own reader spells it so its
-    torch-free builders can be handed the result: numeric arrays as lists, string arrays as their
-    length unless named in ``keep`` (the vocabulary and the merge table are what its tokenizer
-    builder asks for), everything else as its value."""
-    meta, tensors, _, str_arrays = header(path)
-    return ({k: (len(v) if k in str_arrays and k not in keep else v)
-             for k, v in meta.items()}, tuple(n for n, _, _, _ in tensors))
-
+    """``(metadata, tensor names)``, spelled the way transformers' own reader spells it: string
+    arrays as their length unless named in ``keep`` (the vocabulary and the merge table are what
+    its tokenizer builder asks for)."""
+    meta, tensors = flow_header.read(path, keep)
+    return meta, tuple(tensors)
 
 def headers(paths) -> dict:
     """``{name: (shard, absolute_offset, nbytes, logical_dims, codec)}`` across every part --
-    the header walk only, so a 40 GB part costs its header. Shapes come back logical
-    (outermost first); the file writes them innermost-first."""
+    the header walk only, so a 40 GB part costs its header."""
     table = {}
     for i, path in enumerate(paths):
-        _meta, tensors, data_offset, _sa = header(path)
-        for name, dims, codec_id, pos in tensors:
-            codec = NATIVE.get(codec_id, (None,))[0] or GGML_NAME[codec_id]
-            shape = tuple(reversed(dims))            # the file writes them innermost-first
-            # the wire size of the whole tensor: rows x the bytes one row costs, mlx-kquant's
-            # own arithmetic for a codec (an element's size for a native one)
-            table[name] = (i, data_offset + pos,
-                           math.prod(shape[:-1]) * bytes_per_row(codec, shape[-1]),
-                           shape, codec)
+        for name, (shape, codec, offset, nbytes) in flow_header.read(path)[1].items():
+            table[name] = (i, offset, nbytes, shape, codec)
     return table
 
-
-def bytes_per_row(codec: str, in_dims: int) -> int:
-    """Wire-byte width of one row -- mlx-kquant's own arithmetic for a codec, else an element."""
-    return kq_bytes_per_row(codec, in_dims) if codec in CODEC_GEOMETRY else in_dims * BYTES[codec]
-
+bytes_per_row = flow_header.bytes_per_row   # mlx-kquant's arithmetic for a codec, else an element
 
 def logical_in(codec: str, wire_last: int) -> int:
     """The logical width a wire array of this codec stands in for: its columns are the codec's
@@ -468,91 +219,8 @@ def bytes_per_slot(codec: str, dims: tuple):
 
 
 # ------------------------------------------------------------------ the name table
-# gguf-py's TensorNameMap -- llama.cpp's own map, and torch-free -- is the general case. It
-# spells names the way *transformers'* tree spells them, and mlx-vlm's tree was written apart
-# from that on the gated-delta block, the router and the stacked experts (measured on the 0.8B:
-# none of gguf-py's qwen35 names land on an mlx-vlm parameter). So the library's map runs where
-# it agrees with the tree mlx-vlm built, and this table is the delta -- keyed by arch, so an
-# architecture the libraries agree on needs nothing. Every landing is checked against the tree.
-NAME_TABLE = {"qwen35": {
-    ".attn_q.weight": ".self_attn.q_proj.weight",
-    ".attn_k.weight": ".self_attn.k_proj.weight",
-    ".attn_v.weight": ".self_attn.v_proj.weight",
-    ".attn_output.weight": ".self_attn.o_proj.weight",
-    ".attn_q_norm.weight": ".self_attn.q_norm.weight",
-    ".attn_k_norm.weight": ".self_attn.k_norm.weight",
-    ".attn_qkv.weight": ".linear_attn.in_proj_qkv.weight",
-    ".attn_gate.weight": ".linear_attn.in_proj_z.weight",
-    ".ssm_conv1d.weight": ".linear_attn.conv1d.weight",
-    ".ssm_norm.weight": ".linear_attn.norm.weight",
-    ".ssm_out.weight": ".linear_attn.out_proj.weight",
-    ".ssm_alpha.weight": ".linear_attn.in_proj_a.weight",
-    ".ssm_beta.weight": ".linear_attn.in_proj_b.weight",
-    ".ssm_a": ".linear_attn.A_log",
-    ".ssm_dt.bias": ".linear_attn.dt_bias",
-    ".attn_norm.weight": ".input_layernorm.weight",
-    ".post_attention_norm.weight": ".post_attention_layernorm.weight",
-    ".ffn_gate.weight": ".mlp.gate_proj.weight",
-    ".ffn_up.weight": ".mlp.up_proj.weight",
-    ".ffn_down.weight": ".mlp.down_proj.weight",
-    # the MoE block: the router gate, the stacked routed experts, the shared expert
-    ".ffn_gate_inp.weight": ".mlp.gate.weight",
-    ".ffn_gate_inp_shexp.weight": ".mlp.shared_expert_gate.weight",
-    ".ffn_gate_exps.weight": ".mlp.switch_mlp.gate_proj.weight",
-    ".ffn_up_exps.weight": ".mlp.switch_mlp.up_proj.weight",
-    ".ffn_down_exps.weight": ".mlp.switch_mlp.down_proj.weight",
-    ".ffn_gate_shexp.weight": ".mlp.shared_expert.gate_proj.weight",
-    ".ffn_up_shexp.weight": ".mlp.shared_expert.up_proj.weight",
-    ".ffn_down_shexp.weight": ".mlp.shared_expert.down_proj.weight",
-}}
-NAME_TABLE["qwen35moe"] = NAME_TABLE["qwen35"]
-# qwen4exp is the qwen35 name shape -- the gated-delta block, the router, the stacked experts --
-# plus what only it has: PLE, hyper-connections in place of every layer norm, and the QSA indexer
-# (whose one fused Linear the checkpoint writes as two, q rows then k rows).
-NAME_TABLE["qwen4exp"] = NAME_TABLE["qwen35"] | QWEN4EXP
-# The wrapper archs (mlx-vlm's qwen3_5 / qwen3_5_moe / qwen4_exp, the canonical spelling) put the
-# text model under language_model., and their sanitize_key only renames the *checkpoint* spellings
-# (model.language_model.*, model.visual*, lm_head*) -- not a plain model.* path. So the names
-# arrive at the tree already prefixed, the way the reference's loader prefixes them.
-PREFIX = {"qwen35": "language_model.", "qwen35moe": "language_model.",
-          "qwen4exp": "language_model."}
-
-ROOT_TABLE = {"token_embd.weight": "model.embed_tokens.weight",
-              "output_norm.weight": "model.norm.weight",
-              "output.weight": "lm_head.weight",
-              # the final hyper-connection mixer, which on this arch is the last op before the
-              # head -- there is no model.norm -- and the n-gram table, which the tree keeps
-              # sharded so main re-keys it per shard rather than landing it here
-              "output_hc_down.weight": "model.hyper_connection_mixer.input_mix_weight_down.weight",
-              "output_hc_up.weight": "model.hyper_connection_mixer.input_mix_weight_up.weight",
-              "output_hc_norm.weight": "model.hyper_connection_mixer.hc_norm.weight"}
-
-# The few layout ops that are neither the mapping's to give (torch) nor the model's own sanitize
-# to do (norms, the conv moveaxis): the conv layout as a view, the gate stored as -exp(A_log),
-# and the router of a 1-output Linear, stored flat. All three only apply to a tensor that is not
-# quantized -- a quantized one stays on the wire and its leaf does the arithmetic.
-OPS = {".ssm_conv1d.weight": "reshape_last", ".ple_conv1d.weight": "reshape_last",
-       ".ssm_a": "log_negate", ".ffn_gate_inp_shexp.weight": "reshape_row"}
-# The zero-centred gammas. llama.cpp's converter writes every norm as 1 + w (conversion/qwen.py:
-# "norm.weight" -> data + 1, plus the *_norm/q_layernorm names the generic rule misses), because
-# transformers' classes for this arch are zero-centred -- and mlx-vlm's Qwen4ExpRMSNorm is too, so
-# the file's number has to come back down by one. The gated norm on the gated-delta block is the
-# exception the converter names (plain w, initialised to ones), so it gets nothing.
-OPS_ARCH = {"qwen4exp": {"output_hc_norm.weight": "minus_one",
-                         ".hc_attn_norm.weight": "minus_one",
-                         ".hc_ffn_norm.weight": "minus_one",
-                         ".attn_q_norm.weight": "minus_one",
-                         ".attn_k_norm.weight": "minus_one",
-                         ".indexer.q_norm.weight": "minus_one",
-                         ".indexer.k_norm.weight": "minus_one",
-                         ".ple_norm_key.weight": "minus_one",
-                         ".ple_norm_query.weight": "minus_one",
-                         ".ple_norm_conv.weight": "minus_one"}}
-
-
-def op_for(arch: str, suffix: str):
-    """The op a name needs: the architecture's own table first, the shared one otherwise."""
-    return OPS_ARCH.get(arch, {}).get(suffix) or OPS.get(suffix)
+# the tables are flow's (flow.formats.gguf.models): one file per architecture, and an
+# architecture with no file needs nothing -- the libraries agree on its names.
 
 # One module tree landing that the file writes as two tensors, in the order the module wants the
 # rows. The order is the converter's, not the file's -- it lists its tensors in its own order.
@@ -577,13 +245,16 @@ REORDER_ARCHS = {"qwen35", "qwen35moe", "qwen4exp"}
 
 def name_map(paths, config, arch: str) -> dict:
     """``{gguf_name: (hf_path, [ops])}`` -- the table where mlx-vlm and gguf-py spell the name
-    apart, gguf-py's map everywhere else, plus the reorder the converter needs undoing. The last
-    hop is the model's own sanitize, run once over the whole dict in main."""
+    apart (flow.formats.gguf.models), gguf-py's map everywhere else, plus the reorder the
+    converter needs undoing. The last hop is the model's own sanitize, run in main."""
     meta, _ = read_metadata(paths[0])
     # every part of a split checkpoint: llama.cpp writes the metadata into part 1 and distributes
     # the tensors over all of them, so the first part's names are not the model's names
     names = list(headers(paths))
-    table = NAME_TABLE.get(arch)
+    module = flow_models.get(arch)
+    table = getattr(module, "NAME_MAP", None)
+    root, prefix, ops_table = getattr(module, "ROOT_MAP", {}), getattr(module, "PREFIX", ""), \
+        getattr(module, "OPS", {})
     tmap = get_tensor_name_map(getattr(MODEL_ARCH, arch.upper()),
                                meta[f"{arch}.block_count"]) if table is None else None
     aliased = {canon: key for key, (t, canon) in tmap.mapping.items() if key != canon} \
@@ -596,16 +267,14 @@ def name_map(paths, config, arch: str) -> dict:
         base = name[: -len(".weight")] if name.endswith(".weight") else name
         if table and suffix in table:
             path = f"model.layers.{name.split('.')[1]}{table[suffix]}"
-        elif name in ROOT_TABLE:
-            path = ROOT_TABLE[name]
+        elif name in root:
+            path = root[name]
         elif aliased.get(base):
             path = aliased[base]
         else:
             path = name
-        if arch in PREFIX:
-            path = PREFIX[arch] + path
-        op = op_for(arch, suffix)
-        ops = [(op,)] if op else []
+        path = prefix + path
+        ops = [(ops_table[suffix],)] if suffix in ops_table else []
         if arch in REORDER_ARCHS and r > 1 and suffix in REORDER:
             axis, hd, front = REORDER[suffix]
             front = 2 * config["linear_key_head_dim"] * k if front == "2kd" else front
@@ -1161,98 +830,8 @@ class StreamingEmbedding(KQuantEmbedding):
 
 
 # ----------------------------------------------------------------------------------- tokenizer
-def _raise(message):
-    """The ``raise_exception`` global HF chat templates call."""
-    raise ValueError(message)
-
-
-def _strftime(format, *a, **kw):
-    """The ``strftime`` global, called as ``strftime(format, date, utc=...)``."""
-    import datetime
-
-    date = a[0] if a else datetime.datetime.now()
-    return date.strftime(format)
-
-
-def tokenizer_of(paths):
-    """``(tokenizer, tokenizer_config, ids)`` for a file, built by transformers' own GGUF builder
-    -- fed the metadata the header walk read. The library's ``get_gguf_tokenizer`` is these lines
-    plus a call to its own reader, and its reader is the thing that imports torch.
-    """
-    meta, _ = read_metadata(paths[0], ("tokenizer.ggml.tokens", "tokenizer.ggml.merges"))
-    grouped = {group: {name: meta[f"tokenizer.{key}"] for key, name in renames.items()
-                       if f"tokenizer.{key}" in meta}
-               for group, renames in GGUF_TOKENIZER_MAPPING.items()}
-    arch, tokenizer, config = meta["general.architecture"], grouped["tokenizer"], \
-        grouped["tokenizer_config"]
-    if tokenizer.get("tokenizer_type") == "llama":
-        # older files have no flag, and llama.cpp adds BOS to a sentencepiece vocabulary that
-        # does not say otherwise
-        config.setdefault("add_bos_token", True)
-    elif tokenizer.get("tokenizer_type") == "gemma4":
-        config["add_bos_token"] = False       # the reference tokenizer adds no BOS
-    for name, key in (("bos_token", "bos_token_id"), ("eos_token", "eos_token_id"),
-                      ("unk_token", "unknown_token_id"), ("pad_token", "padding_token_id")):
-        tid = meta.get(f"tokenizer.ggml.{key}")
-        config[name] = tokenizer["tokens"][tid] if tid is not None else None
-    tok, _ = convert_gguf_tokenizer(arch, tokenizer)
-    return tok, config, {k: meta.get(f"tokenizer.ggml.{k}") for k in
-                         ("eos_token_id", "bos_token_id", "padding_token_id")}
-
-
-class GGUFTokenizer:
-    """transformers' builder's tokenizer behind the interface mlx-vlm asks its tokenizers for:
-    ``get_vocab``, ``apply_chat_template``, ``encode``/``decode``, the special ids, and the
-    HF-style ``__call__`` its input prep uses. Building the tokenizer is the library's; the
-    renderer is jinja2 with the two globals the templates call, and the ids are the file's.
-    """
-
-    def __init__(self, tok, config, ids):
-        self.tok, self.config = tok, config
-        self.chat_template = config.get("chat_template")
-        self.eos_token_id, self.bos_token_id, self.pad_token_id = (
-            ids.get("eos_token_id"), ids.get("bos_token_id"), ids.get("padding_token_id"))
-        self.eos_token, self.bos_token, self.pad_token = (None, None, None)
-        self.all_special_ids = []
-        self.tokenizer = self
-
-    def get_vocab(self):
-        return self.tok.get_vocab()
-
-    def encode(self, text, add_special_tokens=True):
-        return self.tok.encode(text, add_special_tokens=add_special_tokens).ids
-
-    def decode(self, ids):
-        return self.tok.decode(list(ids))
-
-    def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
-        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
-        env.globals.update({"raise_exception": _raise, "strftime": _strftime})
-        context = {"messages": messages, "tools": tools,
-                   "add_generation_prompt": add_generation_prompt}
-        context.update(kwargs)
-        return env.from_string(self.chat_template).render(**context)
-
-    def apply_chat_template(self, messages, tools=None, add_generation_prompt=True,
-                            tokenize=True, **kwargs):
-        out = self.render(messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                          **kwargs)
-        return self.encode(out, add_special_tokens=False) if tokenize else out
-
-    def __call__(self, prompts, add_special_tokens=True, padding=True, padding_side="left",
-                 return_tensors="mlx", **kwargs):
-        batch = prompts if isinstance(prompts, list) else [prompts]
-        ids = [self.encode(p, add_special_tokens=add_special_tokens) for p in batch]
-        width = max(len(i) for i in ids)
-        pad = self.pad_token_id if self.pad_token_id is not None else self.eos_token_id
-        rows, mask = [], []
-        for i in ids:
-            gap = [pad] * (width - len(i))
-            rows.append(gap + i if padding_side == "left" else i + gap)
-            mask.append([0] * (width - len(i)) + [1] * len(i)
-                        if padding_side == "left" else [1] * len(i) + [0] * (width - len(i)))
-        return SimpleNamespace(input_ids=mx.array(rows), attention_mask=mx.array(mask))
-
+# the tokenizer is flow's (flow.tokenizer): transformers' builder fed the header walk, the
+# jinja2 renderer with the globals the chat templates call, and the ids the file carries.
 
 class Processor(TokenizerWrapper):
     """mlx-vlm's own wrapper, made callable: ``prepare_inputs`` calls the processor on the text,
@@ -1316,28 +895,18 @@ def plan_of(path: Path, ns) -> dict:
     if gguf:
         meta, names = read_metadata(paths[0])
         arch = meta["general.architecture"]
-        # the library builds the config wherever it can do it without torch -- its fast builders,
-        # fed the metadata the header walk read. Where its config path needs torch, the
-        # architecture is one this tool does not run yet.
-        builder = GGUF_CONFIG_ARCHS.get(arch) or CONFIG_PATCH.get(arch)
-        if not builder:
-            raise SystemExit(f"config: transformers cannot build a {arch!r} config without torch"
-                             " -- not supported yet")
-        config, source = builder(meta, tuple(names)), "transformers' builder (torch-free)"
-        if arch in CONFIG_PATCH:
-            source = "flow's builder (the library has no torch-free one)"
-        config = fill_hf_defaults(config)     # only the keys the file cannot state
+        # flow's builder: transformers' torch-free builders where it has them, flow's architecture
+        # files where it does not, with the canonical HF defaults on top
+        config, source, gaps = flow_config.build(arch, meta, tuple(names))
+        if gaps:
+            raise SystemExit("config: " + "; ".join(gaps))
     else:
         meta, names, source = {}, (), "the checkpoint's own config.json"
         config = AutoConfig.from_pretrained(str(path)).to_dict()
         table = {n: (0, 0, 0, tuple(int(x) for x in reversed(list(a.shape))), "mlx")
                  for wf in sorted(path.glob("*.safetensors"))
                  for n, a in mx.load(str(wf)).items()}
-    # canonical HF: the arch's own defaults, the file's keys on top, then the arch-gated fix
-    merged = {**AutoConfig.for_model(config.get("model_type", "")).to_dict(), **config}
-    fix = CONFIG_FIX.get(arch) or CONFIG_FIX.get(config.get("model_type", ""))
-    if fix:                     # arch-gated, never blanket: the same key is a scalar elsewhere
-        merged, source = fix(merged), source + " + flow's fix"
+    merged = config
     try:
         _, resolved = get_model_and_args(config=dict(merged))
     except (ValueError, KeyError, NotImplementedError, TypeError) as e:
@@ -1345,8 +914,9 @@ def plan_of(path: Path, ns) -> dict:
     # the canonical checkpoint's config names the *wrapper* (model_type qwen3_5, with vision and a
     # nested text_config); transformers' builder names the text config it just built. mlx-vlm
     # chooses its module by model_type, so the canonical spelling is restored -- keyed by arch.
-    resolved = MODULE.get(arch, resolved)
-    mapping_ok = arch in NAME_TABLE or arch in MODEL_ARCH_NAMES
+    module = flow_models.get(arch)
+    resolved = getattr(module, "MODEL_TYPE", resolved)
+    mapping_ok = bool(getattr(module, "NAME_MAP", None)) or arch in MODEL_ARCH_NAMES
     stream = sorted(n for n, t in table.items()
                     if t[4] in CODEC_GEOMETRY and n.endswith(ns.stream_glob))
     ple = sorted(n for n, t in table.items()
@@ -1357,7 +927,7 @@ def plan_of(path: Path, ns) -> dict:
         ple = []
         merged["ple_layer_ids"] = []
     return {"gguf": gguf, "paths": paths, "names": names, "table": table, "arch": arch,
-            "config": merged,
+            "mapping_ok": mapping_ok, "config": merged,
             "config_source": source, "mlx_model": resolved, "generic_map": not mapping_ok,
             "stream_moe": stream, "stream_ple": ple,
             "resident": sum(t[2] for n, t in table.items() if n not in stream and n not in ple)}
@@ -1383,7 +953,7 @@ def print_plan(plan, ns):
             codecs[codec] = codecs.get(codec, 0) + 1
         emit(f"tensors    {len(plan['table'])}: " + ", ".join(
             f"{c} x{n}" for c, n in sorted(codecs.items(), key=lambda kv: -kv[1])))
-    emit(f"name map   {"flow's table" if plan['arch'] in NAME_TABLE else "gguf-py's map"}"
+    emit(f"name map   {"flow's table" if plan['mapping_ok'] else "gguf-py's map"}"
           f", then the model's own sanitize() -- norms, conv layout, expert un-fusing")
     emit(f"\nresident   {gb(plan['resident'])}"
           f"{'' if plan['stream_moe'] or plan['stream_ple'] else ' -- everything, no store'}")
@@ -1715,8 +1285,8 @@ def main(argv=None):
         return 0
 
     # the tokenizer: the library's, in mlx-vlm's wrapper
-    tok = (GGUFTokenizer(*tokenizer_of(plan["paths"])) if plan["gguf"]
-           else AutoTokenizer.from_pretrained(str(path)))
+    tok = (build_gguf(plan["arch"], read_metadata(plan["paths"][0], TOKEN_KEYS)[0])
+           if plan["gguf"] else AutoTokenizer.from_pretrained(str(path)))
     if ns.chat_template != "auto":
         tok.chat_template = None if ns.chat_template == "off" else Path(ns.chat_template).read_text()
     # mlx-vlm's generate asks the processor for its stopping criteria; the library's tokenizer
