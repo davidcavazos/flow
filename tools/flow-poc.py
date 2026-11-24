@@ -42,6 +42,7 @@ import time
 _T0 = time.perf_counter()       # stamped before the imports, so import cost is visible
 
 import argparse
+import contextlib
 import ctypes
 import fcntl
 import hashlib
@@ -52,7 +53,7 @@ import os
 import resource
 import struct
 import sys
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
@@ -93,6 +94,7 @@ GGML_NAME = {int(v): k.lower() for k, v in GGMLQuantizationType.__members__.item
 GGML_NAME |= EXTRA_IDS
 
 F_RDAHEAD, F_NOCACHE = 45, 48  # macOS's real cache knobs, from <sys/fcntl.h>: fcntl commands
+_libc = ctypes.CDLL(None)       # mlock/munlock live here; --pin pins the arenas with it
 # --verify N: cross-check N streamed rows per leaf against the file (a fresh pread of the same
 # range), and digest the rows each lookup touched so two cache sizes can be diffed line for line.
 # The resident reference for the n-gram table is past the Metal cap on this machine, so the check
@@ -103,6 +105,12 @@ GRAY, RESET = "\033[90m", "\033[0m"
 
 
 # ------------------------------------------------------------------ where the wall clock went
+def n_rows(indices) -> int:
+    """How many rows a leaf call routes -- the meter must not cost a GPU copy to read it
+    (`mx.array(x)` copies), so ask the array for its size and only fall back to a copy."""
+    return int(indices.size) if hasattr(indices, "size") else len(indices)
+
+
 def human_bytes(n) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
         if unit == "B" and n < 1000:
@@ -671,13 +679,18 @@ class Store:
     call bigger than the arena runs in fits. Give the table a budget and it is an ordinary LRU
     again, same code, for a machine that can afford it.
 
-    Ids cross to the host once per call (the LRU has to see them) and go back as mlx arrays;
-    that sync is the per-layer tax the design measures at ~1-10 ms/token, and it is why the
-    leaf skips the host entirely when the arena is the whole table.
+    Ids cross to the host once per call (the LRU has to see them) and go back as mlx arrays.
+    mlx-vlm hands the same indices array to all three projections of a layer, so the first
+    caller's drain answers for the layer (`host_ids`) -- 41 pipeline breaks a token, not 123.
+    That is the cheap half of the tax; the rest is why the leaf skips the host entirely when
+    the arena is the whole table. Pin the arenas and put them in mlx-kquant's residency set by
+    default -- an arena the kernel can reclaim is not a cache, and an arena the GPU has to map
+    per access costs the gather 3-4x past the box's headroom.
     """
 
     def __init__(self, paths, tensors, top_k, moe_budget=0.0, ple_budget=0.0,
-                 threads=8, nocache=False, layer_resolve=True, min_slots=16, stream_rows=8192):
+                 threads=8, nocache=False, layer_resolve=True, min_slots=16, stream_rows=8192,
+                 pin=True, residency=True, ids_memo=True):
         self.tensors = tensors          # name -> (codec, logical_dims, bytes per slice)
         self.paths = [Path(p).expanduser() for p in paths]
         self.fds = {i: os.open(str(p), os.O_RDONLY) for i, p in enumerate(self.paths)}
@@ -689,6 +702,18 @@ class Store:
         self.stream = {n: int(stream_rows) for n, b in self.budgets().items()
                        if not b and math.prod(self.tensors[n][1][1:-1]) == 1}
         self.nocache, self.threads, self.layer_resolve = nocache, max(1, int(threads)), layer_resolve
+        # mlx-kquant's feeder design is "arena_alloc + mlock", and BigMoeOnEdge pins its cache the
+        # same way: the arena is the only copy the gather sees, so its pages must stay put.
+        self.pin, self.pinned, self.pin_failed = bool(pin), 0, 0
+        # ...and the other half of the same design: mlx-kquant's own residency set keeps the
+        # arena's GPU mappings resident without spending MLX's wired budget. Unpinned, an arena
+        # over ~1 GB costs the gather 10x (measured: 2.6 ms/call at 4 GB vs 0.27 ms wired).
+        self.residency, self.wired, self.wire_failed = bool(residency), 0, 0
+        # one drain per layer, not per leaf: mlx-vlm hands the SAME indices array to all three
+        # projections, so the first caller's tolist() answers for the layer. Keyed by object
+        # identity and holding the array, so a hit is the same values by construction.
+        self.ids_memo, self.memo, self.memo_miss = bool(ids_memo), 0, 0
+        self.idmemo = None
         if nocache:
             for fd in self.fds.values():        # the arena is the cache, not the page cache
                 fcntl.fcntl(fd, F_NOCACHE, 1)
@@ -703,6 +728,22 @@ class Store:
         self.arenas, self.hot, self.free = {}, {}, {}
         self.hit = self.miss = self.bytes_read = 0
         self.read_s = self.resolves = 0
+        # phase buckets (host wall clock, per bucket) -- where the token actually goes
+        self.t = {k: 0.0 for k in ("sync", "lru", "readwall", "enqueue", "leaf")}
+        self.ncalls = self.nfits = self.nfast = 0
+        # the per-token ledger: the same buckets split by phase, and the counts that go with them
+        # (BigMoeOnEdge reports MiB/token and s/token split into compute, disk and cache -- this
+        # is flow's version, plus the two things only this implementation can see: how many times
+        # a token breaks the GPU's command stream, and how much of the run is the LRU's own book).
+        self.phase = "load"
+        self.phases = ("load", "prefill", "decode")
+        self.p = {ph: defaultdict(float) for ph in self.phases}
+        self.pt = {ph: defaultdict(float) for ph in self.phases}
+        self._stack = []                     # the bucket stack (disjoint buckets, see bucket())
+        self.reads = 0                       # successful preadv calls
+        self.evict = 0                       # victims taken by a miss
+        self.gathers = self.rows = 0         # GPU work actually enqueued, and its rows
+        self.faults = {}                     # sampled at the phase boundary, from main()
         self.seen, self.verified = {}, {}      # --verify: rows checked and digested, per leaf
         for name, (codec, dims, per) in tensors.items():
             n = self.slots[name]
@@ -711,6 +752,11 @@ class Store:
             assert math.prod(shape) == max(n, self.stream.get(name, 0)) * per, name
             arr, view = kq.arena_alloc(shape, 1)
             self.arenas[name] = (arr, view)
+            if self.pin and view.nbytes:
+                self.pin_arena(view)
+            if self.residency and view.nbytes:
+                (self.wired, self.wire_failed) = (self.wired + 1, self.wire_failed) \
+                    if kq.residency_insert(arr) else (self.wired, self.wire_failed + 1)
             self.hot[name], self.free[name] = OrderedDict(), list(range(n))
             if n and n >= dims[0]:      # an arena the size of the table is filled once, right here
                 fd = self.fds[self.ranges[name][0]]
@@ -719,6 +765,116 @@ class Store:
                 self.bytes_read += got
                 self.hot[name] = OrderedDict((e, e) for e in range(dims[0]))
                 self.free[name] = list(range(dims[0], n))
+
+    @contextlib.contextmanager
+    def bucket(self, name):
+        """Wall-clock time in one phase of a streamed-leaf call, summed over the run.
+
+        Buckets are DISJOINT: a bucket reports only the time inside it that was not spent in a
+        bucket nested inside it (the read batch runs inside the LRU pass), so the ledger's columns
+        add up to the token instead of counting the reads twice."""
+        frame = [name, time.perf_counter(), 0.0]
+        self._stack.append(frame)
+        yield
+        d = time.perf_counter() - frame[1] - frame[2]
+        self.t[name] += d
+        self.pt[self.phase][name] += d
+        self._stack.pop()
+        if self._stack:
+            self._stack[-1][2] += d
+
+    def padd(self, key, n=1):
+        """Count something in the current phase (the ledger's per-token denominators)."""
+        self.p[self.phase][key] += n
+
+    def host_ids(self, indices):
+        """This call's expert ids, on the host -- once per layer, not once per leaf.
+
+        mlx-vlm hands the SAME indices array to all three projections, so the first caller's
+        drain answers for the layer: 41 pipeline breaks a token instead of 123. Keyed by object
+        identity, with the array kept alive in the memo, so a hit is the same values by
+        construction -- a layer whose leaves get different arrays simply misses and drains."""
+        if self.ids_memo and self.idmemo is not None and self.idmemo[0] is indices:
+            self.memo += 1
+            self.padd("memo")
+            return self.idmemo[1]
+        self.memo_miss += 1
+        self.padd("drains")
+        ids = mx.array(indices).reshape(-1).tolist()
+        if self.ids_memo:
+            self.idmemo = (indices, ids)
+        return ids
+
+    def ledger(self, phases: list) -> None:
+        """The per-token ledger, phase by phase -- prefill and decode are different costs and
+        averaging them hides both. Columns are ms per token and they add up to the token:
+
+          gpu+engine  time the host spent outside the leaf (the GPU's own work, and the engine)
+          disk wait   the wall clock a call's read batch took -- the only true disk number here
+          cache mgmt  the LRU's own book: hash, dict, eviction, the pool's join
+          host trip   the drain: waiting for the GPU to hand over the ids the LRU needs
+          enqueue     building the mlx nodes and handing them back to the graph
+
+        The disk line reports the aggregate rate the lanes actually delivered and the parallelism
+        they achieved (sum of per-read times over the batch wall) -- flat per-read latency across
+        lane counts is the docs' finding, and this is the counter that shows it. The host line is
+        the one the micro prices at ~120-160 us a break: `breaks/token` is what the cache cannot
+        shrink, and the reason full residency wins.
+        """
+        for phase, tokens, wall, faults in phases:
+            if not tokens or self.p[phase]["calls"] + self.p[phase]["resolves"] == 0:
+                continue
+            p, pt = self.p[phase], self.pt[phase]
+            # the buckets are disjoint (see bucket()), so the leaf's own bookkeeping is its own
+            # column and the five of them are the leaf path; `elsewhere` is the rest of the token
+            leaf = pt["leaf"]
+            disk, lru, sync_, enq = pt["readwall"], pt["lru"], pt["sync"], pt["enqueue"]
+            t = leaf + disk + lru + sync_ + enq
+            out = wall - t
+            ms = 1e3 / tokens
+            calls = p["calls"] or 1
+            reads, rb = p["reads"], p["read_bytes"]
+            hits, misses = p["hits"], p["misses"]
+            rate = 100.0 * hits / (hits + misses) if hits + misses else 0.0
+            agg = rb / disk / 1e6 if disk else 0.0            # MB/s delivered, aggregate
+            para = (p["read_s"] / disk) if disk else 0.0     # lanes actually busy
+            print(f"ledger {phase}: {tokens} tokens in {wall:.2f}s ({tokens/wall:.1f} tok/s)",
+                  file=sys.stderr)
+            # the columns are ATTRIBUTION, not a partition: a compiled call runs on MLX's spot
+            # (one command buffer per call), so the gather's GPU time is charged to submit and then
+            # waited for again at the next drain. The wall row is the truth; the columns say where.
+            print(f"  wall {wall*ms:.1f} ms/token, attributed {t*ms:.1f} ms: "
+                  f"host-trip {sync_*ms:.1f} disk {disk*ms:.1f} "
+                  f"cache {lru*ms:.1f} leaf-book {leaf*ms:.1f} submit {enq*ms:.1f}", file=sys.stderr)
+            print(f"  disk: {reads/tokens:.1f} reads/token {rb/tokens/1e6:.1f} MB/token, "
+                  f"{agg:.0f} MB/s delivered, {(p['read_s']/reads*1e6) if reads else 0:.0f} us/read, "
+                  f"{para:.1f} of {self.threads} lanes busy", file=sys.stderr)
+            print(f"  cache: {rate:.1f}% hit ({hits/tokens:.0f} hits {misses/tokens:.0f} misses "
+                  f"{p['evictions']/tokens:.0f} evicted/token), {p['resolves']/tokens:.0f} resolves, "
+                  f"{p['distinct']/tokens:.0f} distinct/token, {p['fits']/tokens:.1f} fits", file=sys.stderr)
+            print(f"  gpu: {p['gathers']/tokens:.0f} gathers/token, "
+                  f"{(p['rows']/p['gathers']) if p['gathers'] else 0:.1f} rows/gather, "
+                  f"no-host fast path {100.0*p['fast']/calls:.0f}% of calls", file=sys.stderr)
+            br = p["drains"]
+            print(f"  host: {br/tokens:.0f} breaks/token, memo "
+                  f"{p['memo']/(p['memo']+br)*100 if (p['memo']+br) else 0:.0f}% "
+                  f"({p['memo']/tokens:.0f} saved/token), {(sync_+enq)/br*1e6 if br else 0:.0f} "
+                  f"us per break (incl. the GPU work the drain waits for), {calls/tokens:.0f} leaf calls, "
+                  f"faults {(faults[0]/tokens):.0f} min {(faults[1]/tokens):.0f} maj", file=sys.stderr)
+
+    def wire(self):
+        """Commit the residency set once, after every arena is inserted."""
+        return bool(self.residency and self.wired) and bool(kq.residency_commit())
+
+    def pin_arena(self, view):
+        """mlock one arena. A pinned arena cannot be reclaimed, so the reader's writes and the
+        GPU's reads stop paying a fault per page -- measured: 20 faults/read unpinned, 0 pinned."""
+        import numpy as np       # load-time only; the address comes back off the buffer itself
+        base = np.frombuffer(view, dtype=np.uint8).ctypes.data
+        if _libc.mlock(ctypes.c_void_p(base), ctypes.c_size_t(view.nbytes)) == 0:
+            self.pinned += 1
+        else:
+            self.pin_failed += 1
 
     def budgets(self) -> dict:
         """Bytes each streamed tensor may keep: the n-gram table answers to --ple-cache-gb and the
@@ -737,13 +893,16 @@ class Store:
         and fifteen."""
         if name in self.stream:                       # no cache: every lookup is a read
             self.resolves += 1
+            self.padd("resolves")
             want = [int(i) for i in (ids.tolist() if hasattr(ids, "tolist") else ids)]
             assert len(want) <= self.stream[name], f"{name}: {len(want)} rows in a staged arena"
             self.miss += len(want)
             self.read_many([(name, e, i) for i, e in enumerate(want)])
             return list(range(len(want)))             # slot == position in the call
         self.resolves += 1
+        self.padd("resolves")
         want = list(dict.fromkeys(int(i) for i in (ids.tolist() if hasattr(ids, "tolist") else ids)))
+        self.padd("distinct", len(want))
         group = self.group[name] if self.layer_resolve else [name]
         if len(want) > min(self.slots[n] for n in group):
             group = [name]    # a set one arena fits can overflow a sibling's smaller one
@@ -761,6 +920,7 @@ class Store:
             if e in hot:
                 hot.move_to_end(e)                    # the Zipf head should stay put
                 self.hit += 1
+                self.padd("hits")
                 continue
             if free:
                 slot = free.pop(0)
@@ -768,9 +928,12 @@ class Store:
                 victim = next((k for k in hot if k not in want), None)
                 assert victim is not None, f"{name}: nothing to evict that this call wants"
                 slot = hot.pop(victim)                # the victim's slot is the room
+                self.evict += 1
+                self.padd("evictions")
             jobs.append((name, e, slot))
             hot[e] = slot
             self.miss += 1
+            self.padd("misses")
         return jobs
 
     def read_many(self, jobs):
@@ -778,11 +941,12 @@ class Store:
         has no io_uring; pread releases the GIL, so threads are the lanes)."""
         if not jobs:
             return
-        if self.pool is None or len(jobs) == 1:
-            for job in jobs:
-                self.read(*job)
-            return
-        list(self.pool.map(lambda job: self.read(*job), jobs))
+        with self.bucket("readwall"):
+            if self.pool is None or len(jobs) == 1:
+                for job in jobs:
+                    self.read(*job)
+                return
+            list(self.pool.map(lambda job: self.read(*job), jobs))
 
     def read(self, name, expert, slot):
         """One row's byte range, off the file, into the slot that holds it. The memoryview is
@@ -792,7 +956,12 @@ class Store:
         per = self.tensors[name][2]
         start = time.perf_counter()
         got = os.preadv(self.fds[shard], [view[slot * per:(slot + 1) * per]], off + expert * per)
-        self.read_s += time.perf_counter() - start
+        d = time.perf_counter() - start
+        self.read_s += d
+        self.reads += 1
+        self.padd("reads", 1)
+        self.padd("read_s", d)
+        self.padd("read_bytes", got)
         self.bytes_read += got
         assert got == per, (name, expert, got, per)
         self.check(name, expert, slot, shard, off, per)
@@ -902,17 +1071,35 @@ class StreamingSwitch(KQuantSwitchLinear):
 
     def __call__(self, x, indices, sorted_indices=False, x_rows=None):
         if self.table <= self.arena:            # the arena is the whole table: no host
+            self.store.ncalls += 1
+            self.store.nfast += 1
+            self.store.padd("calls")
+            self.store.padd("fast")
+            self.store.padd("gathers")
+            self.store.padd("rows", n_rows(indices))
             return super().__call__(x, indices, sorted_indices, x_rows)
-        ids = mx.array(indices).reshape(-1).tolist()      # the sync; the LRU needs them
-        if len(set(ids)) > self.arena:
-            return self.in_fits(x, ids, x, x_rows)       # more experts than the arena holds
-        slots = mx.array(self.store.slots_for(self.tname, ids), dtype=mx.uint32) \
-            .reshape(mx.array(indices).shape)
+        self.store.ncalls += 1
+        self.store.padd("calls")
+        self.store.padd("gathers")
+        self.store.padd("rows", n_rows(indices))
+        with self.store.bucket("leaf"):
+            with self.store.bucket("sync"):
+                ids = self.store.host_ids(indices)   # the sync; the LRU needs them
+            if len(set(ids)) > self.arena:
+                self.store.nfits += 1
+                self.store.padd("fits")
+                return self.in_fits(x, ids, x, x_rows)   # more experts than the arena holds
+            with self.store.bucket("lru"):
+                slots_list = self.store.slots_for(self.tname, ids)
+            with self.store.bucket("enqueue"):
+                shape = indices.shape if hasattr(indices, "shape") else mx.array(indices).shape
+                slots = mx.array(slots_list, dtype=mx.uint32).reshape(shape)
         # the slots are in the incoming rows' order, which is not sorted, so the plain per-row
         # gather path is the honest one, at prefill sizes as at decode
         if x_rows is not None:
             x = mx.take(x.reshape(-1, x.shape[-1]), mx.array(x_rows).reshape(-1), axis=0)[:, None, :]
-        return GATHER(x, slots, self.weight, self.scales, self.get("bias"), self.kquant_type)
+        with self.store.bucket("enqueue"):
+            return GATHER(x, slots, self.weight, self.scales, self.get("bias"), self.kquant_type)
 
     def in_fits(self, x, ids, indices, x_rows):
         """The call routes to more experts than the arena holds -- an unchunked prefill does --
@@ -1087,15 +1274,27 @@ def install_streaming(model, store, by_path):
     """Swap the streamed leaves for arena-backed ones -- mlx-kquant's installer type-tests
     mlx-lm's classes and will not recognise mlx-vlm's, so this pass keys on the module path.
     ``by_path`` maps a leaf's path to ``(tensor, codec, shape, row_offset)``; the offset is a
-    shard's place in a table the module tree keeps split up, and 0 for a whole tensor."""
+    shard's place in a table the module tree keeps split up, and 0 for a whole tensor.
+
+    With no store it is the same pass and the same reason, only the leaf is mlx-kquant's own:
+    a resident leaf reading the file's wire bytes. That is what makes --no-stream the honest
+    full-residency arm -- without it the switch leaves stay mlx-vlm's, and their affine-quant
+    matmul reads kquant wire bytes as if they were affine-quant ones.
+    """
     n = [0]       # mlx's tree utils flatten arrays, so the swap counts itself
 
     def replace(path, module):
         if f"{path}.weight" not in by_path:
             return module
-        n[0] += 1
         name, codec, shape, offset = by_path[f"{path}.weight"]
+        shape = tuple(module.weight.shape) if shape is None else shape
         assert tuple(module.weight.shape) == shape, (path, module.weight.shape, shape)
+        if isinstance(module, (KQuantLinear, KQuantEmbedding, KQuantSwitchLinear)):
+            return module       # the installer already put a kquant leaf here
+        n[0] += 1
+        if store is None:       # resident: mlx-kquant's own leaf, path-keyed for the same reason
+            return (KQuantEmbedding(shape[0], shape[1], codec) if len(shape) == 2 else
+                    KQuantSwitchLinear(shape[0], shape[1], shape[2], "bias" in module, codec))
         if len(shape) == 2:     # a row-addressable table: an n-gram shard
             return StreamingEmbedding(shape[0], shape[1], codec, store, name, offset)
         return StreamingSwitch(shape[0], shape[1], shape[2], "bias" in module, codec,
@@ -1469,12 +1668,27 @@ def main(argv=None):
                     help="architectures whose v-side reorder runs, comma separated (the A/B). "
                          "Default is the table: qwen35, qwen35moe, qwen4exp -- the converter's "
                          "qwen4exp class inherits the same reorder base qwen35's does")
-    ap.add_argument("--memory-limit-gb", type=float, default=8,
+    ap.add_argument("--memory-limit-gb", type=float, default=16,
                     help="mlx's memory limit, set before anything allocates; the plan budgets "
                          "against it (0 leaves mlx's own, ~2/3 of RAM)")
+    ap.add_argument("--residency", action="store_true", default=True,
+                    help="put the arenas in mlx-kquant's residency set (the GPU side of "
+                         "arena_alloc + mlock); the default, --no-residency is the A/B")
+    ap.add_argument("--no-residency", dest="residency", action="store_false",
+                    help="leave the arenas out of the residency set")
+    ap.add_argument("--pin", action="store_true", default=True,
+                    help="mlock the arenas (mlx-kquant's feeder design: arena_alloc + mlock); "
+                         "the default, --no-pin is the A/B")
+    ap.add_argument("--no-pin", dest="pin", action="store_false",
+                    help="let the kernel reclaim the arenas")
+    ap.add_argument("--ids-memo", action="store_true", default=True,
+                    help="cross the ids to the host once per layer, not once per leaf "
+                         "(mlx-vlm hands the same array to all three projections); the default")
+    ap.add_argument("--no-ids-memo", dest="ids_memo", action="store_false",
+                    help="drain the pipeline at every leaf (the A/B)")
     ap.add_argument("--verify", type=int, default=0,
                     help="cross-check N streamed rows per leaf against the file, and digest them")
-    ap.add_argument("--guard", type=int, default=6000,
+    ap.add_argument("--guard", type=int, default=10240,
                     help="RSS ceiling in MB; shouts on stderr, never kills")
     ns = ap.parse_args(list(argv) if argv is not None else None)
 
@@ -1526,7 +1740,8 @@ def main(argv=None):
                    for n in plan["stream_moe"] + plan["stream_ple"]}
         store = Store(plan["paths"], tensors, int(plan["config"].get("num_experts_per_tok") or 1),
                       ns.moe_cache_gb, ns.ple_cache_gb, ns.threads, ns.nocache,
-                      ns.layer_resolve, ns.min_slots, ns.stream_rows)
+                      ns.layer_resolve, ns.min_slots, ns.stream_rows, ns.pin, ns.residency,
+                      ns.ids_memo)
         for n in plan["stream_moe"] + plan["stream_ple"]:
             store_by_path[mapping[n][0]] = (n, tensors[n][0], tensors[n][1], 0)
         # sanitize renames keys -- the store's leaves must be keyed the way the model names them
@@ -1550,7 +1765,9 @@ def main(argv=None):
                 run += params[p].shape[0]
             assert run == plan["table"][name][3][0], (run, plan["table"][name][3][0])
             store_by_path.pop(mapping[name][0], None)   # many leaves, not one
-        print(f"store: {len(tensors)} arenas, {store.resident_bytes() / 1e9:.2f} GB resident",
+        print(f"store: {len(tensors)} arenas, {store.resident_bytes() / 1e9:.2f} GB resident"
+              + (f", {store.pinned} pinned ({store.pin_failed} failed)" if ns.pin else "")
+              + (f", {store.wired} wired ({store.wire_failed} failed)" if ns.residency else ""),
               file=sys.stderr)
         tick("store")
 
@@ -1585,8 +1802,12 @@ def main(argv=None):
     # paths in a checkpoint's config to that) -- which is exactly the shape these keys are in
     n_kq = install_kquant_modules(model, {(p if p.endswith(".weight") else f"{p}.weight"): c
                                           for p, c in per_tensor.items()})
+
     n_perm = install_reordered(model, perms) if perms else 0
-    n_stream = install_streaming(model, store, store_by_path) if store else 0
+    if not store:       # --no-stream: no arenas, so key the pass off the weights themselves
+        store_by_path = {p: ("", c, None, 0) for p, c in per_tensor.items()}
+    n_stream = install_streaming(model, store, store_by_path) if store else \
+        install_streaming(model, None, store_by_path)   # --no-stream: resident kquant leaves
     tick("sanitize + install")
     if plan["gguf"]:
         model.load_weights(list(weights.items()), strict=False)
@@ -1609,6 +1830,9 @@ def main(argv=None):
               + ", ".join(sorted(missed)[:4]), file=sys.stderr)
     print(f"loaded: {len(weights)} tensors, {n_kq} kquant modules ({n_perm} permuted), "
           f"{n_stream} streaming", file=sys.stderr)
+    if store and ns.residency and store.wired:
+        tick(f"residency commit ({store.wired} arenas wired)")
+        print(f"residency: commit -> {store.wire()}", file=sys.stderr)
 
     from mlx_vlm.generate import stream_generate
     runner = Processor(tok)
@@ -1622,6 +1846,10 @@ def main(argv=None):
     ids = runner(prompt).input_ids
     n_prompt = len(ids) if isinstance(ids, list) or getattr(ids, "ndim", 1) < 2 else len(ids[0])
     num_tokens = 0
+    if store:
+        store.phase = "prefill"        # the ledger's per-token rows split on the first token
+    phase_mark, boundary = [], None
+    r0 = resource.getrusage(resource.RUSAGE_SELF)      # faults during generate, bucketed below
     start, first, ids, texts = time.perf_counter(), None, [], []
     try:
         for chunk in stream_generate(model, runner, prompt, max_tokens=ns.max_tokens,
@@ -1630,6 +1858,12 @@ def main(argv=None):
             if first is None:
                 first = time.perf_counter()
                 tick("prefill")
+                if store:
+                    rb = resource.getrusage(resource.RUSAGE_SELF)
+                    phase_mark.append(("prefill", n_prompt, first - start,
+                                       (rb.ru_minflt - r0.ru_minflt,
+                                        rb.ru_majflt - r0.ru_majflt)))
+                    store.phase, boundary = "decode", rb
             ids.append(int(chunk.token))
             texts.append(chunk.text)
             num_tokens += 1
@@ -1639,10 +1873,39 @@ def main(argv=None):
     tick("generate")
     elapsed = time.perf_counter() - start
     print(flush=True)
+    if store and phase_mark:
+        r_end = resource.getrusage(resource.RUSAGE_SELF)
+        b = boundary or r_end
+        phase_mark.append(("decode", num_tokens - 1, elapsed - (first - start),
+                           (r_end.ru_minflt - b.ru_minflt, r_end.ru_majflt - b.ru_majflt)))
+        store.ledger(phase_mark)
     if store:
         calls = store.hit + store.miss
-        print(f"store: {store.hit}/{calls} hits, {store.bytes_read / 1e6:.0f} MB read in "
-              f"{store.read_s:.1f}s, {store.resolves} resolves, {ns.threads} lanes",
+        rate = 100.0 * store.hit / calls if calls else 0.0
+        print(f"store: {store.hit}/{calls} hits {rate:.1f}%, {store.bytes_read / 1e6:.0f} MB read in "
+              f"{store.read_s:.1f}s, {store.resolves} resolves, {ns.threads} lanes"
+              f", {store.pinned} pinned/{store.pinned + store.pin_failed} tried, "
+              f"{store.wired} wired/{store.wired + store.wire_failed} tried"
+              + (f", ids memo {store.memo}/{store.memo + store.memo_miss} hits" if store.ids_memo
+                 else ", ids memo off"),
+              file=sys.stderr)
+        # where the wall clock went, host side. The buckets are disjoint (a nested bucket is not
+        # also charged to its parent), so leaf-book + sync + lru + reads + enqueue is the leaf path
+        # and the row after the bar is what the run spent outside the leaf at all.
+        b = store.t
+        gen = elapsed if store.resolves else 0.0
+        out = gen - sum(b.values())
+        r1 = resource.getrusage(resource.RUSAGE_SELF)
+        fault_note = (f" | faults min+{r1.ru_minflt - r0.ru_minflt} "
+                      f"maj+{r1.ru_majflt - r0.ru_majflt}")
+        pc = store.ncalls or 1
+        print(f"buckets: leaf {b['leaf']:.2f}s of {gen:.2f}s over {store.ncalls} calls "
+              f"({store.nfast} no-host, {store.nfits} fits) | "
+              f"sync {b['sync']:.2f} ({b['sync']/pc*1e6:.0f}us) "
+              f"lru {b['lru']:.2f} ({b['lru']/pc*1e6:.0f}us) "
+              f"reads {b['readwall']:.2f} ({b['readwall']/pc*1e6:.0f}us) "
+              f"enqueue {b['enqueue']:.2f} ({b['enqueue']/pc*1e6:.0f}us) | elsewhere {out:.2f}"
+              + (fault_note if store.resolves else ""),
               file=sys.stderr)
         if VERIFY:
             rows = sum(store.seen.values())
