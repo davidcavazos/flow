@@ -12,21 +12,18 @@ license = { file = "LICENSE" }
 authors = [{ name = "David Cavazos" }]
 dependencies = [
     "mlx",
-    "mlx-kquant",
+    "mlx-lm",
     "mlx-vlm",
+    "mlx-kquant",
+    "fastapi",
     "gguf",
     "jinja2",
     "tokenizers",
-    "transformers"
+    "transformers",
 ]
 
 [project.optional-dependencies]
-dev = [
-    "llama-cpp-python",
-    "mlx-lm",
-    "psutil",
-    "pytest"
-]
+dev = ["psutil", "pytest"]
 
 [project.scripts]
 flow = "flow.cli:main"
