@@ -9,6 +9,7 @@ import re
 import resource
 import subprocess
 import sys
+import time
 
 GRAY, RESET = "\033[90m", "\033[0m"
 
@@ -154,3 +155,26 @@ def tick_off(*args, **kwargs) -> None:
     """Diagnostics go to stderr; stdout is the report."""
     kwargs.setdefault("file", sys.stderr)
     print(*args, **kwargs)
+
+
+_T0 = time.perf_counter()
+
+
+def tick(label: str) -> None:
+    """Time since the previous tick, on stderr -- one line per phase, so the slow one is named."""
+    global _T0
+    now = time.perf_counter()
+    tick_off(f"time   {label}: {now - _T0:.2f}s")
+    _T0 = now
+
+
+def memline(limit_note: str = "") -> str:
+    """The memory ledger in one line: mlx's device memory, the process's physical footprint and its
+    peak RSS, and the limit the run is under."""
+    import mlx.core as mx
+    foot = physical_footprint_bytes()
+    return (f"memory:  active {human_bytes(mx.get_active_memory())} | "
+            f"cache {human_bytes(mx.get_cache_memory())} | "
+            f"peak {human_bytes(mx.get_peak_memory())} MLX | "
+            f"footprint {human_bytes(foot) if foot is not None else '?'} | "
+            f"peak RSS {human_bytes(peak_rss_bytes())}{limit_note}")

@@ -15,7 +15,17 @@ fill any of these, all optional:
 ``PREFIX``
     A prefix the tree wants on every name (a wrapper model keeps the text model under one).
 ``OPS``
-    Layout ops the loader runs on a tensor: suffix -> op name.
+    Layout ops the loader runs on a tensor: suffix -> ``(op, *params)``.
+``REORDER``
+    Suffix -> ``(axis, head_dim, prefix_rows)``, the permutation the converter applied to this
+    architecture's projections. The tiling factor and the prefix width come from the config.
+``FUSED``
+    Tree path -> the file suffixes that fill it, in the order the module wants the rows, for the one
+    module the file writes as two tensors.
+``STREAMED``
+    The tensors the store may take instead of keeping them resident: ``{name suffix: budget}``, a
+    budget being ``"moe"`` (the expert stacks) or ``"ple"`` (the n-gram table). An architecture with
+    neither has no table, and everything it has is resident.
 ``MODEL_TYPE``
     The mlx-vlm module to use when the config names a nested text config instead.
 

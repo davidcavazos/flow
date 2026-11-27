@@ -114,8 +114,16 @@ PREFIX = "language_model."
 
 # llama.cpp writes every norm as 1 + w because transformers' classes are zero-centred, and
 # mlx-vlm's are too, so the file's number has to come back down by one
-OPS = {name: "minus_one" for name in [
+OPS = {name: ("minus_one",) for name in [
     "output_hc_norm.weight", ".hc_attn_norm.weight", ".hc_ffn_norm.weight",
     ".attn_q_norm.weight", ".attn_k_norm.weight", ".indexer.q_norm.weight",
     ".indexer.k_norm.weight", ".ple_norm_key.weight", ".ple_norm_query.weight",
     ".ple_norm_conv.weight"]} | qwen35.OPS
+
+# the gated-delta projections are tiled the same way qwen35's are
+REORDER = qwen35.REORDER
+
+# the indexer's one fused Linear, which the file writes as two tensors -- the rows are joined in
+# the order the module wants them, which is the converter's order, not the file's
+FUSED = {".self_attn.indexer.index_qk_proj.weight":
+         [".indexer.q_proj.weight", ".indexer.k_proj.weight"]}

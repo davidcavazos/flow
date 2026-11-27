@@ -52,5 +52,19 @@ PREFIX = "language_model."
 
 # layout ops the loader runs: the conv layout as a view, the gate stored as -exp(A_log), and the
 # router of a 1-output Linear, stored flat
-OPS = {".ssm_conv1d.weight": "reshape_last", ".ssm_a": "log_negate",
-       ".ffn_gate_inp_shexp.weight": "reshape_row"}
+OPS = {".ssm_conv1d.weight": ("reshape_last",), ".ssm_a": ("log_negate",),
+       ".ffn_gate_inp_shexp.weight": ("reshape_row",)}
+
+# The v-side reorder: the converter stores the gated-delta projections with the v-side rows tiled
+# per head group and the tree wants them grouped, the [q | k] prefix rows left where they are. It
+# is a permutation, so it changes nothing -- but *where* it runs depends on the axis: on a
+# quantized tensor a row is a whole quant block (the row axis is free) while a column is one
+# element of a block (the packed axis is not), and on the packed axis it runs in the leaf, on the
+# activation. (axis, head_dim, prefix rows); "2kd" = 2 * key_head_dim * num_key_heads.
+REORDER = {".attn_gate.weight": (0, 128, 0), ".ssm_alpha.weight": (0, 1, 0),
+           ".ssm_beta.weight": (0, 1, 0), ".ssm_a": (0, 1, 0),
+           ".ssm_dt.bias": (0, 1, 0), ".ssm_out.weight": (1, 128, 0),
+           ".attn_qkv.weight": (0, 128, "2kd"), ".ssm_conv1d.weight": (0, 128, "2kd")}
+
+# what the store may take instead of keeping resident, and which budget it answers to
+STREAMED = {"_exps.weight": "moe", "per_layer_token_embd.weight": "ple"}

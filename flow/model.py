@@ -42,6 +42,7 @@ class ModelSpec:
     on_disk_bytes: int = 0
     resident_bytes: int = 0                   # what has to be in memory to run
     streamable_bytes: int = 0                 # what can live on SSD instead
+    streamed: list = field(default_factory=list)   # the names flow would put in the store
     supported: bool = False
     gaps: list = field(default_factory=list)  # what would stop `flow run` today
     notes: list = field(default_factory=list)  # anything flow patched or guessed
@@ -86,16 +87,17 @@ class ModelSpec:
                             for name, ref in self.tensors.items()},
                 "tokenizer": tok,
                 "on_disk_bytes": self.on_disk_bytes, "resident_bytes": self.resident_bytes,
-                "streamable_bytes": self.streamable_bytes,
+                "streamable_bytes": self.streamable_bytes, "streamed": list(self.streamed),
                 "supported": self.supported, "gaps": list(self.gaps), "notes": list(self.notes),
                 "summary": self.summary()}
 
 
 @dataclass
 class Model:
-    """A loaded model, ready to run: the tree, its weights, and the tokenizer -- what mlx-vlm's
-    generate path takes, which for a checkpoint directory is its own processor."""
+    """A loaded model, ready to run: the tree, its weights, the tokenizer, and the store behind the
+    tensors that did not fit (None when everything did)."""
 
     spec: ModelSpec
     model: object = None
     tokenizer: object = None
+    store: object = None

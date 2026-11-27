@@ -110,7 +110,21 @@ class Tokenizer:
 
     def wrapper(self):
         """This tokenizer in mlx-vlm's own wrapper -- what its generate path takes."""
-        return TokenizerWrapper(self)
+        return Processor(self)
+
+
+class Processor(TokenizerWrapper):
+    """mlx-vlm's wrapper, made callable: its input prep calls the processor on the text, and
+    ``__getattr__`` cannot forward a special method -- and it asks for ``.tokenizer``, which the
+    wrapper would forward to the *backend* rather than to the tokenizer itself. Two lines of seam
+    over the library's own class; everything else is mlx-vlm's."""
+
+    def __call__(self, *args, **kwargs):
+        return self._tokenizer(*args, **kwargs)
+
+    @property
+    def tokenizer(self):
+        return self._tokenizer
 
 
 def build_gguf(arch: str, metadata: dict) -> Tokenizer:

@@ -1,5 +1,6 @@
 """One package per format. Every plugin exposes ``inspect(path)``, ``build_tokenizer(spec)`` and
-``load(spec)``; nothing else in flow asks which format a spec came from."""
+``load(spec, options)`` (the budgets are the caller's); nothing else in flow asks which format a spec
+came from."""
 
 from pathlib import Path
 

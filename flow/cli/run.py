@@ -1,15 +1,123 @@
-"""``flow run MODEL PROMPT`` -- inspect, load, run one prompt. Not built yet."""
+"""``flow run MODEL PROMPT`` -- inspect, load if it fits, run one prompt.
+
+The answer streams to stdout; the plan, the memory ledger, the timings and the sha256 go to stderr,
+so a pipe gets the answer and nothing else.
+"""
 
 import sys
 
+from flow import config, generate
+from flow.store import plan
+from flow.util import (GRAY, RESET, human_bytes, human_seconds, memline, tick)
+
+WIDTH = 12
+
 
 def add(sub, name):
-    p = sub.add_parser(name, help="run one prompt (not built yet)")
+    p = sub.add_parser(name, help="run one prompt")
     p.add_argument("model", help="a path, or an alias from ~/.flow/config.toml")
     p.add_argument("prompt", nargs="?", default="Tell me a short story")
+    for flag, help_text in (("--max-tokens", "tokens to generate"),
+                            ("--ctx-size", "context size (kv cache)"),
+                            ("--moe-cache-gb", "expert arenas, in GB"),
+                            ("--ple-cache-gb", "the n-gram table's arena, in GB"),
+                            ("--memory-limit-gb", "mlx's memory limit, set before anything allocates")):
+        p.add_argument(flag, type=float if "gb" in flag else int, default=None, help=help_text)
+    p.add_argument("--temp", type=float, default=None, help="sampling temperature (0 = greedy)")
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--json", action="store_true", help="the metrics as JSON, on stderr")
     return p
 
 
 def run(args) -> int:
-    print("flow run: not built yet -- tools/flow-poc.py runs this path", file=sys.stderr)
-    return 1
+    settings = settings_for(args)
+    try:
+        from flow.inspect import inspect
+        spec = inspect(args.model)
+    except FileNotFoundError as e:
+        print(e, file=sys.stderr)
+        return 1
+    tick("inspect")
+    if not spec.supported:
+        print("not supported:", file=sys.stderr)
+        for gap in spec.gaps:
+            print(f"  - {gap}", file=sys.stderr)
+        return 1
+    if not fits(spec, settings):
+        return 1
+    from flow.load import Unsupported, load
+    try:
+        model = load(spec, settings)
+    except Unsupported as e:
+        print(e, file=sys.stderr)
+        return 1
+    tick("load")
+    print(memline(f" | limit {human_bytes(limit_bytes(settings))}"
+                  if settings.get("memory_limit_gb") else ""), file=sys.stderr)
+    try:
+        answer, metrics = generate.generate(model, args.prompt, settings,
+                                            on_token=lambda t: print(t, end="", flush=True))
+    except KeyboardInterrupt:
+        print("\nstopped", file=sys.stderr)
+        return 130
+    print(flush=True)
+    tick("generate")
+    report(metrics, settings, json=args.json)
+    return 0
+
+
+def settings_for(args) -> dict:
+    """The config's settings, with what was typed on the command line on top."""
+    settings = config.model_settings(args.model)
+    for flag in ("max_tokens", "ctx_size", "moe_cache_gb", "ple_cache_gb",
+                 "memory_limit_gb", "temp", "seed"):
+        value = getattr(args, flag, None)
+        if value is not None:
+            settings["temperature" if flag == "temp" else flag] = value
+    return settings
+
+
+def limit_bytes(settings: dict) -> int:
+    return int(settings["memory_limit_gb"] * 1e9)
+
+
+def fits(spec, settings: dict) -> bool:
+    """The whole resident set against the limit mlx is running under -- decided before a single byte
+    is asked for, and reported either way."""
+    refs = {n: spec.tensors[n] for n in spec.streamed}
+    floor = max(int(settings.get("min_slots", 16)), 2 * (spec.summary()["experts_per_token"] or 1))
+    budgets = {n: int(settings.get(f"{kind}_cache_gb", 0) * 1e9)
+               for n in refs for kind in [spec_stream_kind(spec, n)]}
+    arenas = sum(slots * per for slots, per in plan(refs, budgets, floor).values())
+    total = spec.resident_bytes + arenas
+    line = (f"budget   {human_bytes(spec.resident_bytes)} resident + {human_bytes(arenas)} arenas "
+            f"= {human_bytes(total)} against a {human_bytes(limit_bytes(settings))} limit")
+    fits_ = not settings.get("memory_limit_gb") or total <= limit_bytes(settings)
+    print(f"{line} -> {'fits' if fits_ else 'OVER'}", file=sys.stderr)
+    return fits_
+
+
+def spec_stream_kind(spec, name: str) -> str:
+    from flow.formats.gguf import models
+    table = getattr(models.get(spec.arch), "STREAMED", {})
+    return next((table[s] for s in table if name.endswith(s)), "moe")
+
+
+def report(metrics: dict, settings: dict, json: bool = False) -> None:
+    import json as _json
+    if json:
+        print(_json.dumps(metrics, indent=2), file=sys.stderr)
+        return
+    print(memline(f" | limit {human_bytes(limit_bytes(settings))}"
+                  if settings.get("memory_limit_gb") else ""), file=sys.stderr)
+    print(f"prefill: {metrics['prefill_tokens_per_second']:.0f} tok/s | {metrics['prompt_tokens']} "
+          f"tokens in {human_seconds(metrics['prefill_seconds'])}", file=sys.stderr)
+    print(f"decode:  {metrics['decode_tokens_per_second']:.0f} tok/s | {metrics['tokens'] - 1} "
+          f"tokens in {human_seconds(metrics['decode_seconds'])}", file=sys.stderr)
+    store = metrics.get("store")
+    if store:
+        print(f"store:   {store['hits']}/{store['hits'] + store['misses']} hits "
+              f"{store['hit_percent']:.1f}%, {human_bytes(store['bytes_read'])} read, "
+              f"{store['resolves']} resolves, {human_bytes(store['resident_bytes'])} resident",
+              file=sys.stderr)
+    print(f"sha256:  {GRAY}{metrics['sha256'][:16]}{RESET}", file=sys.stderr)
