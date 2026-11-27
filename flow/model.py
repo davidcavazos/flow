@@ -101,3 +101,4 @@ class Model:
     model: object = None
     tokenizer: object = None
     store: object = None
+    keep: object = None                  # what the weights' views look at: the loader's dicts

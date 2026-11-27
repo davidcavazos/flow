@@ -63,6 +63,19 @@ def allocate_slots(capacity: dict, budgets: dict, min_slots: int = 16) -> dict:
     return out
 
 
+def floor_slots(top_k: int, min_slots: int = 16) -> int:
+    """The floor per streamed tensor: a call routes ``top_k`` of them, so it needs slots to land the
+    routings in even on a zero budget. One definition, for the store, the plan and the guard."""
+    return max(int(min_slots), 2 * int(top_k))
+
+
+def minimum(refs: dict, top_k: int, min_slots: int = 16) -> dict:
+    """The plan at a zero budget: every streamed tensor at its floor, which is the least a run can
+    ask for -- the number ``flow inspect`` reports. The guard uses :func:`plan` at whatever the
+    caller asked for; a request under the floor is clamped up to this."""
+    return plan(refs, {n: 0 for n in refs}, floor_slots(top_k, min_slots))
+
+
 def plan(refs: dict, budgets: dict, min_slots: int = 16, stream_rows: int = 8192) -> dict:
     """``{name: (slots, bytes per slot)}`` -- what a run costs, from the file alone, one definition
     for the plan and the store. ``min_slots`` is the floor the caller sets: a stacked tensor needs it
@@ -82,7 +95,7 @@ class Store:
                  layer_resolve: bool = True, pin: bool = True, residency: bool = True):
         self.refs, self.top_k, self.budgets = tensors, top_k, budgets
         self.fds = {ref.file: os.open(ref.file, os.O_RDONLY) for ref in tensors.values()}
-        self.min_slots = max(int(min_slots), 2 * top_k)
+        self.min_slots = floor_slots(top_k, min_slots)
         self.nocache, self.threads, self.layer_resolve = nocache, max(1, int(threads)), layer_resolve
         self.pin, self.residency = bool(pin), bool(residency)
         self.ids_memo = None            # (array, ids): mlx-vlm hands the same array to a layer

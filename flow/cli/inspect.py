@@ -33,6 +33,25 @@ def line(label: str, value) -> None:
     print(f"{label:>{WIDTH}}  {value}")
 
 
+def minimum_memory(spec) -> None:
+    """What the store's caches cost at their floor, and the least a run can ask for -- the store's
+    own plan, at a zero budget, so it is the same number the load-time guard uses."""
+    if not spec.streamed:
+        return
+    from flow.formats.gguf.load import kinds as kinds_for
+    from flow.store import minimum
+    kinds, per = kinds_for(spec), {}
+    for name, (slots, per_slot) in minimum({n: spec.tensors[n] for n in spec.streamed},
+                                           int(spec.summary()["experts_per_token"] or 1)).items():
+        per[kinds[name]] = per.get(kinds[name], 0) + slots * per_slot
+    total = sum(per.values())
+    parts = " + ".join(f"{k} {human_bytes(v)}" for k, v in sorted(per.items()))
+    if total:
+        line("store caches", f"minimum {human_bytes(total)} -- {parts}")
+    line("min memory", f"{human_bytes(spec.resident_bytes + total)} -- resident "
+         f"{human_bytes(spec.resident_bytes)} + {parts}")
+
+
 def print_report(spec) -> None:
     s, tok = spec.summary(), spec.tokenizer
     line("path", spec.path)
@@ -49,6 +68,7 @@ def print_report(spec) -> None:
     line("on disk", f"{human_bytes(spec.on_disk_bytes)} -- resident "
                     f"{human_bytes(spec.resident_bytes)}, streamable "
                     f"{human_bytes(spec.streamable_bytes)}")
+    minimum_memory(spec)
     for note in spec.notes:
         label, _, value = note.partition(": ")
         line(label, value)

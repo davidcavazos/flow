@@ -87,22 +87,29 @@ def load(spec, options: dict | None = None) -> Model:
                       + ", ".join(sorted(missed)[:4]))
     util.tick_off(f"loaded: {len(weights)} tensors, {n_kq} kquant modules ({n_perm} permuted), "
                   f"{n_stream} streaming")
-    return Model(spec=spec, model=model, tokenizer=Processor(spec.tokenizer), store=store)
+    # the weights are graph nodes on the loader's views, so the dicts that hold those views outlive
+    # the loader: dropped here, the views die and the modules read the file's raw bytes instead
+    return Model(spec=spec, model=model, tokenizer=Processor(spec.tokenizer), store=store,
+                 keep=(arrays, codecs, weights))
 
 
 def top_k(spec) -> int:
     return int(spec.summary()["experts_per_token"] or 1)
 
 
+def kinds(spec) -> dict:
+    """``{streamed name: budget kind}``, from the architecture's STREAMED table."""
+    table = getattr(models.get(spec.arch), "STREAMED", {})
+    return {name: next(k for s, k in table.items() if name.endswith(s))
+            for name in spec.streamed}
+
+
 def budgets(spec, options: dict) -> dict:
     """Bytes each streamed tensor may keep -- the PLE table answers to the PLE budget, the rest to
     the MoE budget. A tensor with no budget gets no arena: every lookup reads the file."""
-    table = getattr(models.get(spec.arch), "STREAMED", {})
-    out = {}
-    for name in spec.streamed:
-        kind = next(k for s, k in table.items() if name.endswith(s))
-        out[name] = int(options.get(f"{kind}_cache_gb", 0) * 1e9)
-    return out
+    kinds_ = kinds(spec)
+    return {name: int(options.get(f"{kinds_[name]}_cache_gb", 0) * 1e9)
+            for name in spec.streamed}
 
 
 def ops_suffix(name: str) -> str:
@@ -128,8 +135,9 @@ def shards_for(spec, model, swaps: dict) -> None:
     params = dict(tree_flatten(model.parameters()))
     run = 0
     for p in sorted((p for p in params if p.startswith(container)), key=lambda p: int(p.split(".")[-2])):
-        swaps[f"{p}.weight"] = (name, params[p].dtype if hasattr(params[p], "dtype") else None, None, run)
+        swaps[p] = (name, spec.tensors[name].dtype, tuple(params[p].shape), run)
         run += params[p].shape[0]
+    assert run == spec.tensors[name].shape[0], (run, spec.tensors[name].shape[0])
     swaps.pop(key, None)        # many leaves, not one
 
 
@@ -181,11 +189,6 @@ def weights_of(mapping, arrays, codecs, config, arch: str, skip=()) -> tuple:
                 perms[path] = (value.shape[0], ops.logical_in(codec, value.shape[-1]), codec,
                                None, idx)
         weights[path] = ops.run_ops(value, group_ops, quantized=quantized) if group_ops else value
-    # materialize what the loader hands to load_weights -- left as graph nodes, an op's result is
-    # gone by the time the model runs and the module reads the file's own bytes instead. This is the
-    # resident set (the store's names got no array), so it costs nothing the run would not pay.
-    if weights:
-        mx.eval(*weights.values())
     return weights, per_tensor, perms
 
 

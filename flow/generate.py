@@ -33,18 +33,21 @@ def generate(model, prompt: str, settings: dict, on_token=None) -> tuple[str, di
 
     ids = tok(text).input_ids
     n_prompt = len(ids) if isinstance(ids, list) or getattr(ids, "ndim", 1) < 2 else len(ids[0])
-    start, first, out = time.perf_counter(), None, []
-    for chunk in stream_generate(net, tok, text,
-                                 max_tokens=int(settings.get("max_tokens", 256)),
-                                 temperature=float(settings.get("temperature", 0.0)),
-                                 top_p=float(settings.get("top_p", 1.0)),
-                                 top_k=int(settings.get("top_k", 1)),
-                                 min_p=float(settings.get("min_p", 0.0)),
-                                 max_kv_size=int(settings.get("ctx_size", 1024))):
-        first = first or time.perf_counter()
-        out.append(chunk.text)
-        if on_token:
-            on_token(chunk.text)
+    start, first, out, stopped = time.perf_counter(), None, [], False
+    try:
+        for chunk in stream_generate(net, tok, text,
+                                     max_tokens=int(settings.get("max_tokens", 256)),
+                                     temperature=float(settings.get("temperature", 0.0)),
+                                     top_p=float(settings.get("top_p", 1.0)),
+                                     top_k=int(settings.get("top_k", 1)),
+                                     min_p=float(settings.get("min_p", 0.0)),
+                                     max_kv_size=int(settings.get("ctx_size", 1024))):
+            first = first or time.perf_counter()
+            out.append(chunk.text)
+            if on_token:
+                on_token(chunk.text)
+    except KeyboardInterrupt:
+        stopped = True            # what streamed is the answer; the metrics below report it
     elapsed = time.perf_counter() - start
     prefill_s = (first or start) - start
     n = len(out)
@@ -58,6 +61,7 @@ def generate(model, prompt: str, settings: dict, on_token=None) -> tuple[str, di
         "decode_tokens_per_second": (n - 1) / (elapsed - prefill_s) if n > 1 and elapsed > prefill_s
         else 0.0,
         "sha256": hashlib.sha256("".join(out).encode()).hexdigest(),
+        "stopped": stopped,
     }
     if model.store is not None:
         store = model.store

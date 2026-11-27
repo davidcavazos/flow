@@ -7,7 +7,7 @@ so a pipe gets the answer and nothing else.
 import sys
 
 from flow import config, generate
-from flow.store import plan
+from flow.store import floor_slots, plan
 from flow.util import (GRAY, RESET, human_bytes, human_seconds, memline, tick)
 
 WIDTH = 12
@@ -54,16 +54,14 @@ def run(args) -> int:
     tick("load")
     print(memline(f" | limit {human_bytes(limit_bytes(settings))}"
                   if settings.get("memory_limit_gb") else ""), file=sys.stderr)
-    try:
-        answer, metrics = generate.generate(model, args.prompt, settings,
-                                            on_token=lambda t: print(t, end="", flush=True))
-    except KeyboardInterrupt:
-        print("\nstopped", file=sys.stderr)
-        return 130
+    answer, metrics = generate.generate(model, args.prompt, settings,
+                                        on_token=lambda t: print(t, end="", flush=True))
+    if metrics["stopped"]:
+        print("\nstopped", file=sys.stderr)      # Ctrl-C: the run stopped, the metrics still count
     print(flush=True)
     tick("generate")
     report(metrics, settings, json=args.json)
-    return 0
+    return 130 if metrics["stopped"] else 0
 
 
 def settings_for(args) -> dict:
@@ -84,10 +82,11 @@ def limit_bytes(settings: dict) -> int:
 def fits(spec, settings: dict) -> bool:
     """The whole resident set against the limit mlx is running under -- decided before a single byte
     is asked for, and reported either way."""
+    from flow.formats.gguf.load import budgets as budgets_for     # the arch's STREAMED table
     refs = {n: spec.tensors[n] for n in spec.streamed}
-    floor = max(int(settings.get("min_slots", 16)), 2 * (spec.summary()["experts_per_token"] or 1))
-    budgets = {n: int(settings.get(f"{kind}_cache_gb", 0) * 1e9)
-               for n in refs for kind in [spec_stream_kind(spec, n)]}
+    budgets = budgets_for(spec, settings)
+    floor = floor_slots(int(spec.summary()["experts_per_token"] or 1),
+                        int(settings.get("min_slots", 16)))
     arenas = sum(slots * per for slots, per in plan(refs, budgets, floor).values())
     total = spec.resident_bytes + arenas
     line = (f"budget   {human_bytes(spec.resident_bytes)} resident + {human_bytes(arenas)} arenas "
@@ -95,12 +94,6 @@ def fits(spec, settings: dict) -> bool:
     fits_ = not settings.get("memory_limit_gb") or total <= limit_bytes(settings)
     print(f"{line} -> {'fits' if fits_ else 'OVER'}", file=sys.stderr)
     return fits_
-
-
-def spec_stream_kind(spec, name: str) -> str:
-    from flow.formats.gguf import models
-    table = getattr(models.get(spec.arch), "STREAMED", {})
-    return next((table[s] for s in table if name.endswith(s)), "moe")
 
 
 def report(metrics: dict, settings: dict, json: bool = False) -> None:

@@ -67,7 +67,8 @@ def build_config(metadata: dict, names: tuple, prefix: str = ARCH) -> dict:
             config[hf] = key(gguf)
     for hf, derive in DERIVED.items():
         config[hf] = derive(metadata, prefix)
-    config.update(DEFAULTS)
+    for hf, value in DEFAULTS.items():
+        config.setdefault(hf, value)     # fill what the file cannot state; the file wins
     config["vocab_size"] = metadata["tokenizer.ggml.tokens"]       # a length: arrays are counts
     config["tie_word_embeddings"] = "output.weight" not in names
     # the model's eos, not the tokenizer's: the n-gram layer hashes it (it is the context fill value)
@@ -118,10 +119,15 @@ OPS = {name: ("minus_one",) for name in [
     "output_hc_norm.weight", ".hc_attn_norm.weight", ".hc_ffn_norm.weight",
     ".attn_q_norm.weight", ".attn_k_norm.weight", ".indexer.q_norm.weight",
     ".indexer.k_norm.weight", ".ple_norm_key.weight", ".ple_norm_query.weight",
-    ".ple_norm_conv.weight"]} | qwen35.OPS
+    ".ple_norm_conv.weight"]} | qwen35.OPS | {
+    # the n-gram conv, in mlx's layout -- a view
+    ".ple_conv1d.weight": ("reshape_last",)}
 
 # the gated-delta projections are tiled the same way qwen35's are
 REORDER = qwen35.REORDER
+
+# the expert stacks and the n-gram table, the same two the store takes on qwen35
+STREAMED = qwen35.STREAMED
 
 # the indexer's one fused Linear, which the file writes as two tensors -- the rows are joined in
 # the order the module wants them, which is the converter's order, not the file's
