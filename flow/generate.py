@@ -15,8 +15,22 @@ from mlx_vlm.utils import StoppingCriteria
 from . import util
 
 
+def mlx_kwargs(settings: dict) -> dict:
+    """mlx-vlm's own knobs, passed through when the settings ask for them: the KV quantization and
+    the thinking markers (which decide where an answer's reasoning starts and ends)."""
+    out = {}
+    for key in ("kv_bits", "kv_key_bits", "kv_value_bits", "kv_group_size",
+                "kv_quant_scheme", "quantized_kv_start",
+                "enable_thinking", "thinking_start_token", "thinking_end_token"):
+        if settings.get(key) is not None:
+            out[key] = settings[key]
+    return out
+
+
 def generate(model, prompt: str, settings: dict, on_token=None) -> tuple[str, dict]:
-    """``(answer, metrics)``. ``on_token`` is called per chunk, so a caller can stream the answer."""
+    """``(answer, metrics)``. ``on_token(text, last)`` is called per chunk, so a caller can stream
+    the answer. The text keeps its special tokens -- that is mlx-vlm's default, and the parser needs
+    the markers."""
     tok, net = model.tokenizer, model.model
     # mlx-vlm asks the processor's tokenizer for its stopping criteria, and its own path sets it on
     # the tokenizer it was handed -- so put it there, not on the wrapper in front of it
@@ -41,11 +55,12 @@ def generate(model, prompt: str, settings: dict, on_token=None) -> tuple[str, di
                                      top_p=float(settings.get("top_p", 1.0)),
                                      top_k=int(settings.get("top_k", 1)),
                                      min_p=float(settings.get("min_p", 0.0)),
-                                     max_kv_size=int(settings.get("ctx_size", 1024))):
+                                     max_kv_size=int(settings.get("ctx_size", 1024)),
+                                     **mlx_kwargs(settings)):
             first = first or time.perf_counter()
             out.append(chunk.text)
             if on_token:
-                on_token(chunk.text)
+                on_token(chunk.text, bool(getattr(chunk, "finish_reason", None)))
     except KeyboardInterrupt:
         stopped = True            # what streamed is the answer; the metrics below report it
     elapsed = time.perf_counter() - start

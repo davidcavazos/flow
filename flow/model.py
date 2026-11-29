@@ -66,6 +66,59 @@ class ModelSpec:
                 "experts_per_token": num("num_experts_per_tok", "num_experts_per_token") or 0,
                 "ctx": num("max_position_embeddings", "context_length", "model_max_length")}
 
+    # the KV cache combos worth quoting: f16 and the quantizations that are common, as (K, V)
+    KV_COMBOS = (("f32", "f32"), ("f16", "f16"), ("q8", "q8"), ("q8", "q4"), ("q4", "q4"))
+    # mlx's quantized KV widths, by bits -- anything else stays at the cache's own width
+    KV_BITS = {4: "q4_0", 8: "q8_0", 16: "float16", 32: "float32"}
+
+    def kv_dtype(self, bits) -> str:
+        """The cache dtype a bits setting asks for, as a name :meth:`kv_bytes_per_token` takes."""
+        return self.KV_BITS.get(int(bits) if bits is not None else 16, "float16")
+
+    def kv_layers(self) -> int:
+        """The layers that keep a per-token cache. A hybrid model's linear-attention layers hold a
+        constant-size state, so they cost nothing per token."""
+        types = self.config.get("layer_types") or []
+        return types.count("full_attention") if types else int(self.summary()["layers"] or 0)
+
+    def kv_shape(self) -> tuple:
+        """(kv heads, head size) -- the shape one layer's K (or V) holds for one token."""
+        nested = self.config.get("text_config") or {}
+        get = lambda key: self.config.get(key) if self.config.get(key) is not None \
+            else nested.get(key)
+        heads = get("num_key_value_heads") or get("num_attention_heads") or 1
+        return int(heads), int(get("head_dim") or (get("hidden_size") or 0) // heads)
+
+    def kv_state_bytes(self) -> int:
+        """The constant the hybrid layers hold: each non-per-token layer's recurrent state and its
+        conv window, at f32 -- mlx quantizes the attention cache, not these. Config-derived and
+        generic; a model without them reports 0."""
+        types = self.config.get("layer_types") or []
+        n = len(types) - types.count("full_attention")
+        if not n:
+            return 0
+        c, nested = self.config, self.config.get("text_config") or {}
+        get = lambda key, d=0: c.get(key) if c.get(key) is not None else nested.get(key, d)
+        heads = get("linear_num_value_heads")
+        # one layer's recurrent state is a heads x key x value matrix; its conv window is
+        # (kernel - 1) rows of the projected key+value+gate width
+        state = heads * get("linear_key_head_dim") * get("linear_value_head_dim")
+        conv = max(get("linear_conv_kernel_dim", 1) - 1, 0) * \
+            (2 * get("linear_num_key_heads") * get("linear_key_head_dim")
+             + heads * get("linear_value_head_dim"))
+        return n * (state + conv) * 4
+
+    def kv_bytes_per_token(self, k: str = "f16", v: str = "f16") -> int:
+        """What one cached token costs, at a (K, V) dtype pair. Names go through :mod:`flow.ops`:
+        a codec there, an element size here."""
+        from . import ops
+        heads, head = self.kv_shape()
+        row = {"f32": "float32", "f16": "float16", "bf16": "bfloat16",
+               "q8": "q8_0", "q4": "q4_0"}
+        per_layer = heads * (ops.bytes_per_row(row.get(k, k), head)
+                             + ops.bytes_per_row(row.get(v, v), head))
+        return self.kv_layers() * per_layer
+
     def codec_histogram(self) -> dict:
         counts: dict[str, int] = {}
         for ref in self.tensors.values():
@@ -85,6 +138,8 @@ class ModelSpec:
                 "config": dict(self.config),
                 "tensors": {name: {**vars(ref), "shape": list(ref.shape)}
                             for name, ref in self.tensors.items()},
+                "kv": {f"{k}/{v}": self.kv_bytes_per_token(k, v)
+                       for k, v in (("f16", "f16"), ("q8", "q8"), ("q8", "q4"), ("q4", "q4"))},
                 "tokenizer": tok,
                 "on_disk_bytes": self.on_disk_bytes, "resident_bytes": self.resident_bytes,
                 "streamable_bytes": self.streamable_bytes, "streamed": list(self.streamed),

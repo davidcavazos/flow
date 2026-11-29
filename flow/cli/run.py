@@ -21,7 +21,8 @@ def add(sub, name):
                             ("--ctx-size", "context size (kv cache)"),
                             ("--moe-cache-gb", "expert arenas, in GB"),
                             ("--ple-cache-gb", "the n-gram table's arena, in GB"),
-                            ("--memory-limit-gb", "mlx's memory limit, set before anything allocates")):
+                            ("--memory-limit-gb", "mlx's memory limit, set before anything allocates"),
+                            ("--kv-bits", "KV cache bits: 8 (q8/q8), 4 (q4/q4), 16 (f16)")):
         p.add_argument(flag, type=float if "gb" in flag else int, default=None, help=help_text)
     p.add_argument("--temp", type=float, default=None, help="sampling temperature (0 = greedy)")
     p.add_argument("--seed", type=int, default=None)
@@ -55,7 +56,7 @@ def run(args) -> int:
     print(memline(f" | limit {human_bytes(limit_bytes(settings))}"
                   if settings.get("memory_limit_gb") else ""), file=sys.stderr)
     answer, metrics = generate.generate(model, args.prompt, settings,
-                                        on_token=lambda t: print(t, end="", flush=True))
+                                        on_token=lambda t, last: print(t, end="", flush=True))
     if metrics["stopped"]:
         print("\nstopped", file=sys.stderr)      # Ctrl-C: the run stopped, the metrics still count
     print(flush=True)
@@ -68,7 +69,7 @@ def settings_for(args) -> dict:
     """The config's settings, with what was typed on the command line on top."""
     settings = config.model_settings(args.model)
     for flag in ("max_tokens", "ctx_size", "moe_cache_gb", "ple_cache_gb",
-                 "memory_limit_gb", "temp", "seed"):
+                 "memory_limit_gb", "kv_bits", "temp", "seed"):
         value = getattr(args, flag, None)
         if value is not None:
             settings["temperature" if flag == "temp" else flag] = value
@@ -88,9 +89,14 @@ def fits(spec, settings: dict) -> bool:
     floor = floor_slots(int(spec.summary()["experts_per_token"] or 1),
                         int(settings.get("min_slots", 16)))
     arenas = sum(slots * per for slots, per in plan(refs, budgets, floor).values())
-    total = spec.resident_bytes + arenas
+    dtype = spec.kv_dtype(settings.get("kv_bits"))
+    kv = spec.kv_bytes_per_token(dtype, dtype) * int(settings.get("ctx_size", 0)) \
+        + spec.kv_state_bytes()
+    total = spec.resident_bytes + arenas + kv
     line = (f"budget   {human_bytes(spec.resident_bytes)} resident + {human_bytes(arenas)} arenas "
-            f"= {human_bytes(total)} against a {human_bytes(limit_bytes(settings))} limit")
+            f"+ {human_bytes(kv)} kv ({spec.kv_layers()} per-token layers x "
+            f"{settings.get('ctx_size')}, "
+            f"{dtype}) = {human_bytes(total)} against a {human_bytes(limit_bytes(settings))} limit")
     fits_ = not settings.get("memory_limit_gb") or total <= limit_bytes(settings)
     print(f"{line} -> {'fits' if fits_ else 'OVER'}", file=sys.stderr)
     return fits_

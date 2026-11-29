@@ -52,6 +52,26 @@ def minimum_memory(spec) -> None:
          f"{human_bytes(spec.resident_bytes)} + {parts}")
 
 
+def kv_lines(spec) -> None:
+    """What the cache costs, from the config: per token at each dtype pair worth quoting, the
+    constant the hybrid layers hold, and the whole context at the model's own length. The per-token
+    number counts the per-token layers only -- a gated-delta-net layer's state is the constant."""
+    if not spec.kv_layers():
+        return
+    heads, head = spec.kv_shape()
+    line("kv/token", " | ".join(f"{k}/{v} {human_bytes(spec.kv_bytes_per_token(k, v))}"
+                                for k, v in spec.KV_COMBOS)
+         + f" -- {spec.kv_layers()} per-token layers, {heads} kv heads x {head}")
+    state = spec.kv_state_bytes()
+    if state:
+        line("kv state", f"{human_bytes(state)} f32 -- the hybrid layers, not per token")
+    ctx = spec.summary()["ctx"]
+    if ctx:
+        line(f"kv @ {ctx}", " | ".join(
+            f"{k}/{v} {human_bytes(spec.kv_bytes_per_token(k, v) * ctx + state)}"
+            for k, v in spec.KV_COMBOS))
+
+
 def print_report(spec) -> None:
     s, tok = spec.summary(), spec.tokenizer
     line("path", spec.path)
@@ -68,6 +88,7 @@ def print_report(spec) -> None:
     line("on disk", f"{human_bytes(spec.on_disk_bytes)} -- resident "
                     f"{human_bytes(spec.resident_bytes)}, streamable "
                     f"{human_bytes(spec.streamable_bytes)}")
+    kv_lines(spec)
     minimum_memory(spec)
     for note in spec.notes:
         label, _, value = note.partition(": ")

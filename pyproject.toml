@@ -15,6 +15,7 @@ dependencies = [
     "mlx-vlm",
     "mlx-kquant",
     "fastapi",
+    "uvicorn",
     "gguf",
     "jinja2",
     "tokenizers",

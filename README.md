@@ -50,13 +50,46 @@ architecture  qwen35
    tokenizer  gpt2, vocab 248320, chat template yes
      tensors  320: float32 x133, q4_k x98, q5_k x36, q8_0 x36, q6_k x17
      on disk  521.6 MB -- resident 521.6 MB, streamable 519.6 MB
+    kv/token  f32/f32 32.8 KB | f16/f16 16.4 KB | q8/q8 8.70 KB | q8/q4 6.66 KB | q4/q4 4.61 KB -- 8 per-token layers, 2 kv heads x 256
+    kv state  26.9 MB f32 -- the hybrid layers, not per token
+ kv @ 262144  f32/f32 8.62 GB | f16/f16 4.32 GB | q8/q8 2.31 GB | q8/q4 1.77 GB | q4/q4 1.23 GB
       config  transformers' builder
     name map  flow's table (320 of 320 names)
    supported  yes
 ```
 
-`flow run MODEL PROMPT` and `flow serve [MODEL | CONFIG]` are parsed but not built yet;
-`tools/flow-poc.py` runs that path today.
+The `kv` lines are the cache, from the config: what one token costs at each width worth quoting,
+what the hybrid layers hold as a constant, and what the model's own context length adds up to. The
+cache's own width is the model's compute dtype (f32 for these checkpoints); mlx quantizes at 2, 3,
+4, 5, 6 and 8 bits. They are estimates — measured against reality in `.scratch/NOTES.md`.
+
+### `flow run MODEL PROMPT`
+
+One prompt through the whole path: inspect, load if it fits, generate. The answer streams to stdout;
+the plan, the memory ledger, the timings and the sha256 go to stderr.
+
+### `flow serve [MODEL | CONFIG]`
+
+An OpenAI-compatible endpoint — `/v1/models` and `/v1/chat/completions`, streaming and tool calls —
+over the same inspect, load, generate path as `flow run`. The target is a config file or a model;
+with no target it is `~/.flow/config.toml`, and that file must name at least one model. Every flag
+beats the config, which beats the defaults. Default port 8000.
+
+Models load on demand, against the memory limit — the hard number for all loaded models together:
+
+- loaded: generate and stream
+- not loaded: inspect it — if it cannot fit under the limit, refuse it and move nothing
+- fits but no room: evict least-recently-used until it does, then load
+
+What a model costs is weights + arenas + the KV at its context size and cache width, all from the
+cache lines above. One generation runs at a time.
+
+```sh
+flow serve                                    # ~/.flow/config.toml
+flow serve ~/.flow/config.toml --port 8000
+flow serve my-model --memory-limit-gb 8
+pi -p --no-session --model flow/qwen3.5-0.8b "What is this project about?"
+```
 
 ## Layout
 
@@ -66,6 +99,7 @@ flow/inspect.py    the dispatch: path -> ModelSpec, then the mlx-vlm check
 flow/load.py       the same dispatch, for a spec that passed it
 flow/model.py      ModelSpec — the contract; everything past here is format-agnostic
 flow/config.py     ~/.flow/config.toml
+flow/serve.py      the server: the OpenAI endpoint, the load-on-demand policy, the ledger
 flow/tokenizer.py  format-agnostic tokenizer interface
 flow/util.py       bytes, seconds, host memory
 flow/formats/      one package per format (gguf/, mlx/)
