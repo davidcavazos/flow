@@ -21,7 +21,7 @@ DEFAULTS = {"memory_limit_gb": 16, "moe_cache_gb": 1.0, "ple_cache_gb": 0.0,
             "temperature": None, "top_p": None, "top_k": None, "min_p": None, "seed": 0,
             "enable_thinking": None, "thinking_mode": None, "reasoning_effort": None,
             "thinking_budget": None, "preserve_thinking": None,
-            "ctx_size": 1024, "max_tokens": 265, "threads": 8, "min_slots": 16,
+            "ctx_size": 1024, "max_tokens": 65768, "threads": 8, "min_slots": 16,
             # mlx-vlm's KV quantization: 8 bits for K and V; None keeps the cache at f16
             "kv_bits": 8, "kv_group_size": 64, "quantized_kv_start": 0,
             # turn-boundary checkpoints: in-memory entries, the minimum size, the disk tier
