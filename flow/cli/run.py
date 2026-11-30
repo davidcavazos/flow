@@ -17,15 +17,9 @@ def add(sub, name):
     p = sub.add_parser(name, help="run one prompt")
     p.add_argument("model", help="a path, or an alias from ~/.flow/config.toml")
     p.add_argument("prompt", nargs="?", default="Tell me a short story")
-    for flag, help_text in (("--max-tokens", "tokens to generate"),
-                            ("--ctx-size", "context size (kv cache)"),
-                            ("--moe-cache-gb", "expert arenas, in GB"),
-                            ("--ple-cache-gb", "the n-gram table's arena, in GB"),
-                            ("--memory-limit-gb", "mlx's memory limit, set before anything allocates"),
-                            ("--kv-bits", "KV cache bits: 8 (q8/q8), 4 (q4/q4), 16 (f16)")):
-        p.add_argument(flag, type=float if "gb" in flag else int, default=None, help=help_text)
-    p.add_argument("--temp", type=float, default=None, help="sampling temperature (0 = greedy)")
-    p.add_argument("--seed", type=int, default=None)
+    config.add_flags(p)
+    p.add_argument("--temp", dest="temperature", type=float, default=None,
+                   help="sampling temperature (0 = greedy)")   # the old name still works
     p.add_argument("--json", action="store_true", help="the metrics as JSON, on stderr")
     return p
 
@@ -68,11 +62,7 @@ def run(args) -> int:
 def settings_for(args) -> dict:
     """The config's settings, with what was typed on the command line on top."""
     settings = config.model_settings(args.model)
-    for flag in ("max_tokens", "ctx_size", "moe_cache_gb", "ple_cache_gb",
-                 "memory_limit_gb", "kv_bits", "temp", "seed"):
-        value = getattr(args, flag, None)
-        if value is not None:
-            settings["temperature" if flag == "temp" else flag] = value
+    settings.update(config.typed(args))
     return settings
 
 

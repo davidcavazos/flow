@@ -7,9 +7,10 @@ end of every message before the newest one. The first of those is the instructio
 every conversation starts with, so its checkpoint is shared across sessions.
 
 Memory keeps every checkpoint. The disk tier is opt-in (0 keeps everything in memory) and gets only
-what flow asked for -- an interval checkpoint is not worth an SSD write. The settings:
+what flow asked for -- an interval checkpoint is not worth an SSD write. With the cap off,
+``checkpoints_system_prompt`` still gets the tier, for the shared checkpoint alone. The settings:
 ``checkpoints`` (in-memory entries, 0 turns it off), ``checkpoints_interval`` (tokens),
-``checkpoints_disk_gb``, ``checkpoints_dir``.
+``checkpoints_disk_gb``, ``checkpoints_dir``, ``checkpoints_system_prompt``.
 """
 
 import sys
@@ -68,25 +69,28 @@ def manager_for(settings: dict, model, name: str = "") -> object:
     install_boundaries()
     interval = int(settings.get("checkpoints_interval", MIN_INTERVAL) or 0)
     disk_gb = float(settings.get("checkpoints_disk_gb", 0) or 0)
+    shared = bool(settings.get("checkpoints_system_prompt", False))
     manager = apc.from_env(overrides={
         "enabled": True,
         "checkpoint_entries": entries,
         "checkpoint_interval_tokens": interval,
+        # the cap turns the tier off, except for the shared checkpoint, which asks for it anyway
         "disk_path": str(Path(str(settings.get("checkpoints_dir", "~/.flow/checkpoints/")))
-                         .expanduser()) if disk_gb else None,
+                         .expanduser()) if disk_gb or shared else None,
         "disk_max_gb": disk_gb or None,
     })
     apc.self_check_model_apc(model.model, kv_bits=settings.get("kv_bits"), log=False)
     manager.exact_cache_min_tokens = 1        # flow decides which boundaries are worth storing
     manager.flow_keep = set()                 # the boundaries of the request now running
-    if disk_gb:
+    manager.flow_disk = set()                 # which of them the disk tier keeps
+    if disk_gb or shared:                   # the filter decides what the tier is allowed to keep
         manager.disk = DiskFilter(manager.disk, manager)
         report(name, manager)
     return manager
 
 
 class DiskFilter:
-    """The disk tier, but only for the boundaries flow asked for; the rest stay in memory.
+    """The disk tier, but only for the boundaries flow wants kept; the rest stay in memory.
 
     The manager hands every store to the disk tier when one exists, so the filter sits in front of
     it. Everything else on the tier -- lookups, the write callbacks, the byte counters -- passes
@@ -100,7 +104,7 @@ class DiskFilter:
         return getattr(self.disk, name)
 
     def save_exact_cache(self, cache_hash, token_ids, extra_hash, prompt_cache, **kw):
-        if len(token_ids) not in self.manager.flow_keep:
+        if len(token_ids) not in self.manager.flow_disk:
             return False
         return self.disk.save_exact_cache(cache_hash, token_ids, extra_hash, prompt_cache, **kw)
 
@@ -125,6 +129,14 @@ def report(name: str, manager) -> None:
 
 # the marker the template writes at the end of every message, built so this file stays printable
 CLOSE = chr(60) + "|im_end|" + chr(62)
+
+
+def disk_set(bounds: list, settings: dict) -> set:
+    """The boundaries the disk tier keeps: all of them under a cap; with the cap off, only the
+    shared one (the first) when ``checkpoints_system_prompt`` asked for it."""
+    if not float(settings.get("checkpoints_disk_gb", 0) or 0):
+        return {bounds[0]} if settings.get("checkpoints_system_prompt") and bounds else set()
+    return set(bounds)
 
 
 def boundaries(tok, prompt: str, settings: dict) -> list:

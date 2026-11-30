@@ -217,10 +217,12 @@ class App:
                                      media_type="text/event-stream")
 
     def prompt_of(self, request: ChatRequest, settings: dict) -> str:
+        """The rendered prompt: the request's own template settings win over the ones the settings
+        file, the command line or the model's default supply."""
         return self.tokenizer_of(request).apply_chat_template(
             normalize(request.messages), tools=request.tools,
             add_generation_prompt=True, tokenize=False,
-            **(kwargs_of(request) or {}))
+            **{**generate.template_kwargs(settings), **(kwargs_of(request) or {})})
 
     def tokenizer_of(self, request: ChatRequest):
         return self.m.loaded[request.model].tokenizer
@@ -241,8 +243,8 @@ class App:
         manager = self.m.checkpoints.get(request.model)
         if manager is None:
             return {}
-        manager.flow_keep = set(checkpoints.boundaries(self.tokenizer_of(request), prompt,
-                                                       settings))
+        bounds = checkpoints.boundaries(self.tokenizer_of(request), prompt, settings)
+        manager.flow_keep, manager.flow_disk = set(bounds), checkpoints.disk_set(bounds, settings)
         return {"apc_manager": manager}
 
     async def one(self, request_id, name, model, settings, request) -> JSONResponse:

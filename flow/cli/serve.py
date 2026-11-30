@@ -11,12 +11,7 @@ import sys
 from flow import config
 from flow.util import human_bytes
 
-# the settings a request runs under, and the flags that override them
-FLAGS = {"max_tokens": int, "ctx_size": int, "moe_cache_gb": float, "ple_cache_gb": float,
-         "memory_limit_gb": float, "kv_bits": int, "kv_group_size": int,
-         "quantized_kv_start": int, "threads": int, "seed": int,
-         "checkpoints": int, "checkpoints_interval": int,
-         "checkpoints_disk_gb": float, "checkpoints_dir": str}
+FLAGS = config.KNOBS       # the flags that override the config, which overrides the defaults
 
 
 def add(sub, name):
@@ -25,9 +20,9 @@ def add(sub, name):
                    help="a config file or a model -- default ~/.flow/config.toml")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
-    for flag, kind in FLAGS.items():
-        p.add_argument("--" + flag.replace("_", "-"), type=kind, default=None)
-    p.add_argument("--temp", type=float, default=None, help="sampling temperature (0 = greedy)")
+    config.add_flags(p)
+    p.add_argument("--temp", dest="temperature", type=float, default=None,
+                   help="sampling temperature (0 = greedy)")   # the old name still works
     p.add_argument("--plan", action="store_true",
                    help="print what each model would cost, then serve")
     return p
@@ -50,9 +45,7 @@ def run(args) -> int:
 def resolve(args):
     """``({name: settings}, limit_bytes)`` -- the config under the command line, the command line
     under nothing. A model target serves one model; a config target (or none) serves its table."""
-    override = {flag: getattr(args, flag) for flag in FLAGS}
-    override["temperature"] = args.temp
-    override = {k: v for k, v in override.items() if v is not None}
+    override = config.typed(args)
     target = str(args.target) if args.target else None
 
     path = None
@@ -97,7 +90,9 @@ def plan(models: dict, limit: int, args) -> None:
               f"kv {spec.kv_dtype(settings.get('kv_bits'))}", file=sys.stderr)
     first = next(iter(models.values()))
     disk = first["checkpoints_disk_gb"]
+    shared = first["checkpoints_system_prompt"]
+    tier = "off" if not disk and not shared else f"{disk:.0f} GB" if disk \
+        else "shared checkpoint only"
     print(f"       checkpoints      {first['checkpoints']} entries, min "
-          f"{first['checkpoints_interval']} tok, disk "
-          f"{'off' if not disk else f'{disk:.0f} GB'} at {first['checkpoints_dir']}",
+          f"{first['checkpoints_interval']} tok, disk {tier} at {first['checkpoints_dir']}",
           file=sys.stderr)

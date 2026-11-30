@@ -15,13 +15,25 @@ from mlx_vlm.utils import StoppingCriteria
 from . import util
 
 
+# the thinking settings the chat template reads; unset means the model's own default
+TEMPLATE = ("enable_thinking", "thinking_mode", "reasoning_effort", "preserve_thinking")
+
+
+def template_kwargs(settings: dict) -> dict:
+    """The thinking settings to hand the template -- only the ones someone set."""
+    return {key: settings[key] for key in TEMPLATE if settings.get(key) is not None}
+
+
 def mlx_kwargs(settings: dict) -> dict:
-    """mlx-vlm's own knobs, passed through when the settings ask for them: the KV quantization and
-    the thinking markers (which decide where an answer's reasoning starts and ends)."""
+    """mlx-vlm's own knobs, passed only when someone set them: the KV quantization, the sampling, and
+    the thinking (the markers, the mode, the level -- which the model's own chat template otherwise
+    answers for)."""
     out = {}
     for key in ("kv_bits", "kv_key_bits", "kv_value_bits", "kv_group_size",
                 "kv_quant_scheme", "quantized_kv_start",
-                "enable_thinking", "thinking_start_token", "thinking_end_token"):
+                "enable_thinking", "thinking_start_token", "thinking_end_token",
+                "thinking_mode", "thinking_budget", "preserve_thinking", "reasoning_effort",
+                "temperature", "top_p", "top_k", "min_p"):
         if settings.get(key) is not None:
             out[key] = settings[key]
     return out
@@ -40,7 +52,8 @@ def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | N
     if getattr(backend, "stopping_criteria", None) is None and backend.eos_token_id is not None:
         backend.stopping_criteria = StoppingCriteria([backend.eos_token_id], tokenizer=backend)
     text = tok.apply_chat_template([{"role": "user", "content": prompt}],
-                                   add_generation_prompt=True, tokenize=False) \
+                                   add_generation_prompt=True, tokenize=False,
+                                   **template_kwargs(settings)) \
         if tok.chat_template else prompt
     seed = settings.get("seed")
     if seed is not None:
@@ -53,10 +66,6 @@ def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | N
     cached = 0
     args = {**mlx_kwargs(settings),
             "max_tokens": int(settings.get("max_tokens", 256)),
-            "temperature": float(settings.get("temperature", 0.0)),
-            "top_p": float(settings.get("top_p", 1.0)),
-            "top_k": int(settings.get("top_k", 1)),
-            "min_p": float(settings.get("min_p", 0.0)),
             "max_kv_size": int(settings.get("ctx_size", 1024)),
             **(kwargs or {})}      # the request's own arguments win
     try:

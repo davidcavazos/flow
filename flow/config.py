@@ -16,13 +16,65 @@ def file_for(path=None) -> Path:
 
 # the run settings, overridable per call; the budgets are in GB because that is how a box is quoted
 DEFAULTS = {"memory_limit_gb": 16, "moe_cache_gb": 1.0, "ple_cache_gb": 0.0,
-            "temperature": 0.0, "top_p": 1.0, "top_k": 1, "min_p": 0.0, "seed": 0,
+            # None means no opinion: the model's own generation_config, or the default its chat
+            # template carries, answers for these
+            "temperature": None, "top_p": None, "top_k": None, "min_p": None, "seed": 0,
+            "enable_thinking": None, "thinking_mode": None, "reasoning_effort": None,
+            "thinking_budget": None, "preserve_thinking": None,
             "ctx_size": 1024, "max_tokens": 265, "threads": 8, "min_slots": 16,
             # mlx-vlm's KV quantization: 8 bits for K and V; None keeps the cache at f16
             "kv_bits": 8, "kv_group_size": 64, "quantized_kv_start": 0,
             # turn-boundary checkpoints: in-memory entries, the minimum size, the disk tier
             "checkpoints": 5, "checkpoints_interval": 2048, "checkpoints_disk_gb": 0.0,
-            "checkpoints_dir": "~/.flow/checkpoints/"}
+            "checkpoints_dir": "~/.flow/checkpoints/",
+            # the shared system-prompt checkpoint goes to disk on its own, with the cap off
+            "checkpoints_system_prompt": False}
+
+
+# the knobs both CLIs take: name -> (type, help). A bool is a flag; None is never typed, so a
+# setting that stays None means "the model's own answer wins".
+KNOBS = {"max_tokens": (int, "tokens to generate"),
+         "ctx_size": (int, "context size (kv cache)"),
+         "moe_cache_gb": (float, "expert arenas, in GB"),
+         "ple_cache_gb": (float, "the n-gram table's arena, in GB"),
+         "memory_limit_gb": (float, "mlx's memory limit, set before anything allocates"),
+         "kv_bits": (int, "KV cache bits: 8, 4, 16 (f16)"),
+         "kv_group_size": (int, "KV quantization group size"),
+         "quantized_kv_start": (int, "where the quantized KV starts"),
+         "threads": (int, "mlx threads"),
+         "seed": (int, "rng seed"),
+         "temperature": (float, "sampling temperature (0 = greedy)"),
+         "top_p": (float, "nucleus sampling"),
+         "top_k": (int, "top-k sampling"),
+         "min_p": (float, "min-p sampling"),
+         "enable_thinking": (bool, "ask the template for a thinking block"),
+         "thinking_mode": (str, "enabled | disabled | adaptive"),
+         "reasoning_effort": (str, "the thinking level to hand the template"),
+         "thinking_budget": (int, "thinking tokens before the end marker is forced"),
+         "preserve_thinking": (bool, "keep earlier thinking blocks in the history"),
+         "checkpoints": (int, "in-memory checkpoints, 0 turns them off"),
+         "checkpoints_interval": (int, "tokens between checkpoints"),
+         "checkpoints_disk_gb": (float, "the disk tier's cap, 0 turns it off"),
+         "checkpoints_dir": (str, "where the disk tier lives"),
+         "checkpoints_system_prompt": (bool, "keep the shared system-prompt checkpoint on disk, "
+                                             "even with the cap off")}
+
+
+def add_flags(parser, name="--"):
+    """Add every knob to a parser, as an opt-in flag."""
+    for flag, (kind, help_text) in KNOBS.items():
+        arg = name + flag.replace("_", "-")
+        if kind is bool:
+            parser.add_argument(arg, action="store_true", default=None, help=help_text)
+        else:
+            parser.add_argument(arg, type=kind, default=None, help=help_text)
+    return parser
+
+
+def typed(args) -> dict:
+    """What was typed on the command line -- only what is set, so the config under it still counts."""
+    return {knob: getattr(args, knob, None) for knob in KNOBS
+            if getattr(args, knob, None) is not None}
 
 
 def settings(path=None) -> dict:
