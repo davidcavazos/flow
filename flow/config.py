@@ -19,7 +19,10 @@ DEFAULTS = {"memory_limit_gb": 16, "moe_cache_gb": 1.0, "ple_cache_gb": 0.0,
             "temperature": 0.0, "top_p": 1.0, "top_k": 1, "min_p": 0.0, "seed": 0,
             "ctx_size": 1024, "max_tokens": 265, "threads": 8, "min_slots": 16,
             # mlx-vlm's KV quantization: 8 bits for K and V; None keeps the cache at f16
-            "kv_bits": 8, "kv_group_size": 64, "quantized_kv_start": 0}
+            "kv_bits": 8, "kv_group_size": 64, "quantized_kv_start": 0,
+            # turn-boundary checkpoints: in-memory entries, the minimum size, the disk tier
+            "checkpoints": 5, "checkpoints_interval": 2048, "checkpoints_disk_gb": 0.0,
+            "checkpoints_dir": "~/.flow/checkpoints/"}
 
 
 def settings(path=None) -> dict:

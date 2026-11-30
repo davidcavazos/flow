@@ -27,10 +27,12 @@ def mlx_kwargs(settings: dict) -> dict:
     return out
 
 
-def generate(model, prompt: str, settings: dict, on_token=None) -> tuple[str, dict]:
+def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | None = None) \
+        -> tuple[str, dict]:
     """``(answer, metrics)``. ``on_token(text, last)`` is called per chunk, so a caller can stream
-    the answer. The text keeps its special tokens -- that is mlx-vlm's default, and the parser needs
-    the markers."""
+    the answer; ``kwargs`` are mlx-vlm's own generation arguments (the server's path) and win over
+    the settings. The text keeps its special tokens -- that is mlx-vlm's default, and the parser
+    needs the markers."""
     tok, net = model.tokenizer, model.model
     # mlx-vlm asks the processor's tokenizer for its stopping criteria, and its own path sets it on
     # the tokenizer it was handed -- so put it there, not on the wrapper in front of it
@@ -48,17 +50,20 @@ def generate(model, prompt: str, settings: dict, on_token=None) -> tuple[str, di
     ids = tok(text).input_ids
     n_prompt = len(ids) if isinstance(ids, list) or getattr(ids, "ndim", 1) < 2 else len(ids[0])
     start, first, out, stopped = time.perf_counter(), None, [], False
+    cached = 0
+    args = {**mlx_kwargs(settings),
+            "max_tokens": int(settings.get("max_tokens", 256)),
+            "temperature": float(settings.get("temperature", 0.0)),
+            "top_p": float(settings.get("top_p", 1.0)),
+            "top_k": int(settings.get("top_k", 1)),
+            "min_p": float(settings.get("min_p", 0.0)),
+            "max_kv_size": int(settings.get("ctx_size", 1024)),
+            **(kwargs or {})}      # the request's own arguments win
     try:
-        for chunk in stream_generate(net, tok, text,
-                                     max_tokens=int(settings.get("max_tokens", 256)),
-                                     temperature=float(settings.get("temperature", 0.0)),
-                                     top_p=float(settings.get("top_p", 1.0)),
-                                     top_k=int(settings.get("top_k", 1)),
-                                     min_p=float(settings.get("min_p", 0.0)),
-                                     max_kv_size=int(settings.get("ctx_size", 1024)),
-                                     **mlx_kwargs(settings)):
+        for chunk in stream_generate(net, tok, text, **args):
             first = first or time.perf_counter()
             out.append(chunk.text)
+            cached = max(cached, int(getattr(chunk, "cached_tokens", 0) or 0))
             if on_token:
                 on_token(chunk.text, bool(getattr(chunk, "finish_reason", None)))
     except KeyboardInterrupt:
@@ -76,6 +81,7 @@ def generate(model, prompt: str, settings: dict, on_token=None) -> tuple[str, di
         "decode_tokens_per_second": (n - 1) / (elapsed - prefill_s) if n > 1 and elapsed > prefill_s
         else 0.0,
         "sha256": hashlib.sha256("".join(out).encode()).hexdigest(),
+        "cached_tokens": cached,
         "stopped": stopped,
     }
     if model.store is not None:

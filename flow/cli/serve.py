@@ -14,7 +14,9 @@ from flow.util import human_bytes
 # the settings a request runs under, and the flags that override them
 FLAGS = {"max_tokens": int, "ctx_size": int, "moe_cache_gb": float, "ple_cache_gb": float,
          "memory_limit_gb": float, "kv_bits": int, "kv_group_size": int,
-         "quantized_kv_start": int, "threads": int, "seed": int}
+         "quantized_kv_start": int, "threads": int, "seed": int,
+         "checkpoints": int, "checkpoints_interval": int,
+         "checkpoints_disk_gb": float, "checkpoints_dir": str}
 
 
 def add(sub, name):
@@ -93,3 +95,9 @@ def plan(models: dict, limit: int, args) -> None:
         print(f"       {name:22} {settings['model_path']} -- {parts} "
               f"= {human_bytes(cost['total'])}, ctx {settings['ctx_size']}, "
               f"kv {spec.kv_dtype(settings.get('kv_bits'))}", file=sys.stderr)
+    first = next(iter(models.values()))
+    disk = first["checkpoints_disk_gb"]
+    print(f"       checkpoints      {first['checkpoints']} entries, min "
+          f"{first['checkpoints_interval']} tok, disk "
+          f"{'off' if not disk else f'{disk:.0f} GB'} at {first['checkpoints_dir']}",
+          file=sys.stderr)
