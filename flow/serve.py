@@ -251,6 +251,7 @@ class App:
         prompt = self.prompt_of(request, settings)
         kwargs = {**self.gen_kwargs(request, settings),
                 **self.checkpoints_of(request, settings, prompt)}
+        self.debug(request, name, prompt, kwargs)
         try:
             answer, metrics = await self.run(model, prompt, settings, kwargs)
         except Exception as e:
@@ -265,6 +266,19 @@ class App:
                                 finish_reason="tool_calls" if calls else "stop")],
             usage=usage(metrics)).model_dump())
 
+    def debug(self, request: ChatRequest, name: str, prompt: str, kwargs: dict) -> None:
+        """Under FLOW_DEBUG: what actually reaches generate -- the prompt, the client's knobs, the
+        tool parser and the checkpoints this request builds on."""
+        if not os.environ.get("FLOW_DEBUG"):
+            return
+        manager = kwargs.get("apc_manager")
+        knobs = {k: v for k, v in sorted(kwargs.items()) if k != "apc_manager"}
+        bounds = sorted(getattr(manager, "flow_keep", ()) or ()) if manager else []
+        print(f"generate {name} -- {len(prompt)} chars, {len(request.tools or [])} tools, "
+              f"parser {parser_name(self.tokenizer_of(request)) or '-'}, checkpoints "
+              f"{'on' if manager else 'off'} {bounds}, "
+              + json.dumps(knobs, default=str, sort_keys=True)[:300], file=sys.stderr)
+
     async def run(self, model, prompt: str, settings: dict, kwargs: dict, on_token=None):
         return await asyncio.get_event_loop().run_in_executor(
             WORKERS, generate.generate, model, prompt, settings, on_token, kwargs)
@@ -275,6 +289,7 @@ class App:
         prompt = self.prompt_of(request, settings)
         kwargs = {**self.gen_kwargs(request, settings),
                 **self.checkpoints_of(request, settings, prompt)}
+        self.debug(request, name, prompt, kwargs)
         tools, tok, created = request.tools, model.tokenizer, int(time.time())
         loop, queue, failed = asyncio.get_running_loop(), asyncio.Queue(), []
 
@@ -286,6 +301,7 @@ class App:
                 answer, metrics = await loop.run_in_executor(
                     WORKERS, generate.generate, model, prompt, settings, on_token, kwargs)
             except Exception as e:            # the client gets an error event, not a closed socket
+                report(name, e)
                 failed.append(e)
                 answer, metrics = None, {}
             queue.put_nowait(None)            # the reader stops here
@@ -366,13 +382,18 @@ def log(request, name: str, metrics: dict, calls: list, answer: str = "") -> Non
 
 
 def failure(name: str, e: Exception) -> JSONResponse:
-    """A generation that raised: the detail goes to the log, a 5xx to the client -- and the memory
-    a failed run leaves behind goes back."""
+    """A generation that raised: the detail goes to the log, a 5xx to the client."""
+    report(name, e)
+    return JSONResponse({"error": error_object(f"generation failed: {e}")}, status_code=500)
+
+
+def report(name: str, e: Exception) -> None:
+    """Say what raised, on both paths -- a stream has no response left to carry the detail -- and
+    give back the memory the failed run leaves behind."""
     print(f"request {name} failed -- {type(e).__name__}: {e}", file=sys.stderr)
-    traceback.print_exc()
+    traceback.print_exc(file=sys.stderr)
     gc_collect()
     mx.clear_cache()
-    return JSONResponse({"error": error_object(f"generation failed: {e}")}, status_code=500)
 
 
 def error_object(message: str) -> dict:

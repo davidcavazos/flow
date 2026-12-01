@@ -28,6 +28,9 @@ fill any of these, all optional:
     neither has no table, and everything it has is resident.
 ``MODEL_TYPE``
     The mlx-vlm module to use when the config names a nested text config instead.
+``CHECKPOINTS``
+    False for an architecture the prefix cache cannot serve; ``flow serve`` then runs it without
+    checkpoints and says so. An architecture file that sets this says why in a comment.
 
 Everything here is data or a small function; the registry below reads the directory.
 """

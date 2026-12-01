@@ -6,8 +6,9 @@ one at the end of the prompt; flow asks for the boundaries a prompt already prov
 end of every message before the newest one. The first of those is the instruction block, which
 every conversation starts with, so its checkpoint is shared across sessions.
 
-Memory keeps every checkpoint. The disk tier is opt-in (0 keeps everything in memory) and gets only
-what flow asked for -- an interval checkpoint is not worth an SSD write. With the cap off,
+Memory keeps every checkpoint. The disk tier is opt-in (0 keeps everything in memory), one namespace
+per model -- the exact-cache key is the token prefix alone, so a shared directory mixes models -- and
+it gets only what flow asked for: an interval checkpoint is not worth an SSD write. With the cap off,
 ``checkpoints_system_prompt`` still gets the tier, for the shared checkpoint alone. The settings:
 ``checkpoints`` (in-memory entries, 0 turns it off), ``checkpoints_interval`` (tokens),
 ``checkpoints_disk_gb``, ``checkpoints_dir``, ``checkpoints_system_prompt``.
@@ -19,6 +20,7 @@ from pathlib import Path
 from mlx_vlm import apc, apc_coordinator as coordinator
 from mlx_vlm.models import cache as mcache
 
+from .formats.gguf import models as archs
 from .util import human_bytes
 
 MIN_INTERVAL = 2048
@@ -58,25 +60,47 @@ def install() -> None:
 
     mcache._kv_memory_profile = widened
     mcache._flow_lists_widened = True
+    # an architecture that imported the profile by name kept its own reference, so the patch has to
+    # go on that copy too -- the importer already ran, so the modules loaded so far get rebound
+    for module in list(sys.modules.values()):
+        if getattr(module, "_kv_memory_profile", None) is original:
+            module._kv_memory_profile = widened
+
+
+def namespace(settings: dict, model) -> str:
+    """The disk tier's namespace, one per model, through mlx-vlm's own fingerprint. The exact-cache
+    key is the token prefix alone, so without this two models served from one directory read each
+    other's checkpoints -- and a checkpoint carries the layout of the model that wrote it."""
+    return apc.apc_disk_namespace(str(model.spec.path),
+                                  **{key: settings.get(key) for key in
+                                     ("kv_bits", "kv_key_bits", "kv_value_bits", "kv_group_size",
+                                      "kv_quant_scheme", "quantized_kv_start")})
 
 
 def manager_for(settings: dict, model, name: str = "") -> object:
-    """The manager for one loaded model, or None when checkpoints are off."""
+    """The manager for one loaded model, or None when checkpoints are off -- including for an
+    architecture whose file says the prefix cache cannot serve it."""
     entries = int(settings.get("checkpoints", ENTRIES) or 0)
     if entries <= 0:
+        return None
+    arch = archs.get(model.spec.arch)
+    if arch is not None and not getattr(arch, "CHECKPOINTS", True):
+        print(f"checkpoints {name}: off -- {model.spec.arch} cannot use them", file=sys.stderr,
+              flush=True)
         return None
     install()
     install_boundaries()
     interval = int(settings.get("checkpoints_interval", MIN_INTERVAL) or 0)
     disk_gb = float(settings.get("checkpoints_disk_gb", 0) or 0)
     shared = bool(settings.get("checkpoints_system_prompt", False))
-    manager = apc.from_env(overrides={
+    manager = apc.from_env(model_namespace=namespace(settings, model), overrides={
         "enabled": True,
         "checkpoint_entries": entries,
         "checkpoint_interval_tokens": interval,
         # the cap turns the tier off, except for the shared checkpoint, which asks for it anyway
         "disk_path": str(Path(str(settings.get("checkpoints_dir", "~/.flow/checkpoints/")))
                          .expanduser()) if disk_gb or shared else None,
+        "disk_enabled": bool(disk_gb or shared),
         "disk_max_gb": disk_gb or None,
     })
     apc.self_check_model_apc(model.model, kv_bits=settings.get("kv_bits"), log=False)

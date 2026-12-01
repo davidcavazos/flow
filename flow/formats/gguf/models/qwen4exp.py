@@ -2,6 +2,9 @@
 
 transformers has no builder for it, so the config is flow's, built from the GGUF's own keys. The
 name map is qwen35's plus what only this architecture has.
+
+Reference:
+https://github.com/iamwavecut/ninfer-all/blob/master/docs/maintainer/qwen4-exp-model.md
 """
 
 from . import qwen35
