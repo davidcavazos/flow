@@ -151,6 +151,11 @@ def physical_footprint_bytes() -> int | None:
     return struct.unpack_from("<Q", buf, 72)[0]
 
 
+def say(text) -> None:
+    """One line of progress, on stderr -- stdout is the report."""
+    print(text, file=sys.stderr, flush=True)
+
+
 def tick_off(*args, **kwargs) -> None:
     """Diagnostics go to stderr; stdout is the report."""
     kwargs.setdefault("file", sys.stderr)

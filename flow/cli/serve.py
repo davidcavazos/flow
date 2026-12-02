@@ -9,7 +9,7 @@ import os
 import sys
 
 from flow import config
-from flow.util import human_bytes
+from flow.util import human_bytes, say
 
 FLAGS = config.KNOBS       # the flags that override the config, which overrides the defaults
 
@@ -37,8 +37,15 @@ def run(args) -> int:
     import uvicorn
     if args.plan:
         plan(models, limit, args)
-    uvicorn.run(app_for(models, limit), host=args.host, port=args.port,
-                log_level=os.environ.get("FLOW_LOG_LEVEL", "warning"))
+    say(f"ready on http://{args.host}:{args.port}/v1")
+    say(f"models: {', '.join(models)}")
+    try:
+        uvicorn.run(app_for(models, limit), host=args.host, port=args.port,
+                    log_level=os.environ.get("FLOW_LOG_LEVEL", "warning"))
+    except KeyboardInterrupt:
+        say("exit   interrupted")
+        return 130
+    say("exit   stopped")
     return 0
 
 
@@ -93,6 +100,6 @@ def plan(models: dict, limit: int, args) -> None:
     shared = first["checkpoints_system_prompt"]
     tier = "off" if not disk and not shared else f"{disk:.0f} GB" if disk \
         else "shared checkpoint only"
-    print(f"       checkpoints      {first['checkpoints']} entries, min "
-          f"{first['checkpoints_interval']} tok, disk {tier} at {first['checkpoints_dir']}",
+    print(f"       checkpoints      {first['checkpoints']} entries, every "
+          f"{first['batch_size']} tok, disk {tier} at {first['checkpoints_dir']}",
           file=sys.stderr)

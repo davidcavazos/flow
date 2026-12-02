@@ -1,8 +1,8 @@
 """Checkpoints: mlx-vlm's prefix cache, placed at turn boundaries.
 
 A checkpoint is the cache state at a token boundary, so the next turn that starts from the same
-prefix pays for only the new tokens. mlx-vlm takes one every ``checkpoints_interval`` tokens and
-one at the end of the prompt; flow asks for the boundaries a prompt already proves it needs -- the
+prefix pays for only the new tokens. mlx-vlm takes one every ``batch_size`` tokens and one at the
+end of the prompt; flow asks for the boundaries a prompt already proves it needs -- the
 end of every message before the newest one. The first of those is the instruction block, which
 every conversation starts with, so its checkpoint is shared across sessions.
 
@@ -10,21 +10,98 @@ Memory keeps every checkpoint. The disk tier is opt-in (0 keeps everything in me
 per model -- the exact-cache key is the token prefix alone, so a shared directory mixes models -- and
 it gets only what flow asked for: an interval checkpoint is not worth an SSD write. With the cap off,
 ``checkpoints_system_prompt`` still gets the tier, for the shared checkpoint alone. The settings:
-``checkpoints`` (in-memory entries, 0 turns it off), ``checkpoints_interval`` (tokens),
+``checkpoints`` (in-memory entries, 0 turns it off), ``batch_size`` (the checkpoint interval),
 ``checkpoints_disk_gb``, ``checkpoints_dir``, ``checkpoints_system_prompt``.
 """
 
 import sys
+import time
 from pathlib import Path
 
 from mlx_vlm import apc, apc_coordinator as coordinator
 from mlx_vlm.models import cache as mcache
 
+from . import config, progress
 from .formats.gguf import models as archs
-from .util import human_bytes
+from .util import human_bytes, human_seconds, say
 
-MIN_INTERVAL = 2048
 ENTRIES = 5
+
+
+def short(seconds: float) -> str:
+    """A lookup's time, in the unit it deserves."""
+    return f"{seconds * 1000:.1f}ms" if seconds < 0.2 else human_seconds(seconds)
+
+
+def install_lookups() -> None:
+    """Say what the prefix cache found, once per request: a miss, or what it saved and where from.
+
+    The manager's lookups are wrapped to record what each found; the coordinator is the one call
+    that knows the answer the request gets, so the line is written here.
+    """
+    if getattr(coordinator.APCCoordinator, "_flow_lookups", False):
+        return
+    original = coordinator.APCCoordinator.lookup
+
+    def timed(self, token_ids, **kw):
+        self.manager.flow_found = []
+        start = time.perf_counter()
+        hit = original(self, token_ids, **kw)
+        took = time.perf_counter() - start
+        name = getattr(self.manager, "flow_name", "?")
+        if not hit:
+            say(f"cache  {name} miss -- 0 tok in {short(took)}")
+            return hit
+        found = max(getattr(self.manager, "flow_found", ()) or (), key=lambda f: f[1],
+                    default=None)
+        source, path = (found[0], found[3]) if found else ("memory", "")
+        say(f"cache  {name} hit {hit['prefix_len']} tok in {short(took)} -- {source}"
+            + (f"\n       {path}" if path else ""))
+        return hit
+
+    coordinator.APCCoordinator.lookup = timed
+    coordinator.APCCoordinator._flow_lookups = True
+
+
+def record(manager, name: str) -> None:
+    """Time the manager's lookups and remember what each found -- memory or a file, and which."""
+    manager.flow_name = name
+    manager.flow_found = []
+    manager.flow_path = ""
+    for method, source in (("lookup_exact_cache", "memory"), ("lookup_prefix", "memory"),
+                           ("lookup_prefix_disk_cache", "file")):
+        original = getattr(manager, method)
+
+        def timed(*args, original=original, source=source, **kw):
+            start = time.perf_counter()
+            out = original(*args, **kw)
+            tokens = int(out[1]) if isinstance(out, tuple) and out[1] else 0
+            if tokens:
+                manager.flow_found.append((source, tokens, time.perf_counter() - start,
+                                           path_of(manager, source)))
+                progress.note_prefix(tokens)
+            return out
+
+        setattr(manager, method, timed)
+
+    store = manager.store_exact_cache
+
+    def stored(token_ids, prompt_cache, **kw):
+        """Say what a checkpoint in memory costs, when the manager keeps one."""
+        size = apc._cache_nbytes(prompt_cache)
+        ok = store(token_ids, prompt_cache, **kw)
+        key = apc._sequence_hash(tuple(int(t) for t in token_ids), int(kw.get("extra_hash", 0)),
+                                 manager.block_size)
+        # if ok and key in manager._exact_cache:
+        #     say(f"chkmem {name} {len(token_ids)} tok {human_bytes(size)}")
+        return ok
+
+    manager.store_exact_cache = stored
+
+
+def path_of(manager, source: str) -> str:
+    """The file the last lookup of this kind used -- recorded by the tier's own filter."""
+    return getattr(manager, "flow_path", "") if source == "file" else ""
 
 
 def install_boundaries() -> None:
@@ -83,6 +160,7 @@ def manager_for(settings: dict, model, name: str = "") -> object:
     entries = int(settings.get("checkpoints", ENTRIES) or 0)
     if entries <= 0:
         return None
+    install_lookups()
     arch = archs.get(model.spec.arch)
     if arch is not None and not getattr(arch, "CHECKPOINTS", True):
         print(f"checkpoints {name}: off -- {model.spec.arch} cannot use them", file=sys.stderr,
@@ -90,7 +168,7 @@ def manager_for(settings: dict, model, name: str = "") -> object:
         return None
     install()
     install_boundaries()
-    interval = int(settings.get("checkpoints_interval", MIN_INTERVAL) or 0)
+    interval = int(settings.get("batch_size", config.DEFAULTS["batch_size"]) or 0)
     disk_gb = float(settings.get("checkpoints_disk_gb", 0) or 0)
     shared = bool(settings.get("checkpoints_system_prompt", False))
     manager = apc.from_env(model_namespace=namespace(settings, model), overrides={
@@ -107,6 +185,7 @@ def manager_for(settings: dict, model, name: str = "") -> object:
     manager.exact_cache_min_tokens = 1        # flow decides which boundaries are worth storing
     manager.flow_keep = set()                 # the boundaries of the request now running
     manager.flow_disk = set()                 # which of them the disk tier keeps
+    record(manager, name)
     if disk_gb or shared:                   # the filter decides what the tier is allowed to keep
         manager.disk = DiskFilter(manager.disk, manager)
         report(name, manager)
@@ -123,30 +202,39 @@ class DiskFilter:
 
     def __init__(self, disk, manager):
         self.disk, self.manager = disk, manager
+        self.pending: list = []               # [(cache_hash, tokens)] the tier has accepted
 
     def __getattr__(self, name):
         return getattr(self.disk, name)
 
+    def find_exact_prefix(self, token_ids, **kw):
+        out = self.disk.find_exact_prefix(token_ids, **kw)
+        self.manager.flow_path = str(self.disk._exact_index.get(out[0])) if out else ""
+        return out
+
     def save_exact_cache(self, cache_hash, token_ids, extra_hash, prompt_cache, **kw):
         if len(token_ids) not in self.manager.flow_disk:
             return False
-        return self.disk.save_exact_cache(cache_hash, token_ids, extra_hash, prompt_cache, **kw)
+        ok = self.disk.save_exact_cache(cache_hash, token_ids, extra_hash, prompt_cache, **kw)
+        if ok:
+            self.pending.append((int(cache_hash), len(token_ids)))
+        return ok
 
 
 def report(name: str, manager) -> None:
-    """Say so when the disk tier finishes a write: how much it added and what the tier holds."""
-    before = [manager.disk.disk_bytes]
+    """Say so when the disk tier finishes a write: which file, and how big it got."""
 
     def on_write(count: int) -> None:
         manager._record_disk_writes(count)            # the manager's own accounting, kept
-        added = manager.disk.disk_bytes - before[0]
-        print(f"checkpoint {name}: wrote {count} file(s), {human_bytes(max(0, added))}, "
-              f"tier now {human_bytes(manager.disk.disk_bytes)}", file=sys.stderr, flush=True)
-        before[0] = manager.disk.disk_bytes
+        for cache_hash, tokens in manager.disk.pending[:count]:
+            path = Path(getattr(manager.disk, "_exact_index", {}).get(cache_hash) or "")
+            size = path.stat().st_size if path.is_file() else 0
+            say(f"chkdisk {name} {tokens} tok {human_bytes(size)}\n       {path}")
+        del manager.disk.pending[:count]
 
     def on_failure(count: int) -> None:
         manager._record_disk_write_failures(count)
-        print(f"checkpoint {name}: write failed ({count})", file=sys.stderr, flush=True)
+        say(f"chkdisk {name}: write failed ({count})")
 
     manager.disk.set_write_callbacks(on_write, on_failure)
 

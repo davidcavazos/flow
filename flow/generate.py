@@ -12,7 +12,7 @@ import time
 from mlx_vlm.generate import stream_generate
 from mlx_vlm.utils import StoppingCriteria
 
-from . import util
+from . import config, progress, util
 
 
 # the thinking settings the chat template reads; unset means the model's own default
@@ -39,12 +39,12 @@ def mlx_kwargs(settings: dict) -> dict:
     return out
 
 
-def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | None = None) \
-        -> tuple[str, dict]:
+def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | None = None,
+             name: str = "") -> tuple[str, dict]:
     """``(answer, metrics)``. ``on_token(text, last)`` is called per chunk, so a caller can stream
     the answer; ``kwargs`` are mlx-vlm's own generation arguments (the server's path) and win over
     the settings. The text keeps its special tokens -- that is mlx-vlm's default, and the parser
-    needs the markers."""
+    needs the markers. Prefill and decode report as they go."""
     tok, net = model.tokenizer, model.model
     # mlx-vlm asks the processor's tokenizer for its stopping criteria, and its own path sets it on
     # the tokenizer it was handed -- so put it there, not on the wrapper in front of it
@@ -64,10 +64,15 @@ def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | N
     n_prompt = len(ids) if isinstance(ids, list) or getattr(ids, "ndim", 1) < 2 else len(ids[0])
     start, first, out, stopped = time.perf_counter(), None, [], False
     cached = 0
+    batch = int(settings.get("batch_size") or config.DEFAULTS["batch_size"])
+    progress.start(name or model.spec.path.stem, int(settings.get("ctx_size", 0)), batch)
     args = {**mlx_kwargs(settings),
             "max_tokens": int(settings.get("max_tokens", 256)),
             "max_kv_size": int(settings.get("ctx_size", 1024)),
+            "prefill_step_size": batch,     # the chunk the prefill bar steps by
+            "verbose": True,                # mlx-vlm's prefill bar, which flow reformats
             **(kwargs or {})}      # the request's own arguments win
+    reason = ""
     try:
         for chunk in stream_generate(net, tok, text, **args):
             first = first or time.perf_counter()
@@ -75,9 +80,13 @@ def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | N
             cached = max(cached, int(getattr(chunk, "cached_tokens", 0) or 0))
             if on_token:
                 on_token(chunk.text, bool(getattr(chunk, "finish_reason", None)))
+            if len(out) % batch == 0:
+                progress.decode(len(out), time.perf_counter() - start)
+            reason = getattr(chunk, "finish_reason", None) or reason
     except KeyboardInterrupt:
         stopped = True            # what streamed is the answer; the metrics below report it
     elapsed = time.perf_counter() - start
+    progress.decode(len(out), elapsed, "stopped" if stopped else reason or "end")
     prefill_s = (first or start) - start
     n = len(out)
     metrics = {

@@ -154,3 +154,8 @@ def build_dir(path) -> Tokenizer:
     tok = AutoTokenizer.from_pretrained(str(path))
     return Tokenizer(tok, {}, type=type(tok).__name__,
                      source="the checkpoint's tokenizer.json")
+
+
+def count(tok, text: str) -> int:
+    """How many tokens this tokenizer makes of that text."""
+    return len(tok.encode(text))

@@ -22,10 +22,12 @@ DEFAULTS = {"memory_limit_gb": 16, "moe_cache_gb": 1.0, "ple_cache_gb": 0.0,
             "enable_thinking": None, "thinking_mode": None, "reasoning_effort": None,
             "thinking_budget": None, "preserve_thinking": None,
             "ctx_size": 1024, "max_tokens": 65768, "threads": 8, "min_slots": 16,
+            # tokens per prefill chunk, and the checkpoint interval it sets
+            "batch_size": 512,
             # mlx-vlm's KV quantization: 8 bits for K and V; None keeps the cache at f16
             "kv_bits": 8, "kv_group_size": 64, "quantized_kv_start": 0,
-            # turn-boundary checkpoints: in-memory entries, the minimum size, the disk tier
-            "checkpoints": 5, "checkpoints_interval": 2048, "checkpoints_disk_gb": 0.0,
+            # turn-boundary checkpoints: in-memory entries, the disk tier
+            "checkpoints": 5, "checkpoints_disk_gb": 0.0,
             "checkpoints_dir": "~/.flow/checkpoints/",
             # the shared system-prompt checkpoint goes to disk on its own, with the cap off
             "checkpoints_system_prompt": False}
@@ -52,8 +54,8 @@ KNOBS = {"max_tokens": (int, "tokens to generate"),
          "reasoning_effort": (str, "the thinking level to hand the template"),
          "thinking_budget": (int, "thinking tokens before the end marker is forced"),
          "preserve_thinking": (bool, "keep earlier thinking blocks in the history"),
+         "batch_size": (int, "tokens per prefill chunk, and between checkpoints"),
          "checkpoints": (int, "in-memory checkpoints, 0 turns them off"),
-         "checkpoints_interval": (int, "tokens between checkpoints"),
          "checkpoints_disk_gb": (float, "the disk tier's cap, 0 turns it off"),
          "checkpoints_dir": (str, "where the disk tier lives"),
          "checkpoints_system_prompt": (bool, "keep the shared system-prompt checkpoint on disk, "

@@ -45,7 +45,8 @@ from .formats.gguf.load import budgets as budgets_for
 from .inspect import inspect as inspect_model
 from .load import load
 from .store import floor_slots, plan
-from .util import human_bytes
+from .tokenizer import count
+from .util import human_bytes, say
 
 WORKERS = ThreadPoolExecutor(max_workers=1)      # one at a time, and never in the event loop
 
@@ -77,12 +78,17 @@ class Manager:
         """What mlx holds now -- weights, arenas and the caches of everything loaded."""
         return mx.get_active_memory() + mx.get_cache_memory()
 
+    def free(self) -> str:
+        """What the limit still has room for, counted the way the limit is counted."""
+        return human_bytes(self.limit - self.used()) if self.limit else "n/a"
+
     def acquire(self, name: str) -> object:
         """The loaded model, loading it if needed -- and evicting for it if it fits but the room
         is taken. Raises ValueError with the breakdown when it cannot fit at all."""
         settings = self.models[name]
         if name in self.loaded:
             self.loaded[name]._lru = time.monotonic()
+            say(f"load   {name} -- already loaded, free {self.free()}")
             return self.loaded[name]
         spec = inspect_model(settings["model_path"])
         if not spec.supported:
@@ -102,6 +108,9 @@ class Manager:
                              f"against a {human_bytes(self.limit)} limit -- nothing was evicted")
         self.evict_for(cost["total"], room, name)
         model = load(spec, settings)
+        say(f"load   {name} -- {human_bytes(cost['total'])}, free {self.free()}")
+        say("       " + " + ".join(f"{k} {human_bytes(cost[k])}"
+                                  for k in ("weights", "arenas", "kv")))
         model._lru = time.monotonic()
         self.loaded[name] = model
         self.checkpoints[name] = checkpoints.manager_for(settings, model, name)
@@ -109,13 +118,15 @@ class Manager:
 
     def evict(self, name: str, for_: str) -> None:
         """Drop a model: its checkpoints go first, then the references, then mlx's arenas."""
+        before = self.used()
         self.loaded.pop(name, None)
         manager = self.checkpoints.pop(name, None)
         if manager is not None:
             manager.clear()
         gc_collect()
         mx.clear_cache()
-        print(f"evict  {name} for {for_} -- {human_bytes(self.used())} in use", file=sys.stderr)
+        freed = before - self.used()
+        say(f"evict  {name} for {for_} -- freed {human_bytes(freed)}, free {self.free()}")
 
     def evict_for(self, need: int, room: int, keep: str) -> None:
         while room < need:
@@ -247,13 +258,18 @@ class App:
         manager.flow_keep, manager.flow_disk = set(bounds), checkpoints.disk_set(bounds, settings)
         return {"apc_manager": manager}
 
+    def notice(self, request, name: str, prompt: str) -> None:
+        """One line when a request lands: which model, and how many tokens it brings."""
+        say(f"req    {name} {count(self.tokenizer_of(request), prompt)} tok in")
+
     async def one(self, request_id, name, model, settings, request) -> JSONResponse:
         prompt = self.prompt_of(request, settings)
         kwargs = {**self.gen_kwargs(request, settings),
                 **self.checkpoints_of(request, settings, prompt)}
+        self.notice(request, name, prompt)
         self.debug(request, name, prompt, kwargs)
         try:
-            answer, metrics = await self.run(model, prompt, settings, kwargs)
+            answer, metrics = await self.run(model, prompt, settings, kwargs, name=name)
         except Exception as e:
             return failure(name, e)
         thinking, content, calls = parse(answer, model.tokenizer, request.tools, prompt, settings)
@@ -279,9 +295,10 @@ class App:
               f"{'on' if manager else 'off'} {bounds}, "
               + json.dumps(knobs, default=str, sort_keys=True)[:300], file=sys.stderr)
 
-    async def run(self, model, prompt: str, settings: dict, kwargs: dict, on_token=None):
+    async def run(self, model, prompt: str, settings: dict, kwargs: dict, on_token=None,
+                  name=""):
         return await asyncio.get_event_loop().run_in_executor(
-            WORKERS, generate.generate, model, prompt, settings, on_token, kwargs)
+            WORKERS, generate.generate, model, prompt, settings, on_token, kwargs, name)
 
     async def stream(self, request_id, name, model, settings, request):
         """Deltas as they arrive: the answer, the reasoning and the calls each get their own field,
@@ -289,6 +306,7 @@ class App:
         prompt = self.prompt_of(request, settings)
         kwargs = {**self.gen_kwargs(request, settings),
                 **self.checkpoints_of(request, settings, prompt)}
+        self.notice(request, name, prompt)
         self.debug(request, name, prompt, kwargs)
         tools, tok, created = request.tools, model.tokenizer, int(time.time())
         loop, queue, failed = asyncio.get_running_loop(), asyncio.Queue(), []
@@ -299,7 +317,7 @@ class App:
         async def drive():
             try:
                 answer, metrics = await loop.run_in_executor(
-                    WORKERS, generate.generate, model, prompt, settings, on_token, kwargs)
+                    WORKERS, generate.generate, model, prompt, settings, on_token, kwargs, name)
             except Exception as e:            # the client gets an error event, not a closed socket
                 report(name, e)
                 failed.append(e)
