@@ -1,7 +1,10 @@
 """The server's pure parts: what it parses out of an answer, how it normalizes a request, and what
 it decides about memory. The markers are built with chr() so this file stays printable."""
 
-from flow import serve
+from types import SimpleNamespace
+
+from flow import checkpoints, serve
+from flow.formats.gguf import models as archs
 from mlx_vlm.server.responses_state import (
     ThinkingStreamState, ToolCallStreamState, finish_content_streams,
     make_response_stream_state)
@@ -100,5 +103,88 @@ def test_a_streamed_answer_carries_structure_not_markup():
 
 
 def test_usage_is_the_openai_shape():
-    metrics = {"prompt_tokens": 3, "tokens": 2}
-    assert serve.usage(metrics) == {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    metrics = {"prompt_tokens": 300, "tokens": 2, "cached_tokens": 256}
+    assert serve.usage(metrics).model_dump() == {
+        "prompt_tokens": 300, "completion_tokens": 2, "total_tokens": 302,
+        "prompt_tokens_details": {"cached_tokens": 256}}
+
+
+CLOSE_MARK = chr(60) + "|im_end|" + chr(62)
+
+
+class Counting:
+    """A tokenizer that charges one id per word, one for the marker and one for the newline after
+    it -- what the real one does -- so a boundary is a count."""
+
+    def encode(self, text, add_special_tokens=True):
+        return text.replace(CLOSE_MARK, " M ").replace("\n", " N ").split()
+
+    def get_vocab(self):
+        return {CLOSE_MARK: "M"}
+
+    eos_token_id = "M"
+
+
+SETTINGS = {"checkpoints": 5, "batch_size": 512}
+
+
+def rendered(messages) -> str:
+    return "".join(f"{m['role']}\n{m['content']}{CLOSE_MARK}\n" for m in messages)
+
+
+def test_every_message_but_the_newest_gets_a_checkpoint():
+    messages = [{"role": "user", "content": "a b c"}, {"role": "assistant", "content": "d e"},
+                {"role": "user", "content": "f g"}]
+    # 7 = role, newline, three words, marker, newline; +6 = role, newline, two words, marker,
+    # newline. The newest turn is the one left out.
+    assert checkpoints.boundaries(Counting(), rendered(messages), SETTINGS) == [7, 13]
+
+
+def test_the_instruction_block_gets_its_own_checkpoint():
+    # every conversation starts with it, so this checkpoint is shared across conversations
+    messages = [{"role": "system", "content": "a b c"}, {"role": "user", "content": "d e"},
+                {"role": "assistant", "content": "f"}, {"role": "user", "content": "g h"}]
+    assert checkpoints.boundaries(Counting(), rendered(messages), SETTINGS) == [7, 13, 18]
+
+
+def test_the_disk_tier_keeps_only_what_flow_asked_for():
+    class Disk:
+        def __init__(self):
+            self.saved = []
+
+        def save_exact_cache(self, cache_hash, token_ids, extra_hash, prompt_cache, **kw):
+            self.saved.append(len(token_ids))
+            return True
+
+    class Manager:
+        flow_disk = set()
+
+    disk, manager = Disk(), Manager()
+    kept = checkpoints.DiskFilter(disk, manager)
+    manager.flow_disk = {2}
+    kept.save_exact_cache(1, [1, 2], 0, [])          # one flow wants kept
+    kept.save_exact_cache(1, [1], 0, [])             # one it does not: memory only
+    assert disk.saved == [2]
+
+
+def test_only_the_shared_checkpoint_goes_to_disk_without_a_cap():
+    settings = {"checkpoints": 5, "checkpoints_disk_gb": 0, "checkpoints_system_prompt": True}
+    assert checkpoints.disk_set([7, 13, 18], settings) == {7}
+    settings["checkpoints_system_prompt"] = False
+    assert checkpoints.disk_set([7, 13, 18], settings) == set()
+    settings["checkpoints_disk_gb"] = 5
+    assert checkpoints.disk_set([7, 13, 18], settings) == {7, 13, 18}
+
+
+def test_zero_entries_turns_checkpoints_off():
+    messages = [{"role": "system", "content": "a b c"}, {"role": "user", "content": "d e"}]
+    assert checkpoints.boundaries(Counting(), rendered(messages), {"checkpoints": 0}) == []
+    assert checkpoints.manager_for({"checkpoints": 0}, None) is None
+
+
+def test_an_architecture_that_refuses_the_prefix_cache_gets_no_manager(monkeypatch):
+    model = SimpleNamespace(spec=SimpleNamespace(arch="qwen35", path="x"))
+    monkeypatch.setattr(archs.get("qwen35"), "CHECKPOINTS", False, raising=False)
+    assert checkpoints.manager_for({"checkpoints": 5}, model) is None
+    monkeypatch.setattr(archs.get("qwen35"), "CHECKPOINTS", True)
+    assert checkpoints.manager_for({"checkpoints": 0}, model) is None

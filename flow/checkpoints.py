@@ -28,6 +28,28 @@ from .util import human_bytes, human_seconds, say
 ENTRIES = 5
 
 
+class Cancelled(Exception):
+    """Raised at a checkpoint boundary when the run has been asked to cancel. The batch already
+    running finishes; the next one does not start. So the stop is as quick as the boundary plan:
+    a prompt with room for a checkpoint every chunk stops at the end of the chunk it was in."""
+
+
+class Run:
+    """This request's view of the model's prefix cache: its boundaries, and its cancel flag.
+
+    The manager belongs to the model and outlives the request, so it cannot hold what differs
+    between two of them -- mlx-vlm's coordinator is made per call and reads what it is handed,
+    so a request brings its own view and several can run at once. Everything else on the manager
+    passes straight through."""
+
+    def __init__(self, manager):
+        self.manager = manager
+        self.flow_keep, self.flow_disk, self.flow_cancel = set(), set(), None
+
+    def __getattr__(self, name):
+        return getattr(self.manager, name)
+
+
 def short(seconds: float) -> str:
     """A lookup's time, in the unit it deserves."""
     return f"{seconds * 1000:.1f}ms" if seconds < 0.2 else human_seconds(seconds)
@@ -104,6 +126,31 @@ def path_of(manager, source: str) -> str:
     return getattr(manager, "flow_path", "") if source == "file" else ""
 
 
+def install_cancel() -> None:
+    """Let a cancelled run out at a checkpoint boundary.
+
+    The checkpoint at the boundary is stored first: the prefix it covers is complete, so it is
+    worth what it costs, and the run can be picked up from there.
+    """
+    if getattr(coordinator.APCCoordinator, "_flow_cancel", False):
+        return
+    original = coordinator.APCCoordinator.store_checkpoint
+
+    def store(self, token_ids, prompt_cache, **kw):
+        ok = original(self, token_ids, prompt_cache, **kw)
+        cancel = self.manager.flow_cancel
+        if cancel is not None:
+            # the pause hands the GIL over, and the event loop's news that the client hung up lands
+            # in this boundary -- without it the worker is inside mlx through the whole batch
+            time.sleep(0.001)
+            if cancel():
+                raise Cancelled
+        return ok
+
+    coordinator.APCCoordinator.store_checkpoint = store
+    coordinator.APCCoordinator._flow_cancel = True
+
+
 def install_boundaries() -> None:
     """Let flow's boundaries into the coordinator's list.
 
@@ -161,6 +208,7 @@ def manager_for(settings: dict, model, name: str = "") -> object:
     if entries <= 0:
         return None
     install_lookups()
+    install_cancel()
     arch = archs.get(model.spec.arch)
     if arch is not None and not getattr(arch, "CHECKPOINTS", True):
         print(f"checkpoints {name}: off -- {model.spec.arch} cannot use them", file=sys.stderr,
@@ -185,6 +233,7 @@ def manager_for(settings: dict, model, name: str = "") -> object:
     manager.exact_cache_min_tokens = 1        # flow decides which boundaries are worth storing
     manager.flow_keep = set()                 # the boundaries of the request now running
     manager.flow_disk = set()                 # which of them the disk tier keeps
+    manager.flow_cancel = None                # and its cancel flag (see flow.serve)
     record(manager, name)
     if disk_gb or shared:                   # the filter decides what the tier is allowed to keep
         manager.disk = DiskFilter(manager.disk, manager)

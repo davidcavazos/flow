@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -247,16 +248,18 @@ class App:
         out.update(kwargs_of(request) or {})     # pi sends its thinking settings here
         return out
 
-    def checkpoints_of(self, request: ChatRequest, settings: dict, prompt: str) -> dict:
-        """The manager for this model, with the turn boundaries this request builds on recorded on
-        it -- they are the only ones the disk tier keeps, the rest of the checkpoints stay in
-        memory."""
+    def checkpoints_of(self, request: ChatRequest, settings: dict, prompt: str,
+                       cancel=None) -> dict:
+        """This request's view of the model's prefix cache: the turn boundaries it builds on -- the
+        only ones the disk tier keeps, the rest stay in memory -- and its cancel flag."""
         manager = self.m.checkpoints.get(request.model)
         if manager is None:
             return {}
         bounds = checkpoints.boundaries(self.tokenizer_of(request), prompt, settings)
-        manager.flow_keep, manager.flow_disk = set(bounds), checkpoints.disk_set(bounds, settings)
-        return {"apc_manager": manager}
+        run = checkpoints.Run(manager)      # this request's view: its boundaries and its cancel
+        run.flow_keep, run.flow_disk, run.flow_cancel = set(bounds), checkpoints.disk_set(
+            bounds, settings), cancel
+        return {"apc_manager": run}
 
     def notice(self, request, name: str, prompt: str) -> None:
         """One line when a request lands: which model, and how many tokens it brings."""
@@ -296,16 +299,20 @@ class App:
               + json.dumps(knobs, default=str, sort_keys=True)[:300], file=sys.stderr)
 
     async def run(self, model, prompt: str, settings: dict, kwargs: dict, on_token=None,
-                  name=""):
+                  name="", cancel=None):
         return await asyncio.get_event_loop().run_in_executor(
-            WORKERS, generate.generate, model, prompt, settings, on_token, kwargs, name)
+            WORKERS, generate.generate, model, prompt, settings, on_token, kwargs, name, cancel)
 
     async def stream(self, request_id, name, model, settings, request):
         """Deltas as they arrive: the answer, the reasoning and the calls each get their own field,
-        so what a client keeps is structure and not the model's markup."""
+        so what a client keeps is structure and not the model's markup.
+
+        A client that hangs up (pi's ESC aborts the request) closes this generator -- the run is
+        told to stop and says so on its way out."""
         prompt = self.prompt_of(request, settings)
+        cancel = threading.Event()          # set when the client hangs up
         kwargs = {**self.gen_kwargs(request, settings),
-                **self.checkpoints_of(request, settings, prompt)}
+                  **self.checkpoints_of(request, settings, prompt, cancel.is_set)}
         self.notice(request, name, prompt)
         self.debug(request, name, prompt, kwargs)
         tools, tok, created = request.tools, model.tokenizer, int(time.time())
@@ -317,7 +324,8 @@ class App:
         async def drive():
             try:
                 answer, metrics = await loop.run_in_executor(
-                    WORKERS, generate.generate, model, prompt, settings, on_token, kwargs, name)
+                    WORKERS, generate.generate, model, prompt, settings, on_token, kwargs, name,
+                    cancel.is_set)
             except Exception as e:            # the client gets an error event, not a closed socket
                 report(name, e)
                 failed.append(e)
@@ -346,14 +354,18 @@ class App:
 
         yield sse(chunk(delta()))
         task = asyncio.create_task(drive())
-        while (item := await queue.get()) is not None:
-            text, last = item
-            piece = thinking.feed(text, last=last)
-            fragments = calls.feed(view.feed(text, last=last).content) if calls else []
-            message = delta(content=visible.feed(piece.content, last=last),
-                            reasoning=piece.reasoning, tool_calls=fragments or None)
-            if message.model_dump(exclude_none=True, exclude={"role"}):
-                yield sse(chunk(message))
+        try:
+            while (item := await queue.get()) is not None:
+                text, last = item
+                piece = thinking.feed(text, last=last)
+                fragments = calls.feed(view.feed(text, last=last).content) if calls else []
+                message = delta(content=visible.feed(piece.content, last=last),
+                                reasoning=piece.reasoning, tool_calls=fragments or None)
+                if message.model_dump(exclude_none=True, exclude={"role"}):
+                    yield sse(chunk(message))
+        except (asyncio.CancelledError, GeneratorExit):
+            cancel.set()        # the run stops at its next token or chunk, and says what it has
+            raise
 
         answer, metrics = await task
         if failed:

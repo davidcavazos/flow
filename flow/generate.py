@@ -12,7 +12,7 @@ import time
 from mlx_vlm.generate import stream_generate
 from mlx_vlm.utils import StoppingCriteria
 
-from . import config, progress, util
+from . import checkpoints, config, progress, util
 
 
 # the thinking settings the chat template reads; unset means the model's own default
@@ -40,17 +40,26 @@ def mlx_kwargs(settings: dict) -> dict:
 
 
 def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | None = None,
-             name: str = "") -> tuple[str, dict]:
+             name: str = "", cancel=None) -> tuple[str, dict]:
     """``(answer, metrics)``. ``on_token(text, last)`` is called per chunk, so a caller can stream
     the answer; ``kwargs`` are mlx-vlm's own generation arguments (the server's path) and win over
     the settings. The text keeps its special tokens -- that is mlx-vlm's default, and the parser
-    needs the markers. Prefill and decode report as they go."""
+    needs the markers. Prefill and decode report as they go.
+
+    ``cancel()`` is asked on every token and the run stops at the next one. It goes in through
+    mlx-vlm's own stopping criteria, so the generation still ends its own way -- the detokenizer
+    finalizes and the prefix cache keeps its checkpoints, which is what lets the conversation
+    resume. During prefill the same flag is asked at the checkpoint boundary, and a run that has
+    to stop does not start the next chunk (see :mod:`flow.checkpoints`). Either way it says so."""
     tok, net = model.tokenizer, model.model
     # mlx-vlm asks the processor's tokenizer for its stopping criteria, and its own path sets it on
     # the tokenizer it was handed -- so put it there, not on the wrapper in front of it
     backend = getattr(tok, "_tokenizer", tok)
     if getattr(backend, "stopping_criteria", None) is None and backend.eos_token_id is not None:
         backend.stopping_criteria = StoppingCriteria([backend.eos_token_id], tokenizer=backend)
+    criteria = backend.stopping_criteria
+    if cancel is not None:
+        backend.stopping_criteria = lambda token: bool(criteria(token)) or cancel()
     text = tok.apply_chat_template([{"role": "user", "content": prompt}],
                                    add_generation_prompt=True, tokenize=False,
                                    **template_kwargs(settings)) \
@@ -85,10 +94,17 @@ def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | N
             reason = getattr(chunk, "finish_reason", None) or reason
     except KeyboardInterrupt:
         stopped = True            # what streamed is the answer; the metrics below report it
+    except checkpoints.Cancelled:
+        reason = "cancelled"      # the prefill loop stopped at the last checkpoint boundary
+    finally:
+        if cancel is not None:
+            backend.stopping_criteria = criteria
     elapsed = time.perf_counter() - start
     progress.decode(len(out), elapsed, "stopped" if stopped else reason or "end")
     prefill_s = (first or start) - start
     n = len(out)
+    if cancel is not None and cancel():
+        util.say(f"cancel {name} -- {n_prompt} tok in, {n} out, client hung up")
     metrics = {
         "prompt_tokens": n_prompt,
         "tokens": n,

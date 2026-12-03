@@ -7,15 +7,18 @@ agent's loop runs to the end of each prompt before the next one starts), then st
 Server output -> this script's stdout. Pi output -> this script's stderr, in light gray.
 
 Arguments before the first flag are the model and the prompts; every flag is passed to
-``flow serve``. Pi runs with ``--no-session``, so nothing is written to disk.
+``flow serve`` except ``--cancel``, which is this script's own. Pi runs with ``--no-session``, so
+nothing is written to disk.
 
     tools/pi-run.py qwen3.5-0.8b "What is this?" "And what does it stream?"
     tools/pi-run.py qwen3.8-flash-next --memory-limit-gb 16 --port 8001
+    tools/pi-run.py qwen3.5-4b --cancel 3     # hang up on the request 3 seconds in
 """
 
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -47,6 +50,49 @@ def port_of(args: list, default: int) -> int:
         if arg.startswith("--port="):
             return int(arg.split("=", 1)[1])
     return default
+
+
+def take_cancel(args: list) -> tuple:
+    """``(seconds, rest)`` -- pi-run's own flag, pulled out of the server's arguments."""
+    rest, seconds, i = [], None, 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--cancel":
+            seconds, i = float(args[i + 1]), i + 2
+        elif arg.startswith("--cancel="):
+            seconds, i = float(arg.split("=", 1)[1]), i + 1
+        else:
+            rest.append(arg)
+            i += 1
+    return seconds, rest
+
+
+def cancel_after(port: int, model: str, prompt: str, seconds: float) -> int:
+    """One streaming request, hung up on after ``seconds`` -- what pi's ESC does to the connection,
+    and what the server should notice. The socket is read by hand because a client read blocks until
+    the server sends something, and a run that is prefilling sends nothing. The server's own line
+    about the hang-up comes through on stdout."""
+    body = json.dumps({"model": model, "stream": True,
+                       "messages": [{"role": "user", "content": prompt}]}).encode()
+    sock = socket.create_connection(("127.0.0.1", port), timeout=0.2)
+    sock.sendall(f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                 f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                 + body)
+    start, got = time.time(), 0
+    while time.time() < start + seconds:
+        try:
+            data = sock.recv(4096)
+        except TimeoutError:
+            continue                # nothing to read yet -- the run is prefilling
+        if not data:
+            return print(f"pi-run: the server answered all {got} B -- nothing to cancel",
+                         file=sys.stderr) or 1
+        got += len(data)
+    sock.close()
+    print(f"{GRAY}pi-run: hung up after {seconds:.1f}s ({got} B in){RESET}", file=sys.stderr,
+          flush=True)
+    time.sleep(3)                   # give the server a moment to say what it did
+    return 0
 
 
 def provider_for(model: str, port: int, path: str = "~/.pi/agent/models.json") -> str | None:
@@ -159,12 +205,13 @@ def main(argv: list) -> int:
     positional, server_args = split(argv)
     if not positional:
         return print(__doc__.strip().splitlines()[0], file=sys.stderr) or 2
+    seconds, server_args = take_cancel(server_args)
     model, prompts = positional[0], positional[1:] or [DEFAULT_PROMPT]
     port = port_of(server_args, DEFAULT_PORT)
     if port == DEFAULT_PORT:
         server_args += ["--port", str(port)]      # flow's own default sits on the other provider
     provider = provider_for(model, port)
-    if provider is None:
+    if provider is None and seconds is None:
         return print(f"pi-run: no pi provider lists model {model} on port {port}",
                      file=sys.stderr) or 2
 
@@ -176,6 +223,8 @@ def main(argv: list) -> int:
         if not wait_ready(port):
             print(f"pi-run: the server did not answer :{port}/v1/models", file=sys.stderr)
             return 1
+        if seconds is not None:
+            return cancel_after(port, model, prompts[0], seconds)
         print(f"{GRAY}pi-run: {len(prompts)} prompt(s) through {provider}/{model}{RESET}",
               file=sys.stderr, flush=True)
         return run_pi(f"{provider}/{model}", prompts)
