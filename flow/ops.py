@@ -1,14 +1,16 @@
-"""The layout ops: what the loader does to a tensor's bytes on its way into the tree.
+"""The layout ops: what happens to a tensor's bytes on its way into the tree.
 
 The tables live in ``flow/formats/gguf/models/<arch>.py`` as data -- ``{suffix: op}``, where an
-op is ``(name, *params)``. This module is the interpreter, and the loader is the only caller, so
-the ops run in mlx on the file's own bytes: graph nodes on mmap views, nothing materialized.
+op is ``(name, *params)``. This module is the interpreter and the pass that runs it: the ops run in
+mlx on the file's own bytes, graph nodes on mmap views, nothing materialized. Nothing here knows
+where the bytes came from -- a format hands :func:`weights_of` arrays and their codecs -- so the
+whole pass is shared by every format that has a name map.
 
 ``reorder`` is the one with a rule about *where* it runs: on a quantized tensor, a row is a whole
 quant block (so the row axis is free) but a column is one element of a block (the packed axis is
 not). A reorder on the packed axis of a quantized tensor therefore runs in the leaf, on the
 activation -- ``models/<arch>.py`` says which axis, and ``needs_values``/``packed_axis`` tell the
-loader which side of that line a tensor is on.
+pass which side of that line a tensor is on.
 """
 
 import math
@@ -83,3 +85,74 @@ def run_ops(value, ops, quantized=False):
         else:
             raise ValueError(f"op {kind!r} is not wired")
     return value
+
+
+def weights_of(mapping, arrays, codecs, fused: dict | None = None, skip=()) -> tuple:
+    """``(weights, codecs per leaf, perms)`` -- the mapping's ops run in mlx on the file's own bytes.
+    The store's names get no array. A quantized tensor whose op needs its values is the one that
+    leaves the wire (decoded no wider than the codec's own values are); every other keeps its bytes.
+    ``perms`` names the landings whose reorder the wire cannot do, so the leaf applies it to the
+    activation.
+
+    ``mapping`` is ``{file name: (tree path, ops)}``, ``arrays``/``codecs`` what the format's reader
+    produced for those names, ``fused`` the architecture's row order for the fused landings, and
+    ``skip`` the names the stores own -- the store reads those byte ranges itself, so the only thing
+    done for them here is leaving them out.
+    """
+    skip, fused = set(skip or ()), fused or {}
+    weights, per_tensor, perms, sources = {}, {}, {}, {}
+    for name, (path, mapping_ops) in mapping.items():
+        if name not in arrays or name in skip:
+            continue
+        sources.setdefault(path, []).append(name)
+        # a quantized tensor is one tensor on the wire and two arrays in the loader: mlx-kquant splits
+        # the block into the wire bytes and their scales, and its leaf wants both
+        companion = f"{name.rsplit('.', 1)[0]}.scales"
+        if companion in arrays and not needs_values(mapping_ops, codecs.get(name)):
+            weights[(path[: -len(".weight")] + ".scales") if path.endswith(".weight")
+                    else f"{path}.scales"] = arrays[companion]
+    for path, group in sources.items():
+        group = fused_order(fused, path, group)
+        group_ops = mapping[group[0]][1]
+        values = [arrays[n] for n in group]
+        if any(needs_values(group_ops, codecs.get(n)) for n in group):
+            values = [kq.dequantize(v, arrays[f"{n.rsplit('.', 1)[0]}.scales"], codecs[n],
+                                    dtype=mx.bfloat16 if codecs[n] in GATHER_ONLY_CODECS
+                                    else mx.float16)
+                      if n in codecs and codecs[n] in CODEC_GEOMETRY else v
+                      for v, n in zip(values, group)]
+        # a fused landing is rows: the module's weight is [out, in] and the converter joins the parts
+        value = values[0] if len(values) == 1 else mx.concatenate(values, axis=0)
+        quantized = any(codecs.get(n) for n in group)
+        for n in group:
+            if codecs.get(n) and not needs_values(group_ops, codecs[n]):
+                per_tensor[path if path.endswith(".weight") else f"{path}.weight"] = codecs[n]
+        # the permuted landings keep their bytes on the wire and move the permutation to the
+        # activation: the row axis is the leaf's output, the packed axis its input -- and the input
+        # takes the inverse, so every block still meets the column it was quantized against
+        reorder = next((o for o in group_ops if o[0] == "reorder"), None)
+        if reorder is not None and quantized and not needs_values(group_ops, codecs[group[0]]):
+            idx = reorder_index(reorder)
+            codec = codecs[group[0]]
+            if reorder[1]:      # the packed axis: permute the input, with the inverse permutation
+                perms[path] = (value.shape[0], logical_in(codec, value.shape[-1]), codec,
+                               sorted(range(len(idx)), key=idx.__getitem__), None)
+            else:
+                perms[path] = (value.shape[0], logical_in(codec, value.shape[-1]), codec,
+                               None, idx)
+        weights[path] = run_ops(value, group_ops, quantized=quantized) if group_ops else value
+    return weights, per_tensor, perms
+
+
+def fused_order(fused: dict, path: str, group: list) -> list:
+    """The parts of a fused landing, in the order the module wants the rows -- the converter's order,
+    which is not the file's."""
+    if len(group) < 2:
+        return group
+    order = next((v for k, v in fused.items() if path.endswith(k)), None)
+    return sorted(group, key=lambda n: order.index(ops_suffix(n))) if order else group
+
+
+def ops_suffix(name: str) -> str:
+    """A tensor's name without its layer number -- the key the architecture's tables are written in."""
+    return "." + name.split(".", 2)[2] if name.startswith("blk.") else name

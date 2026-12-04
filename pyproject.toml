@@ -12,6 +12,7 @@ license = { file = "LICENSE" }
 authors = [{ name = "David Cavazos" }]
 dependencies = [
     "mlx",
+    "mlx-lm",
     "mlx-vlm",
     "mlx-kquant",
     "fastapi",

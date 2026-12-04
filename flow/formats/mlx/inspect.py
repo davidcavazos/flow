@@ -6,6 +6,7 @@ from pathlib import Path
 
 from transformers import AutoConfig
 
+from flow import experts
 from flow.model import ModelSpec, TensorRef
 from flow.tokenizer import build_dir
 
@@ -37,7 +38,10 @@ def inspect(path) -> ModelSpec:
     spec.notes = ["config: the checkpoint's own config.json",
                   "name map: the checkpoint's own names"]
     spec.on_disk_bytes = sum(r.nbytes for r in spec.tensors.values())
-    spec.resident_bytes = spec.on_disk_bytes
+    # mlx-vlm's own partition: the routed experts are what can live on SSD instead of in memory
+    spec.stream_kinds = {n: "expert" for n in
+                         {s for v in experts.plan(list(spec.tensors))["experts"].values()
+                          for _key, s, _mode in v}}
     return spec
 
 

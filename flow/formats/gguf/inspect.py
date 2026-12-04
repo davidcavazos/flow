@@ -2,8 +2,7 @@
 
 from pathlib import Path
 
-from mlx_kquant.codec_geometry import CODEC_GEOMETRY
-
+from flow import stream
 from flow.model import ModelSpec, TensorRef
 from flow.tokenizer import build_gguf
 from . import config, header, models, names
@@ -34,18 +33,8 @@ def inspect(path) -> ModelSpec:
     spec.model_type = getattr(models.get(spec.arch), "MODEL_TYPE", "") \
         or spec.config.get("model_type", "")
     spec.on_disk_bytes = sum(r.nbytes for r in spec.tensors.values())
-    spec.streamed = streamed(spec)
-    spec.streamable_bytes = sum(spec.tensors[n].nbytes for n in spec.streamed)
-    spec.resident_bytes = spec.on_disk_bytes - spec.streamable_bytes      # at a zero budget
+    spec.stream_kinds = stream.kinds(spec, getattr(models.get(spec.arch), "STREAMED", {}))
     return spec
-
-
-def streamed(spec: ModelSpec) -> list:
-    """The names the store may take -- the architecture's table, matched against the file. Only a
-    codec tensor can live there: the store hands the gather kernels the file's own bytes."""
-    table = getattr(models.get(spec.arch), "STREAMED", {})
-    return sorted(n for n, r in spec.tensors.items()
-                  if any(n.endswith(suffix) for suffix in table) and r.dtype in CODEC_GEOMETRY)
 
 
 def build_tokenizer(spec: ModelSpec):

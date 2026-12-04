@@ -12,7 +12,7 @@ import time
 from mlx_vlm.generate import stream_generate
 from mlx_vlm.utils import StoppingCriteria
 
-from . import checkpoints, config, progress, util
+from . import checkpoints, config, progress, stream, util
 
 
 # the thinking settings the chat template reads; unset means the model's own default
@@ -55,6 +55,7 @@ def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | N
     # mlx-vlm asks the processor's tokenizer for its stopping criteria, and its own path sets it on
     # the tokenizer it was handed -- so put it there, not on the wrapper in front of it
     backend = getattr(tok, "_tokenizer", tok)
+    backend = getattr(backend, "tokenizer", backend)   # mlx-vlm asks the tokenizer, not the processor
     if getattr(backend, "stopping_criteria", None) is None and backend.eos_token_id is not None:
         backend.stopping_criteria = StoppingCriteria([backend.eos_token_id], tokenizer=backend)
     criteria = backend.stopping_criteria
@@ -118,11 +119,7 @@ def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | N
         "cached_tokens": cached,
         "stopped": stopped,
     }
-    if model.store is not None:
-        store = model.store
-        calls = store.hit + store.miss
-        metrics["store"] = {"hits": store.hit, "misses": store.miss,
-                            "hit_percent": 100.0 * store.hit / calls if calls else 0.0,
-                            "resolves": store.resolves, "bytes_read": store.bytes_read,
-                            "resident_bytes": store.resident_bytes()}
+    if model.stores:
+        metrics["stores"] = {kind: stream.stats(store)
+                             for kind, store in sorted(model.stores.items())}
     return "".join(out), metrics

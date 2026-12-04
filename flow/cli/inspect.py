@@ -34,22 +34,17 @@ def line(label: str, value) -> None:
 
 
 def minimum_memory(spec) -> None:
-    """What the store's caches cost at their floor, and the least a run can ask for -- the store's
-    own plan, at a zero budget, so it is the same number the load-time guard uses."""
-    if not spec.streamed:
+    """Per kind: the floor a budget is clamped up to -- the least a run can ask for and still route a
+    call -- and the size of the streamable set, which is what a cache costs once the run's budget
+    covers it. A budget between the two costs what it says."""
+    if not spec.stream_kinds:
         return
-    from flow.formats.gguf.load import kinds as kinds_for
-    from flow.store import minimum
-    kinds, per = kinds_for(spec), {}
-    for name, (slots, per_slot) in minimum({n: spec.tensors[n] for n in spec.streamed},
-                                           int(spec.summary()["experts_per_token"] or 1)).items():
-        per[kinds[name]] = per.get(kinds[name], 0) + slots * per_slot
-    total = sum(per.values())
-    parts = " + ".join(f"{k} {human_bytes(v)}" for k, v in sorted(per.items()))
-    if total:
-        line("store caches", f"minimum {human_bytes(total)} -- {parts}")
-    line("min memory", f"{human_bytes(spec.resident_bytes + total)} -- resident "
-         f"{human_bytes(spec.resident_bytes)} + {parts}")
+    from flow import config, stream
+    sizes, floors = stream.sizes(spec), stream.minimum(spec, config.DEFAULTS)
+    line("caches", " + ".join(f"{k} {human_bytes(floors[k])} floor to {human_bytes(sizes[k])}"
+                              for k in sorted(sizes)))
+    line("min memory", f"{human_bytes(spec.resident_bytes + sum(floors.values()))} -- resident "
+         f"{human_bytes(spec.resident_bytes)} + the floors")
 
 
 def kv_lines(spec) -> None:

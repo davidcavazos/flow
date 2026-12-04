@@ -41,11 +41,9 @@ from mlx_vlm.tools.extractor import process_tool_calls
 from mlx_vlm.tools.registry import _infer_tool_parser as parser_name, load_tool_module
 from mlx_vlm.tools.streaming import ToolCallDeltaState
 
-from . import checkpoints, generate
-from .formats.gguf.load import budgets as budgets_for
+from . import checkpoints, generate, stream
 from .inspect import inspect as inspect_model
 from .load import load
-from .store import floor_slots, plan
 from .tokenizer import count
 from .util import human_bytes, say
 
@@ -64,11 +62,7 @@ class Manager:
     def cost(self, name: str, spec, settings: dict) -> dict:
         """What loading this model would add: weights, the store's arenas, the KV at this model's
         context size and cache width. All of it config-derived -- nothing has to load to answer."""
-        refs = {n: spec.tensors[n] for n in spec.streamed}
-        floor = floor_slots(int(spec.summary()["experts_per_token"] or 1),
-                            int(settings.get("min_slots", 16)))
-        arenas = sum(slots * per for slots, per in plan(refs, budgets_for(spec, settings),
-                                                        floor).values())
+        arenas = sum(stream.caches(spec, settings).values())
         dtype = spec.kv_dtype(settings.get("kv_bits"))
         kv = spec.kv_bytes_per_token(dtype, dtype) * int(settings.get("ctx_size", 0)) \
             + spec.kv_state_bytes()

@@ -24,7 +24,7 @@ fill any of these, all optional:
     module the file writes as two tensors.
 ``STREAMED``
     The tensors the store may take instead of keeping them resident: ``{name suffix: budget}``, a
-    budget being ``"moe"`` (the expert stacks) or ``"ple"`` (the n-gram table). An architecture with
+    budget being ``"expert"`` (the expert stacks) or ``"ngram"`` (the n-gram table). An architecture with
     neither has no table, and everything it has is resident.
 ``MODEL_TYPE``
     The mlx-vlm module to use when the config names a nested text config instead.

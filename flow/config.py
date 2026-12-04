@@ -15,7 +15,7 @@ def file_for(path=None) -> Path:
     return Path(path).expanduser() if path else PATH
 
 # the run settings, overridable per call; the budgets are in GB because that is how a box is quoted
-DEFAULTS = {"memory_limit_gb": 16, "moe_cache_gb": 1.0, "ple_cache_gb": 0.0,
+DEFAULTS = {"memory_limit_gb": 16, "expert_cache_gb": 1.0, "ngram_cache_gb": 0.0,
             # None means no opinion: the model's own generation_config, or the default its chat
             # template carries, answers for these
             "temperature": None, "top_p": None, "top_k": None, "min_p": None, "seed": 0,
@@ -37,8 +37,8 @@ DEFAULTS = {"memory_limit_gb": 16, "moe_cache_gb": 1.0, "ple_cache_gb": 0.0,
 # setting that stays None means "the model's own answer wins".
 KNOBS = {"max_tokens": (int, "tokens to generate"),
          "ctx_size": (int, "context size (kv cache)"),
-         "moe_cache_gb": (float, "expert arenas, in GB"),
-         "ple_cache_gb": (float, "the n-gram table's arena, in GB"),
+         "expert_cache_gb": (float, "the resident expert set, in GB"),
+         "ngram_cache_gb": (float, "the n-gram table's cache, in GB"),
          "memory_limit_gb": (float, "mlx's memory limit, set before anything allocates"),
          "kv_bits": (int, "KV cache bits: 8, 4, 16 (f16)"),
          "kv_group_size": (int, "KV quantization group size"),

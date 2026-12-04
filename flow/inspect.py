@@ -6,6 +6,7 @@ from mlx_vlm.utils import get_model_and_args
 from .config import resolve
 from .formats import plugin_for
 from .model import ModelSpec
+from . import stream
 
 # what mlx-vlm raises when it cannot name a module for a config
 ERRORS = (ValueError, KeyError, ImportError, NotImplementedError, TypeError, AttributeError)
@@ -15,9 +16,19 @@ def inspect(model) -> ModelSpec:
     path = resolve(model)
     plugin = plugin_for(path)
     spec = plugin.inspect(path)
+    sizes(spec)
     verify_tokenizer(spec, plugin)
     verify_module(spec)
     spec.supported = not spec.gaps
+    return spec
+
+
+def sizes(spec: ModelSpec) -> None:
+    """The streamable set and what is left when it is not in memory -- the plugin names the first,
+    the budget decides the second, and every number a run quotes comes from here."""
+    spec.streamed = sorted(spec.stream_kinds)
+    spec.streamable_bytes = sum(spec.tensors[n].nbytes for n in spec.streamed)
+    spec.resident_bytes = spec.on_disk_bytes - spec.streamable_bytes
     return spec
 
 

@@ -1,25 +1,38 @@
 """The store: a byte-budgeted LRU of the tensors that will not fit, read straight off the file.
 
-One arena per streamed tensor: ``mlx_kquant.arena_alloc`` hands back page-aligned host memory
-wrapped no-copy in a Metal buffer, so the resident set *is* the arena and the engine's expert ids
-come back remapped to slots. A hit is a slot number; a miss is one ``preadv`` of that row's byte
-range into the slot it lands in. GGUF stacks its experts, so one expert is one contiguous range and
-no repack is needed.
+A *group* is the set of items one id addresses in one place: the stacked experts of one projection,
+the per-expert tensors of one projection when the file names them one by one, the rows of a lookup
+table. Each item is a byte range -- ``file, offset, nbytes`` -- and both file formats give byte
+ranges, a GGUF from its tensor table and a checkpoint from its safetensors header, so one store
+serves both and neither needs a repack. :func:`groups_of` is the one place that turns a spec into
+groups, so neither format has to say anything about storage.
 
-The budget is split across the tensors that share it and capped at each tensor's own table -- a
-tensor cannot hold more slices than it has -- and the bytes the caps free go back to the tensors that
-can still use them, so a budget past the corpus allocates the corpus. :func:`allocate_slots` is one
-definition, used by the plan and by the store, so the two cannot disagree about what a run costs.
+A group is ``{items: {id: (file, offset, nbytes)}, shape: per-item, itemsize: bytes per element,
+dtype:, codec: "", row_item: bool, layer:, proj:, kind:, names: [the spec names it holds]}``.
 
-A tensor whose slice is a single row -- the n-gram table -- is the one that can run with no cache at
+One arena per group: ``mlx_kquant.arena_alloc`` hands back page-aligned host memory wrapped no-copy
+in a Metal buffer, so the resident set *is* the arena and the engine's ids come back remapped to
+slots. A hit is a slot number; a miss is one ``preadv`` of that item's byte range into the slot it
+lands in.
+
+The budget is split across the groups that share it and capped at each group's own item count -- a
+group cannot hold more items than it has -- and the bytes the caps free go back to the groups that
+can still use them, so a budget past the corpus allocates the corpus. :func:`plan` is one definition,
+used by the plan and by the store, so the two cannot disagree about what a run costs.
+
+A group whose item is a single row -- the n-gram table -- is the one that can run with no cache at
 all: its lookups are a dozen ~90-byte rows a token, so those bytes are cheaper to re-read than to
-keep, and its arena only stages a call. A stacked expert cannot do that: a call routes to ``top_k``
-of them, so it needs slots to land in even on a zero budget.
+keep, and its arena only stages a call. A group of stacked experts cannot do that: a call routes to
+``top_k`` of them, so it needs slots to land in even on a zero budget.
 
 Ids cross to the host once per layer, not once per leaf -- the engine hands the same indices array to
-every projection of a layer, so the first caller's drain answers for the layer. Pin the arenas and
-put them in mlx-kquant's residency set: an arena the kernel can reclaim is not a cache, and an arena
-the GPU has to map per access costs the gather 3-4x past the box's headroom.
+every projection of a layer, so the first caller's drain answers for the layer. Pin the arenas and put
+them in mlx-kquant's residency set: an arena the kernel can reclaim is not a cache, and an arena the
+GPU has to map per access costs the gather 3-4x past the box's headroom.
+
+``num_experts``, ``experts_present``, ``get``, ``get_many``, ``get_all`` and ``stats`` are mlx-vlm's
+``ExpertStore`` interface, spelled as mlx-vlm spells it: its ``patch_model`` and
+``OffloadedSwitchGLU`` drive a store through those, and never ask where the bytes came from.
 """
 
 import ctypes
@@ -31,73 +44,148 @@ from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
 import mlx_kquant as kq
-
-from .ops import bytes_per_row, bytes_per_slot
+from mlx_kquant.codec_geometry import CODEC_GEOMETRY, bytes_per_row
+from mlx_vlm.moe_offload import PEREXPERT_RE, STACKED_FUSED_RE, STACKED_RE
 
 # macOS's own cache knobs, the fcntl commands from <sys/fcntl.h>
 F_RDAHEAD, F_NOCACHE = 45, 48
 _LIBC = ctypes.CDLL(None)       # mlock lives here
 
+PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+KINDS = ("weight", "scales", "biases")
+# safetensors spells its dtypes differently from mlx, and a native dtype's element size is the
+# only geometry the store needs for it -- a codec's comes from mlx-kquant's own table
+ELEMENTS = {"f32": 4, "f16": 2, "bf16": 2, "f8_e4m3": 1, "f8_e5m2": 1, "b16": 2,
+           "u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "u64": 8, "i64": 8,
+           "bool": 1}
+
+
+def arena_shape(ref) -> tuple:
+    """One item's shape in an arena, in the units the kernels want it in: wire bytes for a codec,
+    elements for a native dtype (which is then viewed back through :func:`arena_view`)."""
+    return ref.shape[:-1] + (bytes_per_row(ref.dtype, ref.shape[-1]),) \
+        if ref.dtype in CODEC_GEOMETRY else tuple(ref.shape)
+
+
+def itemsize(ref) -> int:
+    return 1 if ref.dtype in CODEC_GEOMETRY else ELEMENTS[ref.dtype]
+
+
+def group_of(name: str) -> tuple:
+    """``(group, item, layer, proj, kind)`` for one spec name, grouped the way mlx-vlm spells it: a
+    name that names a single item reports the item; a name that names a whole group (a stack, a
+    fused stack) reports ``None`` and its items are its own slices. A name that is no expert
+    tensor's -- a lookup table -- is its own group, and its items are its rows."""
+    for regex in (PEREXPERT_RE, STACKED_FUSED_RE, STACKED_RE):
+        m = regex.match(name)
+        if m:
+            group = f"layers.{int(m['layer'])}.{m['proj']}.{m['kind']}"
+            j = m.groupdict().get("j")
+            return group, (int(j) if j is not None else None), int(m["layer"]), m["proj"], m["kind"]
+    return name, None, None, None, None
+
+
+def items_of(spec, names) -> dict:
+    """``{name: items}`` -- how many items one id addresses at that name: the slices of a stack or
+    the rows of a table, or one when the file names the item itself."""
+    return {n: 1 if group_of(spec.tensors[n].target)[1] is not None
+            else spec.tensors[n].shape[0] for n in names}
+
+
+def bytes_per_item(spec, name, items) -> int:
+    """Wire bytes per item -- the file states the whole range, and the items divide it."""
+    return spec.tensors[name].nbytes // max(int(items), 1)
+
+
+def groups_of(spec, names, kind: str) -> dict:
+    """``{group: spec}`` -- the spec's byte ranges gathered into the groups one store serves. A name
+    that names a whole group (a stack, a table) is its own group and splits along axis 0; a name
+    that names a single item joins the group its own name spells. ``row_item`` marks the groups whose
+    item is one row, the only ones that can run uncached.
+
+    ``spec`` is the canonical :class:`flow.model.ModelSpec`, so this is the whole of what the store
+    needs from either format: every item is a byte range and nothing is copied or repacked."""
+    out: dict = {}
+    for name in names:
+        ref = spec.tensors[name]
+        group, j, layer, proj, k = group_of(ref.target)
+        shape = arena_shape(ref)[1:] if j is None else arena_shape(ref)
+        g = out.setdefault(group, {"items": {}, "shape": list(shape),
+                                   "codec": ref.dtype if ref.dtype in CODEC_GEOMETRY else "",
+                                   "dtype": ref.dtype, "itemsize": itemsize(ref),
+                                   "row_item": kind == "ngram",
+                                   "layer": layer, "proj": proj, "kind": k, "names": []})
+        g["names"].append(name)
+        if j is not None:                                       # one tensor, one item
+            g["items"][j] = (ref.file, ref.offset, ref.nbytes)
+        else:
+            per = bytes_per_item(spec, name, ref.shape[0])       # the stack's own slices
+            for i in range(ref.shape[0]):
+                g["items"][i] = (ref.file, ref.offset + i * per, per)
+    for g in out.values():
+        g["per_item"] = math.prod(g["shape"]) * g["itemsize"]
+    return out
+
+
+def plan(capacity: dict, budgets: dict, min_slots: int = 16, stream_rows: int = 8192,
+         row_items=()) -> dict:
+    """``{group: (slots, bytes per item)}`` -- what a run costs, from the file alone, one definition
+    for the plan and the store. ``capacity`` is ``{group: (items, bytes per item)}`` and
+    ``min_slots`` is the floor the caller sets (a stacked group needs it even on a zero budget, so a
+    caller passes it already raised to two calls' worth). A group of single-row items with no budget
+    stages the call instead of caching it, so it gets the staging arena rather than nothing."""
+    slots = allocate_slots(capacity, budgets, min_slots)
+    return {g: (max(slots[g], stream_rows if not budgets[g] and g in row_items else 0),
+                capacity[g][1]) for g in capacity}
+
 
 def allocate_slots(capacity: dict, budgets: dict, min_slots: int = 16) -> dict:
-    """Slots per streamed tensor. ``capacity`` is ``{name: (slices, bytes per slice)}`` and
-    ``budgets`` is ``{name: bytes}``; a tensor with no budget gets no arena at all (every lookup
-    reads the file), except one whose slice is a stack, which gets the floor because a call has to
-    land its routings somewhere."""
+    """Slots per group: split each budget across its groups, cap a group at its own item count, and
+    give the bytes the caps free back to the groups that can still use them."""
     out, groups = {}, {}
-    for name, budget in budgets.items():
-        groups.setdefault(budget, []).append(name)
+    for group, budget in budgets.items():
+        groups.setdefault(budget, []).append(group)
     for budget, group in sorted(groups.items()):
         live, left = list(group), float(budget)
         while live:
             share = left / len(live)
-            capped = [n for n in live if share >= capacity[n][0] * capacity[n][1]]
+            capped = [g for g in live if share >= capacity[g][0] * capacity[g][1]]
             if not capped:
-                for n in live:
-                    out[n] = max(min_slots, int(share // capacity[n][1]))
+                for g in live:
+                    out[g] = max(min_slots, int(share // capacity[g][1]))
                 break
-            for n in capped:
-                left -= capacity[n][0] * capacity[n][1]
-                out[n] = capacity[n][0]
-                live.remove(n)
+            for g in capped:
+                left -= capacity[g][0] * capacity[g][1]
+                out[g] = capacity[g][0]
+                live.remove(g)
     return out
 
 
 def floor_slots(top_k: int, min_slots: int = 16) -> int:
-    """The floor per streamed tensor: a call routes ``top_k`` of them, so it needs slots to land the
-    routings in even on a zero budget. One definition, for the store, the plan and the guard."""
+    """The floor per group: a call routes ``top_k`` of them, so it needs slots to land the routings
+    in even on a zero budget. One definition, for the store, the plan and the guard."""
     return max(int(min_slots), 2 * int(top_k))
 
 
-def minimum(refs: dict, top_k: int, min_slots: int = 16) -> dict:
-    """The plan at a zero budget: every streamed tensor at its floor, which is the least a run can
-    ask for -- the number ``flow inspect`` reports. The guard uses :func:`plan` at whatever the
-    caller asked for; a request under the floor is clamped up to this."""
-    return plan(refs, {n: 0 for n in refs}, floor_slots(top_k, min_slots))
-
-
-def plan(refs: dict, budgets: dict, min_slots: int = 16, stream_rows: int = 8192) -> dict:
-    """``{name: (slots, bytes per slot)}`` -- what a run costs, from the file alone, one definition
-    for the plan and the store. ``min_slots`` is the floor the caller sets: a stacked tensor needs it
-    even on a zero budget, so a caller passes its floor already raised to two calls' worth."""
-    slots = allocate_slots({n: (r.shape[0], bytes_per_slot(r.dtype, r.shape))
-                            for n, r in refs.items()}, budgets, min_slots)
-    return {n: (max(slots[n], stream_rows if not budgets[n]
-                    and math.prod(refs[n].shape[1:-1]) == 1 else 0),
-                bytes_per_slot(refs[n].dtype, refs[n].shape)) for n in refs}
-
-
 class Store:
-    """``{name: TensorRef}`` for the tensors that will not fit, plus the budget they share."""
+    """The groups, the budget they share, and the ids they answer.
 
-    def __init__(self, tensors: dict, top_k: int, budgets: dict, min_slots: int = 16,
+    ``groups`` is ``{name: {"items": {id: (file, offset, nbytes)}, "per_item": bytes, "shape": [...],
+    "codec": str, "row_item": bool}}``, ``budgets`` is ``{name: bytes}`` -- one budget shared by the
+    groups of one kind, which :func:`allocate_slots` splits.
+    """
+
+    def __init__(self, groups: dict, budgets: dict, top_k: int, min_slots: int = 16,
                  stream_rows: int = 8192, threads: int = 8, nocache: bool = False,
                  layer_resolve: bool = True, pin: bool = True, residency: bool = True):
-        self.refs, self.top_k, self.budgets = tensors, top_k, budgets
-        self.fds = {ref.file: os.open(ref.file, os.O_RDONLY) for ref in tensors.values()}
-        self.min_slots = floor_slots(top_k, min_slots)
+        self.groups, self.budgets, self.top_k = groups, budgets, int(top_k)
+        assert groups, "a store with no groups has nothing to stream"
+        self.fds = {f: os.open(f, os.O_RDONLY) for f in
+                    {item[0] for spec in groups.values() for item in spec["items"].values()}}
+        self.min_slots = floor_slots(self.top_k, min_slots)
         self.nocache, self.threads, self.layer_resolve = nocache, max(1, int(threads)), layer_resolve
         self.pin, self.residency = bool(pin), bool(residency)
+        self.row_items = {g for g in groups if groups[g]["row_item"]}
         self.ids_memo = None            # (array, ids): mlx-vlm hands the same array to a layer
         if nocache:
             for fd in self.fds.values():        # the arena is the cache, not the page cache
@@ -105,33 +193,39 @@ class Store:
                 fcntl.fcntl(fd, F_RDAHEAD, 0)
         self.pool = ThreadPoolExecutor(max_workers=self.threads) if self.threads > 1 else None
         # a layer's projections route the same experts, so one resolve fills the layer's arenas
-        self.group = {n: [n] + [m for m in tensors if m.split(".")[1] == n.split(".")[1] and m != n]
-                      for n in tensors}
-        self.plan = plan(tensors, self.budgets, self.min_slots, stream_rows)
-        self.slots = {n: p[0] for n, p in self.plan.items()}
-        # the tensors that stage a call instead of caching: a single-row slice and no budget
-        self.stream = {n: self.slots[n] for n in tensors
-                       if not self.budgets[n] and math.prod(tensors[n].shape[1:-1]) == 1}
+        self.layer = {g: [g] + [o for o in groups if o != g and groups[o]["layer"] == groups[g]["layer"]]
+                      for g in groups}
+        # mlx-vlm's layout: one layer's groups, by projection and kind
+        self.by_layer = {}
+        for g, spec in groups.items():
+            self.by_layer.setdefault(spec["layer"], {})[(spec["proj"], spec["kind"])] = g
+        self.plan = plan({g: (len(spec["items"]), spec["per_item"]) for g, spec in groups.items()},
+                         budgets, self.min_slots, stream_rows, self.row_items)
+        self.slots = {g: p[0] for g, p in self.plan.items()}
+        # the groups that stage a call instead of caching: a single-row item and no budget
+        self.stream = {g: self.slots[g] for g in groups
+                       if not budgets[g] and groups[g]["row_item"]}
         self.arenas, self.hot, self.free = {}, {}, {}
-        self.hit = self.miss = self.bytes_read = self.resolves = 0
-        for name, ref in tensors.items():
-            n = self.plan[name][0]
-            per = bytes_per_slot(ref.dtype, ref.shape)
-            shape = [n] + list(ref.shape[1:-1]) + [bytes_per_row(ref.dtype, ref.shape[-1])]
-            arr, view = kq.arena_alloc(shape, 1)
-            assert math.prod(shape) == n * per, name
-            self.arenas[name] = (arr, view)
+        self.hit = self.miss = self.bytes_read = self.resolves = self.evictions = 0
+        for group, spec in groups.items():
+            n = self.plan[group][0]
+            arr, view = kq.arena_alloc([n] + list(spec["shape"]), spec["itemsize"])
+            if spec["itemsize"] > 1:                # a native dtype: the arena is bytes until viewed
+                arr = arr.view(getattr(mx, spec["dtype"]))
+            self.arenas[group] = (arr, view)
+            self.arenas[group] = (arr, view)
             if self.pin and view.nbytes:
                 self.pin_arena(view)
             if self.residency and view.nbytes:
                 kq.residency_insert(arr)
-            self.hot[name], self.free[name] = OrderedDict(), list(range(n))
-            if n and n >= ref.shape[0]:     # an arena the size of the table is filled once, here
-                got = os.preadv(self.fds[ref.file], [view[: ref.shape[0] * per]], ref.offset)
-                assert got == ref.shape[0] * per, (name, got)
-                self.bytes_read += got
-                self.hot[name] = OrderedDict((e, e) for e in range(ref.shape[0]))
-                self.free[name] = list(range(ref.shape[0], n))
+            self.hot[group], self.free[group] = OrderedDict(), list(range(n))
+            if n and n >= len(spec["items"]) > 1:   # an arena the size of the group is filled once
+                # (a one-item group has nothing to skip: the ordinary path fills it on the first call)
+                self.read_many([(group, i, i) for i in sorted(spec["items"])])
+                self.hot[group] = OrderedDict((i, i) for i in sorted(spec["items"]))
+                self.free[group] = list(range(len(spec["items"]), n))
+        if self.residency:
+            self.wire()
 
     def wire(self) -> bool:
         """Commit the residency set once, after every arena is inserted."""
@@ -155,50 +249,51 @@ class Store:
         self.ids_memo = (indices, ids)
         return ids
 
-    def slots_for(self, name, ids) -> list:
+    def slots_for(self, group, ids) -> list:
         """Engine ids -> arena slots, in the order asked. Whole-call, so eviction can skip what this
-        call is about to use, and distinct, because a call routes to the same hot expert from
-        several rows all the time."""
+        call is about to use, and distinct, because a call routes to the same hot expert from several
+        rows all the time."""
         ids = [int(i) for i in (ids.tolist() if hasattr(ids, "tolist") else ids)]
         want = ids
         self.resolves += 1
-        if name in self.stream:                       # no cache: every lookup is a read
-            assert len(want) <= self.stream[name], f"{name}: {len(want)} rows in a staged arena"
+        if group in self.stream:                    # no cache: every lookup is a read
+            assert len(want) <= self.stream[group], f"{group}: {len(want)} rows in a staged arena"
             self.miss += len(want)
-            self.read_many([(name, e, i) for i, e in enumerate(want)])
-            return list(range(len(want)))             # slot == position in the call
+            self.read_many([(group, e, i) for i, e in enumerate(want)])
+            return list(range(len(want)))           # slot == position in the call
         want = list(dict.fromkeys(want))
-        group = self.group[name] if self.layer_resolve else [name]
-        if len(want) > min(self.slots[n] for n in group):
-            group = [name]    # a set one arena fits can overflow a sibling's smaller one
-        self.read_many([job for n in group for job in self.reserve(n, want)])
-        return [self.hot[name][i] for i in ids]
+        group_ = self.layer[group] if self.layer_resolve else [group]
+        if len(want) > min(self.slots[g] for g in group_):
+            group_ = [group]        # a set one arena fits can overflow a sibling's smaller one
+        self.read_many([job for g in group_ for job in self.reserve(g, want)])
+        return [self.hot[group][i] for i in ids]
 
-    def reserve(self, name, want) -> list:
-        """One tensor's LRU pass over a call's distinct ids: hits move to the end of the LRU,
-        misses get a slot and come back as read jobs."""
-        hot, free, jobs = self.hot[name], self.free[name], []
+    def reserve(self, group, want) -> list:
+        """One group's LRU pass over a call's distinct ids: hits move to the end of the LRU, misses
+        get a slot and come back as read jobs."""
+        hot, free, jobs = self.hot[group], self.free[group], []
         assert len(want) <= len(hot) + len(free), \
-            f"{name}: {len(want)} distinct in a {len(hot) + len(free)}-slot arena"
+            f"{group}: {len(want)} distinct in a {len(hot) + len(free)}-slot arena"
         for e in want:
             if e in hot:
-                hot.move_to_end(e)                    # the Zipf head should stay put
+                hot.move_to_end(e)                  # the Zipf head should stay put
                 self.hit += 1
                 continue
             if free:
                 slot = free.pop(0)
             else:
                 victim = next((k for k in hot if k not in want), None)
-                assert victim is not None, f"{name}: nothing to evict that this call wants"
-                slot = hot.pop(victim)                # the victim's slot is the room
-            jobs.append((name, e, slot))
+                assert victim is not None, f"{group}: nothing to evict that this call wants"
+                slot = hot.pop(victim)              # the victim's slot is the room
+                self.evictions += 1
+            jobs.append((group, e, slot))
             hot[e] = slot
             self.miss += 1
         return jobs
 
     def read_many(self, jobs) -> None:
-        """A call's misses, read concurrently -- lanes are the only queue depth there is (macOS has
-        no io_uring; pread releases the GIL, so threads are the lanes)."""
+        """A call's misses, read concurrently -- lanes are the only queue depth there is (macOS has no
+        io_uring; pread releases the GIL, so threads are the lanes)."""
         if not jobs:
             return
         if self.pool is None or len(jobs) == 1:
@@ -207,15 +302,88 @@ class Store:
             return
         list(self.pool.map(lambda job: self.read(*job), jobs))
 
-    def read(self, name, expert, slot) -> None:
-        """One row's byte range, off the file, into the slot that holds it."""
-        ref = self.refs[name]
-        per = bytes_per_slot(ref.dtype, ref.shape)
-        view = self.arenas[name][1]
-        got = os.preadv(self.fds[ref.file], [view[slot * per:(slot + 1) * per]], ref.offset + expert * per)
-        assert got == per, (name, expert, got, per)
+    def read(self, group, item, slot) -> None:
+        """One item's byte range, off the file, into the slot that holds it."""
+        f, offset, nbytes = self.groups[group]["items"][item]
+        view = self.arenas[group][1]
+        got = os.preadv(self.fds[f], [view[slot * nbytes:(slot + 1) * nbytes]], offset)
+        assert got == nbytes, (group, item, got, nbytes)
         self.bytes_read += got
+
+    def row(self, group, item) -> mx.array:
+        """One item's arena row -- what the kernels consume."""
+        return self.arenas[group][0][self.hot[group][item]]
+
+    def codec(self, group) -> str:
+        return self.groups[group]["codec"]
 
     def resident_bytes(self) -> int:
         """What the arenas hold -- the same arithmetic the plan uses, so the two cannot disagree."""
         return sum(slots * per for slots, per in self.plan.values())
+
+    # ---------------------------------------------------------------- mlx-vlm's interface
+
+    @property
+    def num_experts(self) -> int:
+        """Experts in a layer: the item count of the groups that hold a whole layer's experts."""
+        return max([len(spec["items"]) for spec in self.groups.values()
+                    if not spec["row_item"]] or [0])
+
+    @property
+    def _maps(self) -> dict:
+        """mlx-vlm's own name for the layers this store answers, so its ``patch_model`` check works."""
+        return self.by_layer
+
+    def experts_present(self, layer_id) -> bool:
+        return layer_id in self.by_layer
+
+    def get(self, layer_id, j) -> tuple:
+        """(gate, up, down), each (weight, scales, biases) -- mlx-vlm's layout, one expert.
+        ``scales`` is mlx-kquant's placeholder when the codec keeps its scales inside the wire bytes,
+        and the arena row when the file keeps them beside it."""
+        return self.get_many(layer_id, [j])[j]
+
+    def get_many(self, layer_id, needed) -> dict:
+        """A routed set, resolved in one pass so the layer's arenas fill once."""
+        return self.resolve(layer_id, [int(j) for j in needed])
+
+    def get_all(self, layer_id, needed) -> dict:
+        # mlx-vlm's bulk path. Its own version re-reads the layer's file and skips the LRU; here the
+        # arenas *are* the residency set, so it is the same pass, just asked for more at once.
+        return self.resolve(layer_id, [int(j) for j in needed])
+
+    def resolve(self, layer_id, needed) -> dict:
+        """One layer's experts in mlx-vlm's layout: ids to slots once, then the arena rows. A group
+        the file has no bytes for -- a codec that keeps its scales inside the wire, a switch layer
+        with no biases -- answers None, which is what mlx-vlm expects to see."""
+        groups = self.by_layer.get(layer_id, {})
+        for group in groups.values():
+            self.slots_for(group, needed)
+        return {j: tuple(tuple(self.row(groups[(proj, kind)], j) if (proj, kind) in groups else None
+                               for kind in KINDS)
+                          for proj in PROJECTIONS)
+                for j in needed}
+
+    def stats(self) -> dict:
+        """mlx-vlm's own shape, so one report serves every store."""
+        total = self.hit + self.miss
+        return {"budget_bytes": sum(self.budgets.values()), "resident_bytes": self.resident_bytes(),
+                "resident_experts": sum(len(h) for h in self.hot.values()),
+                "num_experts": self.num_experts,
+                "num_layers": len(self.by_layer),
+                "hits": self.hit, "misses": self.miss, "evictions": self.evictions,
+                "hit_rate": (self.hit / total) if total else None,
+                "resolves": self.resolves, "bytes_read": self.bytes_read}
+
+
+def group_names(layer_id: int) -> dict:
+    """``{(proj, kind): name}`` -- the groups one layer has, spelled mlx-vlm spells them."""
+    return {(p, k): f"layers.{layer_id}.{p}.{k}" for p in PROJECTIONS for k in KINDS}
+
+
+def names(self) -> list:
+    """Every spec name behind the groups -- mlx-vlm's ``plan`` input, so its partition and the
+    store's cannot disagree about what a run streams."""
+    return sorted(n for spec in self.groups.values() for n in spec["names"])
+
+

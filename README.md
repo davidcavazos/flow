@@ -41,22 +41,28 @@ The path can be a model alias from the config's `[models]` table; without a conf
 and `flow serve` are the ones that compare them against a machine.
 
 ```txt
-        path  /Users/david/models/Qwen3.5-0.8B-Q4_K_M.gguf
-       files  Qwen3.5-0.8B-Q4_K_M.gguf
+        path  /Users/david/models/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf
+       files  Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf
       format  gguf
-architecture  qwen35
-     mlx-vlm  mlx_vlm.models.qwen3_5
-       model  24 layers, hidden 1024, vocab 248320, 0 experts x 0/token, ctx 262144
+architecture  qwen35moe
+     mlx-vlm  mlx_vlm.models.qwen3_5_moe
+       model  40 layers, hidden 2048, vocab 248320, 256 experts x 8/token, ctx 262144
    tokenizer  gpt2, vocab 248320, chat template yes
-     tensors  320: float32 x133, q4_k x98, q5_k x36, q8_0 x36, q6_k x17
-     on disk  521.6 MB -- resident 521.6 MB, streamable 519.6 MB
-    kv/token  f32/f32 32.8 KB | f16/f16 16.4 KB | q8/q8 8.70 KB | q8/q4 6.66 KB | q4/q4 4.61 KB -- 8 per-token layers, 2 kv heads x 256
-    kv state  26.9 MB f32 -- the hybrid layers, not per token
- kv @ 262144  f32/f32 8.62 GB | f16/f16 4.32 GB | q8/q8 2.31 GB | q8/q4 1.77 GB | q4/q4 1.23 GB
+     tensors  753: float32 x368, q6_k x252, iq2_s x78, iq3_s x39, q8_0 x8, iq4_xs x3, bfloat16 x2, q2_k x2, q3_k x1
+     on disk  14.1 GB -- resident 2.13 GB, streamable 11.9 GB
+    kv/token  f32/f32 41.0 KB | f16/f16 20.5 KB | q8/q8 10.9 KB | q8/q4 8.32 KB | q4/q4 5.76 KB -- 10 per-token layers, 2 kv heads x 256
+    kv state  65.9 MB f32 -- the hybrid layers, not per token
+ kv @ 262144  f32/f32 10.8 GB | f16/f16 5.43 GB | q8/q8 2.92 GB | q8/q4 2.25 GB | q4/q4 1.58 GB
+      caches  expert 745.3 MB floor to 11.9 GB
+  min memory  2.88 GB -- resident 2.13 GB + the floors
       config  transformers' builder
-    name map  flow's table (320 of 320 names)
+    name map  flow's table (753 of 753 names)
    supported  yes
 ```
+
+`caches` is what the streaming budgets can cost, per kind: the floor a budget is clamped up to — the
+least a run can ask for and still route a call — and the size of the streamable set, which is what a
+budget that covers it costs. A model with no experts and no n-gram table has nothing here.
 
 The `kv` lines are the cache, from the config: what one token costs at each width worth quoting,
 what the hybrid layers hold as a constant, and what the model's own context length adds up to. The
@@ -67,6 +73,22 @@ cache's own width is the model's compute dtype (f32 for these checkpoints); mlx 
 
 One prompt through the whole path: inspect, load if it fits, generate. The answer streams to stdout;
 the plan, the memory ledger, the timings and the sha256 go to stderr.
+
+Two budgets say what may live on SSD, in GB because that is how a box is quoted:
+
+- `--expert-cache-gb` — the resident expert set (default 1)
+- `--ngram-cache-gb` — the n-gram table's cache (default 0)
+
+Each is clamped at both ends: up to the floor (a call routes `top_k` experts, so it needs slots to
+land them in), and down to the size of the set — a budget that covers the set is full residency, and
+allocates nothing it will not use. A negative budget asks for full residency outright. The store
+reads the tensors that stream straight off the file, so nothing is repacked: a GGUF's tensor table and
+a checkpoint's safetensors headers both give byte ranges, and the model runs from where it lives.
+
+```sh
+flow run qwen3.6-35b "Explain how photosynthesis works." --expert-cache-gb 2
+flow run flash-next "..." --expert-cache-gb 1 --ngram-cache-gb 1
+```
 
 ### `flow serve [MODEL | CONFIG]`
 
@@ -102,6 +124,11 @@ flow/config.py     ~/.flow/config.toml
 flow/serve.py      the server: the OpenAI endpoint, the load-on-demand policy, the ledger
 flow/tokenizer.py  format-agnostic tokenizer interface
 flow/util.py       bytes, seconds, host memory
+flow/stream.py     the budgets: what can live on SSD, what the caller allowed each kind to keep
+flow/store.py      the byte-budgeted LRU: one arena per group, read off the file by byte range
+flow/ops.py        the layout ops: the architecture's tables, the interpreter, the pass that runs them
+flow/leaves.py     the leaf swaps, keyed on module path, over the store's arenas
+flow/experts.py    thin mlx-vlm wrappers: its partition, its patch, its report
 flow/formats/      one package per format (gguf/, mlx/)
 ```
 

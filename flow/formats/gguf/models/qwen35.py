@@ -67,4 +67,4 @@ REORDER = {".attn_gate.weight": (0, 128, 0), ".ssm_alpha.weight": (0, 1, 0),
            ".attn_qkv.weight": (0, 128, "2kd"), ".ssm_conv1d.weight": (0, 128, "2kd")}
 
 # what the store may take instead of keeping resident, and which budget it answers to
-STREAMED = {"_exps.weight": "moe", "per_layer_token_embd.weight": "ple"}
+STREAMED = {"_exps.weight": "expert", "per_layer_token_embd.weight": "ngram"}

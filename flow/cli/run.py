@@ -7,7 +7,6 @@ so a pipe gets the answer and nothing else.
 import sys
 
 from flow import config, generate
-from flow.store import floor_slots, plan
 from flow.util import (GRAY, RESET, human_bytes, human_seconds, memline, tick)
 
 WIDTH = 12
@@ -73,17 +72,13 @@ def limit_bytes(settings: dict) -> int:
 def fits(spec, settings: dict) -> bool:
     """The whole resident set against the limit mlx is running under -- decided before a single byte
     is asked for, and reported either way."""
-    from flow.formats.gguf.load import budgets as budgets_for     # the arch's STREAMED table
-    refs = {n: spec.tensors[n] for n in spec.streamed}
-    budgets = budgets_for(spec, settings)
-    floor = floor_slots(int(spec.summary()["experts_per_token"] or 1),
-                        int(settings.get("min_slots", 16)))
-    arenas = sum(slots * per for slots, per in plan(refs, budgets, floor).values())
+    from flow import stream
+    caches = sum(stream.caches(spec, settings).values())
     dtype = spec.kv_dtype(settings.get("kv_bits"))
     kv = spec.kv_bytes_per_token(dtype, dtype) * int(settings.get("ctx_size", 0)) \
         + spec.kv_state_bytes()
-    total = spec.resident_bytes + arenas + kv
-    line = (f"budget   {human_bytes(spec.resident_bytes)} resident + {human_bytes(arenas)} arenas "
+    total = spec.resident_bytes + caches + kv
+    line = (f"budget   {human_bytes(spec.resident_bytes)} resident + {human_bytes(caches)} caches "
             f"+ {human_bytes(kv)} kv ({spec.kv_layers()} per-token layers x "
             f"{settings.get('ctx_size')}, "
             f"{dtype}) = {human_bytes(total)} against a {human_bytes(limit_bytes(settings))} limit")
@@ -103,10 +98,14 @@ def report(metrics: dict, settings: dict, json: bool = False) -> None:
           f"tokens in {human_seconds(metrics['prefill_seconds'])}", file=sys.stderr)
     print(f"decode:  {metrics['decode_tokens_per_second']:.0f} tok/s | {metrics['tokens'] - 1} "
           f"tokens in {human_seconds(metrics['decode_seconds'])}", file=sys.stderr)
-    store = metrics.get("store")
-    if store:
-        print(f"store:   {store['hits']}/{store['hits'] + store['misses']} hits "
-              f"{store['hit_percent']:.1f}%, {human_bytes(store['bytes_read'])} read, "
-              f"{store['resolves']} resolves, {human_bytes(store['resident_bytes'])} resident",
-              file=sys.stderr)
+    for kind, store in sorted((metrics.get("stores") or {}).items()):
+        calls = store["hits"] + store["misses"]
+        extra = ", ".join(f"{v} {k}" for k, v in (("evictions", store["evictions"]),
+                                                  ("resolves", store["resolves"]),
+                                                  (f"{human_bytes(store['bytes_read'])} read",
+                                                   store["bytes_read"]),
+                                                  (f"{human_bytes(store['resident_bytes'])} resident",
+                                                   store["resident_bytes"])) if v)
+        print(f"store:   {kind} {store['hits']}/{calls} hits {store['hit_percent']:.1f}%"
+              + (f", {extra}" if extra else ""), file=sys.stderr)
     print(f"sha256:  {GRAY}{metrics['sha256'][:16]}{RESET}", file=sys.stderr)

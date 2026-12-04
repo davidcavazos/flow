@@ -42,7 +42,8 @@ class ModelSpec:
     on_disk_bytes: int = 0
     resident_bytes: int = 0                   # what has to be in memory to run
     streamable_bytes: int = 0                 # what can live on SSD instead
-    streamed: list = field(default_factory=list)   # the names flow would put in the store
+    streamed: list = field(default_factory=list)   # the names that could go to a store
+    stream_kinds: dict = field(default_factory=dict)  # name -> the budget it answers to
     supported: bool = False
     gaps: list = field(default_factory=list)  # what would stop `flow run` today
     notes: list = field(default_factory=list)  # anything flow patched or guessed
@@ -119,6 +120,10 @@ class ModelSpec:
                              + ops.bytes_per_row(row.get(v, v), head))
         return self.kv_layers() * per_layer
 
+    def top_k(self) -> int:
+        """Experts one call routes -- the floor a cache is clamped up to is two calls' worth."""
+        return int(self.summary()["experts_per_token"] or 1)
+
     def codec_histogram(self) -> dict:
         counts: dict[str, int] = {}
         for ref in self.tensors.values():
@@ -143,17 +148,18 @@ class ModelSpec:
                 "tokenizer": tok,
                 "on_disk_bytes": self.on_disk_bytes, "resident_bytes": self.resident_bytes,
                 "streamable_bytes": self.streamable_bytes, "streamed": list(self.streamed),
+                "stream_kinds": dict(self.stream_kinds),
                 "supported": self.supported, "gaps": list(self.gaps), "notes": list(self.notes),
                 "summary": self.summary()}
 
 
 @dataclass
 class Model:
-    """A loaded model, ready to run: the tree, its weights, the tokenizer, and the store behind the
-    tensors that did not fit (None when everything did)."""
+    """A loaded model, ready to run: the tree, its weights, the tokenizer, and the stores behind the
+    tensors that live on SSD -- ``{kind: store}``, empty when everything is resident."""
 
     spec: ModelSpec
     model: object = None
     tokenizer: object = None
-    store: object = None
+    stores: dict = field(default_factory=dict)
     keep: object = None                  # what the weights' views look at: the loader's dicts
