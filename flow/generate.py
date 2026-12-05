@@ -27,7 +27,8 @@ def template_kwargs(settings: dict) -> dict:
 def mlx_kwargs(settings: dict) -> dict:
     """mlx-vlm's own knobs, passed only when someone set them: the KV quantization, the sampling, and
     the thinking (the markers, the mode, the level -- which the model's own chat template otherwise
-    answers for)."""
+    answers for). A bit width of 16 is flow's spelling of an unquantized cache; mlx-vlm wants that
+    as no opinion at all."""
     out = {}
     for key in ("kv_bits", "kv_key_bits", "kv_value_bits", "kv_group_size",
                 "kv_quant_scheme", "quantized_kv_start",
@@ -35,7 +36,7 @@ def mlx_kwargs(settings: dict) -> dict:
                 "thinking_mode", "thinking_budget", "preserve_thinking", "reasoning_effort",
                 "temperature", "top_p", "top_k", "min_p"):
         if settings.get(key) is not None:
-            out[key] = settings[key]
+            out[key] = None if key.endswith("_bits") and settings[key] == 16 else settings[key]
     return out
 
 

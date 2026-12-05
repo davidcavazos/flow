@@ -24,12 +24,16 @@ def inspect(path) -> ModelSpec:
     spec.config, source, gaps = config.build(spec.arch, metadata, tuple(spec.tensors))
     spec.gaps += gaps
     if spec.config:
-        map, map_source = names.build(spec.arch, metadata, tuple(spec.tensors), spec.config)
+        map, stacked, map_source = names.build(spec.arch, metadata, tuple(spec.tensors), spec.config)
         for name, ref in spec.tensors.items():
             ref.target, ref.ops = map.get(name, (name, ()))
+            ref.slices = stacked.get(name, ())
         renamed = sum(1 for ref in spec.tensors.values() if ref.target != ref.name)
         spec.notes = [f"config: {source}", f"name map: {map_source} "
                       f"({renamed} of {len(spec.tensors)} names)"]
+        if stacked:
+            spec.notes.append(f"{len(stacked)} tensors are stacked inside another, each sliced "
+                              f"along its rows into {sum(len(v) for v in stacked.values())} landings")
     spec.model_type = getattr(models.get(spec.arch), "MODEL_TYPE", "") \
         or spec.config.get("model_type", "")
     spec.on_disk_bytes = sum(r.nbytes for r in spec.tensors.values())

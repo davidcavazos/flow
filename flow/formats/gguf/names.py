@@ -8,28 +8,37 @@ rename: the file already writes the names the tree wants.
 
 The ops are data too -- ``models/<arch>.py`` carries them, ``flow.ops`` runs them. A reorder's
 parameters are the tiling the converter used, so they are completed here from the config.
+
+A file can also stack two tensors into one, which is the map in reverse: ``SPLIT`` names the
+stacked tensors and the landings inside them, each landing resolving like any other name and taking
+as many rows as its geometry says.
 """
 
 from gguf.constants import MODEL_ARCH_NAMES
 from gguf.tensor_mapping import get_tensor_name_map
 
+from flow.model import Slice
+
 from . import models
 
 
-def build(arch: str, metadata: dict, names: tuple, config: dict) -> tuple[dict, str]:
-    """``({file name: (tree path, ops)})``, and who supplied the map."""
+def build(arch: str, metadata: dict, names: tuple, config: dict) -> tuple[dict, dict, str]:
+    """``({file name: (tree path, ops)})``, the stacked tensors and their slices, and who supplied
+    the map."""
     module = models.get(arch)
     table, root = getattr(module, "NAME_MAP", {}), getattr(module, "ROOT_MAP", {})
     prefix, op_table = getattr(module, "PREFIX", ""), getattr(module, "OPS", {})
-    reorder = getattr(module, "REORDER", {})
+    reorder, split = getattr(module, "REORDER", {}), getattr(module, "SPLIT", {})
+    rows_of = getattr(module, "split_rows", lambda _suffix, _config: 0)
     tmap = gguf_map(arch, metadata) if not table and not root else None
     aliased = {canon: key for key, (_t, canon) in tmap.mapping.items() if key != canon} \
         if tmap else {}
     # the tiling factor the converter used, for the reorder's parameters
     k = config.get("linear_num_key_heads")
     r = (config.get("linear_num_value_heads") or 0) // k if k else 1
-    out = {}
-    for name in names:
+
+    def resolve(name: str) -> tuple:
+        """Where one file name lands in the tree, and the ops on the way there."""
         suffix = "." + name.split(".", 2)[2] if name.startswith("blk.") else name
         base = name[: -len(".weight")] if name.endswith(".weight") else name
         if table and suffix in table:
@@ -45,10 +54,25 @@ def build(arch: str, metadata: dict, names: tuple, config: dict) -> tuple[dict, 
             axis, hd, front = reorder[suffix]
             front = 2 * config["linear_key_head_dim"] * k if front == "2kd" else front
             ops.append(("reorder", axis, hd, front, k, r))
-        out[name] = (prefix + path, tuple(ops))
+        return prefix + path, tuple(ops)
+
+    out, stacked = {}, {}
+    for name in names:
+        suffix = "." + name.split(".", 2)[2] if name.startswith("blk.") else name
+        if suffix not in split:
+            out[name] = resolve(name)
+            continue
+        # a stacked tensor has no landing of its own: its slices do, and each carries the name of the
+        # tensor it is stacked from, so the layout pass reads it as an ordinary tensor
+        parts = []
+        for landing in split[suffix]:
+            sliced = name[: -len(suffix)] + landing
+            path, ops = resolve(sliced)
+            parts.append(Slice(name=sliced, target=path, ops=ops, rows=rows_of(landing, config)))
+        stacked[name] = tuple(parts)
     source = "flow's table" if (table or root) else \
         f"gguf-py's map ({len(aliased)} aliased)" if tmap else "the file's own names"
-    return out, source
+    return out, stacked, source
 
 
 def gguf_map(arch: str, metadata: dict):

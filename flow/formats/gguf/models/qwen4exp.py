@@ -17,7 +17,6 @@ DEFAULTS = {"output_gate_type": "sigmoid", "split_ngram_parts": 128, "indexer_kv
 
 # HF config key -> GGUF metadata key
 KEYS = {"hidden_size": "embedding_length",
-        "num_hidden_layers": "block_count",
         "num_attention_heads": "attention.head_count",
         "num_key_value_heads": "attention.head_count_kv",
         "head_dim": "attention.key_length",
@@ -40,8 +39,15 @@ KEYS = {"hidden_size": "embedding_length",
         "ngram_size": "ple.ngram_size",
         "heads_per_ngram": "ple.heads_per_ngram"}
 
+
+def _decoder_layers(m: dict, p: str) -> int:
+    """block_count counts the MTP/nextn blocks too; the decoder stack is everything before them."""
+    return m[f"{p}.block_count"] - m.get(f"{p}.nextn_predict_layers", 0)
+
+
 # keys that need arithmetic, not a lookup
 DERIVED = {
+    "num_hidden_layers": _decoder_layers,
     # the only size an all-MoE checkpoint has for the dense FFN
     "intermediate_size": lambda m, p: m[f"{p}.expert_shared_feed_forward_length"],
     "linear_num_value_heads": lambda m, p: m[f"{p}.ssm.inner_size"] // m[f"{p}.ssm.state_size"],
@@ -50,7 +56,8 @@ DERIVED = {
     "ple_layer_ids": lambda m, p: [int(x) + 1 for x in m[f"{p}.ple.layers"]],
     "ngram_vocab_size_base": lambda m, p: min(m[f"{p}.ple.head_vocab_sizes"]) - 1,
     "layer_types": lambda m, p: ["linear_attention" if r else "full_attention"
-                                 for r in m[f"{p}.attention.recurrent_layers"]],
+                                 for r in m[f"{p}.attention.recurrent_layers"]
+                                 [:_decoder_layers(m, p)]],
     "ple_embed_dim": lambda m, p: m[f"{p}.embedding_length_per_layer_input"] \
         * m[f"{p}.ple.heads_per_ngram"] * (m[f"{p}.ple.ngram_size"] - 1),
     "indexer_compress_ratio": lambda m, p: next((c for c in m[f"{p}.attention.compress_ratios"]
@@ -136,3 +143,27 @@ STREAMED = qwen35.STREAMED
 # the order the module wants them, which is the converter's order, not the file's
 FUSED = {".self_attn.indexer.index_qk_proj.weight":
          [".indexer.q_proj.weight", ".indexer.k_proj.weight"]}
+
+# the reverse of FUSED: the production checkpoint stacks two tensors into one, so the file has fewer
+# names than the tree has landings. Each slice is the tensor it was stacked from, so it lands -- and
+# takes that name's ops, the gated-delta reorders included -- under it. The order inside a stack is
+# the names' own, and matches the mlx-community Qwen4-35B-A3B checkpoint row for row.
+SPLIT = {".attn_qkv_gate.weight": [".attn_qkv.weight", ".attn_gate.weight"],
+         ".ssm_beta_alpha.weight": [".ssm_beta.weight", ".ssm_alpha.weight"],
+         ".hc_attn_down_inject.weight": [".hc_attn_down.weight", ".hc_attn_inject.weight"],
+         ".hc_ffn_down_inject.weight": [".hc_ffn_down.weight", ".hc_ffn_inject.weight"]}
+
+
+def split_rows(suffix: str, config: dict) -> int:
+    """How many rows of a stacked tensor one landing takes -- the landing's own row count, from the
+    geometry the module builds it with."""
+    key = config["linear_key_head_dim"] * config["linear_num_key_heads"]
+    value = config["linear_value_head_dim"] * config["linear_num_value_heads"]
+    heads = config["linear_num_value_heads"]
+    return {".attn_qkv.weight": 2 * key + value,          # q | k | v
+            ".attn_gate.weight": value,                   # the output gate
+            ".ssm_beta.weight": heads, ".ssm_alpha.weight": heads,
+            ".hc_attn_down.weight": config["hc_lowrank"],
+            ".hc_ffn_down.weight": config["hc_lowrank"],
+            ".hc_attn_inject.weight": config["hc_count"],
+            ".hc_ffn_inject.weight": config["hc_count"]}[suffix]

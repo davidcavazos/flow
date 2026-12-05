@@ -42,7 +42,8 @@ def load(spec, options: dict | None = None) -> Model:
     # the leaf swaps cannot disagree about where a tensor lands
     weights, per_tensor, perms = ops.weights_of(
         {ref.name: (ref.target, ref.ops) for ref in spec.tensors.values()}, arrays, codecs,
-        getattr(models.get(spec.arch), "FUSED", {}), skip)
+        getattr(models.get(spec.arch), "FUSED", {}), skip,
+        {ref.name: ref.slices for ref in spec.tensors.values() if ref.slices})
     if hasattr(model, "sanitize"):
         weights = model.sanitize(weights)
         rename = {p: next(iter(model.sanitize({p: mx.zeros(1)})), p)

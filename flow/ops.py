@@ -6,6 +6,9 @@ mlx on the file's own bytes, graph nodes on mmap views, nothing materialized. No
 where the bytes came from -- a format hands :func:`weights_of` arrays and their codecs -- so the
 whole pass is shared by every format that has a name map.
 
+The first thing the pass does is :func:`unstack`, which cuts apart the tensors a file stacks several
+of into one -- the inverse of ``FUSED``.
+
 ``reorder`` is the one with a rule about *where* it runs: on a quantized tensor, a row is a whole
 quant block (so the row axis is free) but a column is one element of a block (the packed axis is
 not). A reorder on the packed axis of a quantized tensor therefore runs in the leaf, on the
@@ -87,7 +90,33 @@ def run_ops(value, ops, quantized=False):
     return value
 
 
-def weights_of(mapping, arrays, codecs, fused: dict | None = None, skip=()) -> tuple:
+def unstack(mapping, arrays, codecs, stacked) -> tuple:
+    """A tensor the file stacks several model tensors into, cut into them: the wire bytes are sliced
+    along the row axis and each slice goes on as an ordinary tensor under its own name, so it takes
+    its own ops and lands where its own path says. Every codec keeps its scales inside the wire
+    bytes, so a row cut leaves the codec whole and there is nothing to re-derive. The stacked tensor
+    itself lands nowhere and leaves the mapping.
+    """
+    if not stacked:
+        return mapping, arrays, codecs
+    mapping, arrays, codecs = dict(mapping), dict(arrays), dict(codecs)
+    for name, parts in stacked.items():
+        wire, codec = arrays.pop(name, None), codecs.pop(name, None)
+        mapping.pop(name, None)
+        if wire is None:
+            continue
+        rows = 0
+        for part in parts:
+            arrays[part.name], mapping[part.name] = wire[rows:rows + part.rows], (part.target, part.ops)
+            if codec:
+                codecs[part.name] = codec
+            rows += part.rows
+        if rows != wire.shape[0]:
+            raise ValueError(f"{name}: its slices take {rows} rows, the tensor has {wire.shape[0]}")
+    return mapping, arrays, codecs
+
+
+def weights_of(mapping, arrays, codecs, fused: dict | None = None, skip=(), stacked=None) -> tuple:
     """``(weights, codecs per leaf, perms)`` -- the mapping's ops run in mlx on the file's own bytes.
     The store's names get no array. A quantized tensor whose op needs its values is the one that
     leaves the wire (decoded no wider than the codec's own values are); every other keeps its bytes.
@@ -97,8 +126,9 @@ def weights_of(mapping, arrays, codecs, fused: dict | None = None, skip=()) -> t
     ``mapping`` is ``{file name: (tree path, ops)}``, ``arrays``/``codecs`` what the format's reader
     produced for those names, ``fused`` the architecture's row order for the fused landings, and
     ``skip`` the names the stores own -- the store reads those byte ranges itself, so the only thing
-    done for them here is leaving them out.
+    done for them here is leaving them out. ``stacked`` is :func:`unstack`'s input, run first.
     """
+    mapping, arrays, codecs = unstack(mapping, arrays, codecs, stacked)
     skip, fused = set(skip or ()), fused or {}
     weights, per_tensor, perms, sources = {}, {}, {}, {}
     for name, (path, mapping_ops) in mapping.items():

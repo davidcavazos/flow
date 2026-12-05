@@ -1,0 +1,75 @@
+"""The name map in both directions: two tensors joined into one landing, and one tensor cut into
+two. The corpus has no architecture that does either, so these are built from the tables."""
+
+import mlx.core as mx
+import pytest
+
+from flow import ops
+from flow.formats.gguf import names
+from flow.formats.gguf.models import qwen4exp
+
+# a gated-delta block small enough to do arithmetic on: 2*128*2 + 64*4 = 768 qkv rows, 256 gate
+CONFIG = {"linear_key_head_dim": 128, "linear_num_key_heads": 2, "linear_value_head_dim": 64,
+          "linear_num_value_heads": 4, "hc_lowrank": 8, "hc_count": 2}
+STACKED = ("blk.0.attn_qkv_gate.weight", "blk.0.hc_attn_down_inject.weight")
+
+
+@pytest.fixture(scope="module")
+def stacked():
+    _map, sliced, _source = names.build("qwen4exp", {}, STACKED, CONFIG)
+    return sliced
+
+
+def test_split_rows(stacked):
+    assert [p.rows for p in stacked["blk.0.attn_qkv_gate.weight"]] == [768, 256]
+    assert [p.rows for p in stacked["blk.0.hc_attn_down_inject.weight"]] == [8, 2]
+
+
+def test_slices_land_under_their_own_names(stacked):
+    qkv, gate = stacked["blk.0.attn_qkv_gate.weight"]
+    assert qkv.name == "blk.0.attn_qkv.weight"
+    assert qkv.target == "language_model.model.layers.0.linear_attn.in_proj_qkv.weight"
+    assert gate.target.endswith("linear_attn.in_proj_z.weight")
+    # a slice takes the ops its own name carries: the converter's v-side tiling, from the config
+    assert qkv.ops[-1] == ("reorder", 0, 128, 2 * CONFIG["linear_key_head_dim"] * 2, 2, 2)
+
+
+def test_mtp_block_is_not_a_decoder_layer():
+    """block_count counts the MTP/nextn block too; the decoder stack and layer_types stop before it,
+    or the MTP transformer runs as a real layer and corrupts the hidden state."""
+    metadata = {"qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1,
+                "qwen4exp.expert_shared_feed_forward_length": 512,
+                "qwen4exp.ssm.inner_size": 512, "qwen4exp.ssm.state_size": 128,
+                "qwen4exp.ple.layers": [2], "qwen4exp.ple.head_vocab_sizes": [10000000],
+                "qwen4exp.attention.recurrent_layers": [True] * 41,
+                "qwen4exp.embedding_length_per_layer_input": 128,
+                "qwen4exp.ple.heads_per_ngram": 1, "qwen4exp.ple.ngram_size": 8,
+                "qwen4exp.attention.compress_ratios": [4], "qwen4exp.rope.freq_base": 10000000,
+                "qwen4exp.rope.dimension_sections": [16, 24, 24],
+                "qwen4exp.rope.dimension_count": 64, "qwen4exp.attention.key_length": 128,
+                "qwen4exp.ple.eos_token_id": 0, "tokenizer.ggml.tokens": 151000}
+    config = qwen4exp.build_config(metadata, ())
+    assert config["num_hidden_layers"] == 40
+    assert len(config["layer_types"]) == 40
+    # a file with no MTP block: block_count is the whole decoder stack
+    assert qwen4exp._decoder_layers({"qwen4exp.block_count": 32}, "qwen4exp") == 32
+
+
+def test_unstack_cuts_the_wire(stacked):
+    wire = mx.arange(1024 * 4, dtype=mx.uint8).reshape(1024, 4)
+    mapping, arrays, codecs = ops.unstack({"blk.0.attn_qkv_gate.weight": ("", ())},
+                                          {"blk.0.attn_qkv_gate.weight": wire},
+                                          {"blk.0.attn_qkv_gate.weight": "q8_0"}, stacked)
+    assert "blk.0.attn_qkv_gate.weight" not in mapping and arrays      # the stack lands nowhere
+    qkv, gate = arrays["blk.0.attn_qkv.weight"], arrays["blk.0.attn_gate.weight"]
+    assert qkv.shape == (768, 4) and mx.array_equal(gate, wire[768:])  # rows, in order
+    assert mapping["blk.0.attn_gate.weight"][0] == stacked["blk.0.attn_qkv_gate.weight"][1].target
+    assert codecs["blk.0.attn_gate.weight"] == "q8_0"                  # the codec follows the bytes
+
+
+def test_slices_must_cover_the_tensor():
+    _map, sliced, _source = names.build("qwen4exp", {}, STACKED, CONFIG)
+    sliced["blk.0.attn_qkv_gate.weight"] = sliced["blk.0.attn_qkv_gate.weight"][:1]
+    with pytest.raises(ValueError, match="rows"):
+        ops.unstack({"blk.0.attn_qkv_gate.weight": ("", ())},
+                    {"blk.0.attn_qkv_gate.weight": mx.zeros((1024, 4), mx.uint8)}, {}, sliced)

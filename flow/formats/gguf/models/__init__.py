@@ -22,6 +22,9 @@ fill any of these, all optional:
 ``FUSED``
     Tree path -> the file suffixes that fill it, in the order the module wants the rows, for the one
     module the file writes as two tensors.
+``SPLIT`` / ``split_rows(suffix, config)``
+    The reverse: file suffix -> the suffixes stacked inside it, in stack order, and how many rows of
+    the stack each one takes. A slice lands, and takes its ops, under its own suffix.
 ``STREAMED``
     The tensors the store may take instead of keeping them resident: ``{name suffix: budget}``, a
     budget being ``"expert"`` (the expert stacks) or ``"ngram"`` (the n-gram table). An architecture with

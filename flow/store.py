@@ -97,6 +97,28 @@ def bytes_per_item(spec, name, items) -> int:
     return spec.tensors[name].nbytes // max(int(items), 1)
 
 
+class Rows:
+    """A lazy ``{id: (file, offset, nbytes)}`` for a table too big to enumerate: the n-gram table
+    holds hundreds of millions of rows, and a dict of them would cost more than the table itself.
+    The same interface the dict serves, computed from one byte range."""
+
+    def __init__(self, file: str, offset: int, per: int, count: int):
+        self.file, self.offset, self.per, self.count = file, offset, per, int(count)
+        self.files = {file}
+
+    def __len__(self) -> int:
+        return self.count
+
+    def __getitem__(self, i: int) -> tuple:
+        return self.file, self.offset + i * self.per, self.per
+
+    def __iter__(self):
+        return iter(range(self.count))
+
+    def __contains__(self, i: int) -> bool:
+        return 0 <= i < self.count
+
+
 def groups_of(spec, names, kind: str) -> dict:
     """``{group: spec}`` -- the spec's byte ranges gathered into the groups one store serves. A name
     that names a whole group (a stack, a table) is its own group and splits along axis 0; a name
@@ -118,6 +140,9 @@ def groups_of(spec, names, kind: str) -> dict:
         g["names"].append(name)
         if j is not None:                                       # one tensor, one item
             g["items"][j] = (ref.file, ref.offset, ref.nbytes)
+        elif g["row_item"]:                                     # a table of millions of rows: lazy
+            g["items"] = Rows(ref.file, ref.offset,
+                              bytes_per_item(spec, name, ref.shape[0]), ref.shape[0])
         else:
             per = bytes_per_item(spec, name, ref.shape[0])       # the stack's own slices
             for i in range(ref.shape[0]):
@@ -180,8 +205,11 @@ class Store:
                  layer_resolve: bool = True, pin: bool = True, residency: bool = True):
         self.groups, self.budgets, self.top_k = groups, budgets, int(top_k)
         assert groups, "a store with no groups has nothing to stream"
-        self.fds = {f: os.open(f, os.O_RDONLY) for f in
-                    {item[0] for spec in groups.values() for item in spec["items"].values()}}
+        files = set()
+        for spec in groups.values():
+            items = spec["items"]
+            files |= items.files if isinstance(items, Rows) else {t[0] for t in items.values()}
+        self.fds = {f: os.open(f, os.O_RDONLY) for f in files}
         self.min_slots = floor_slots(self.top_k, min_slots)
         self.nocache, self.threads, self.layer_resolve = nocache, max(1, int(threads)), layer_resolve
         self.pin, self.residency = bool(pin), bool(residency)

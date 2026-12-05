@@ -19,7 +19,7 @@ architecture's table -- a format supplies the table, not the rule.
 from mlx.utils import tree_flatten
 from mlx_kquant.codec_geometry import CODEC_GEOMETRY
 
-from . import experts, store
+from . import experts, plan, store
 
 
 def kinds(spec, table: dict) -> dict:
@@ -119,28 +119,30 @@ def ngram(model, spec, names: list, budget: int, settings: dict, leaves) -> obje
     engine = store.Store(groups, {g: budget for g in groups}, spec.top_k(),
                          min_slots=int(settings.get("min_slots", 16)),
                          threads=int(settings.get("threads", 8)))
-    swaps = {spec.tensors[name].target: (name, spec.tensors[name].dtype,
-                                         tuple(spec.tensors[name].shape), 0) for name in names}
-    shards_for(model, spec, swaps, names)
-    leaves.install(model, swaps, engine)
+    leaves.install(model, shards_for(model, spec, names), engine)
     engine.wire()
     return engine
 
 
-def shards_for(model, spec, swaps: dict, names: list) -> None:
+def shards_for(model, spec, names: list) -> dict:
     """One tensor, many leaves: each shard leaf owns a slice of the whole tensor's rows, so it is told
-    where its slice starts and the store keeps the whole tensor's byte ranges."""
+    where its slice starts and the store keeps the whole tensor's byte ranges. The shards are found
+    by shape -- ``<container>.shards.<j>.weight``, :mod:`flow.plan`'s rule -- because the file's
+    name for the table is not the tree's path to it."""
+    containers = plan.shards([p for p, _ in tree_flatten(model.leaf_modules())])
+    assert containers, "the n-gram table streams, but the tree has no sharded embedding for it"
+    params = dict(tree_flatten(model.parameters()))
+    out: dict = {}
     for name in names:
-        key = spec.tensors[name].target
-        container = next((p.rsplit(".shards.", 1)[0] for p, _ in tree_flatten(model.leaf_modules())
-                          if p.startswith(f"{key}.")), None)
-        if container is None:
-            continue
-        params = dict(tree_flatten(model.parameters()))
-        run = 0
-        for p in sorted((p for p in params if p.startswith(container)),
-                        key=lambda p: int(p.split(".")[-2])):
-            swaps[p] = (name, spec.tensors[name].dtype, tuple(params[p].shape), run)
-            run += params[p].shape[0]
-        assert run == spec.tensors[name].shape[0], (run, spec.tensors[name].shape[0])
-        swaps.pop(key, None)        # many leaves, not one
+        ref = spec.tensors[name]
+        group = store.group_of(ref.target)[0]      # the key the store's arenas answer under
+        for tensors in containers.values():
+            run = 0
+            for tensor in tensors:
+                shape = tuple(params[tensor].shape)
+                out[tensor] = (group, ref.dtype, shape, run)
+                run += shape[0]
+            # the tree's shards may cover a prefix of the file's table: the file pads it past
+            # what any head indexes, and the padding sits at the tail
+            assert run <= ref.shape[0], (run, ref.shape[0])
+    return out

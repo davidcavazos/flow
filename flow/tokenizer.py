@@ -15,6 +15,7 @@ import datetime
 from types import SimpleNamespace
 
 import jinja2
+from jinja2.ext import Extension
 import mlx.core as mx
 from mlx_vlm.tokenizer_utils import TokenizerWrapper
 from transformers import AutoTokenizer
@@ -23,6 +24,22 @@ from transformers.integrations.gguf.gguf_tokenizer_mapping import (
 
 SPECIAL_TOKENS = {"bos_token": "bos_token_id", "eos_token": "eos_token_id",
                   "unk_token": "unknown_token_id", "pad_token": "padding_token_id"}
+
+
+class Generation(Extension):
+    """The template's ``{% generation %}`` block, which transformers parses with its own tracker:
+    the body renders verbatim (flow does not track assistant-token indices)."""
+
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+        return jinja2.nodes.CallBlock(self.call_method("_generation"), [], [], body).set_lineno(lineno)
+
+    @jinja2.pass_eval_context
+    def _generation(self, context, caller):
+        return caller()
 
 
 class Tokenizer:
@@ -80,7 +97,7 @@ class Tokenizer:
         return self.tok.decode(list(ids))
 
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs) -> str:
-        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined, extensions=[Generation])
         env.globals["raise_exception"] = lambda message: (_ for _ in ()).throw(ValueError(message))
         env.globals["strftime"] = lambda format, date=None: (date or datetime.datetime.now()) \
             .strftime(format)

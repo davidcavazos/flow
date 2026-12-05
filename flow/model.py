@@ -13,6 +13,17 @@ from pathlib import Path
 
 
 @dataclass
+class Slice:
+    """One tensor stacked inside another: its bytes are a run of the stacked tensor's rows, cut
+    along the row axis, and it lands where its own name lands."""
+
+    name: str                                 # the name the layout pass sees it under
+    target: str                               # its path in the model tree
+    ops: tuple = ()                           # the layout ops its own name carries
+    rows: int = 0                             # how many rows it takes, from the front of the stack
+
+
+@dataclass
 class TensorRef:
     """One tensor as the file describes it: where its bytes are, and where they land in the tree."""
 
@@ -24,6 +35,7 @@ class TensorRef:
     dtype: str                                # ggml codec name, or a native dtype
     target: str = ""                          # its path in the model tree ("" = name passes through)
     ops: tuple = ()                           # layout ops the loader runs on it, in order
+    slices: tuple = ()                        # the tensors stacked inside it, in stack order
 
 
 @dataclass
@@ -141,7 +153,8 @@ class ModelSpec:
                 "files": [str(p) for p in self.files], "arch": self.arch,
                 "model_type": self.model_type, "metadata": dict(self.metadata),
                 "config": dict(self.config),
-                "tensors": {name: {**vars(ref), "shape": list(ref.shape)}
+                "tensors": {name: {**vars(ref), "shape": list(ref.shape),
+                                   "slices": [vars(s) for s in ref.slices]}
                             for name, ref in self.tensors.items()},
                 "kv": {f"{k}/{v}": self.kv_bytes_per_token(k, v)
                        for k, v in (("f16", "f16"), ("q8", "q8"), ("q8", "q4"), ("q4", "q4"))},

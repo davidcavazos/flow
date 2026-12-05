@@ -24,8 +24,10 @@ from mlx_vlm.models.switch_layers import OffloadedSwitchGLU
 
 
 def plan(names) -> dict:
-    """mlx-vlm's own partition of the tree names: resident vs the routed experts per layer."""
-    return moe_offload.plan(names)
+    """The tree names' partition: resident vs the routed experts per layer, plus the n-gram table's
+    shards -- :mod:`flow.plan`, the one place both kinds are planned."""
+    from . import plan as _plan
+    return _plan.plan(names)
 
 
 class Switch(OffloadedSwitchGLU):
