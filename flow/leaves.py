@@ -64,6 +64,10 @@ class StreamingSwitch(KQuantSwitchLinear):
         self.weight, self.view = store.arenas[name]
         self.arena = self.weight.shape[0]
 
+    @property
+    def num_experts(self):
+        return self.weight.shape[0]
+
     def __call__(self, x, indices, sorted_indices=False, x_rows=None):
         if self.table <= self.arena:            # the arena is the whole table: no host
             return super().__call__(x, indices, sorted_indices, x_rows)
