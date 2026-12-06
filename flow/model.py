@@ -59,6 +59,7 @@ class ModelSpec:
     supported: bool = False
     gaps: list = field(default_factory=list)  # what would stop `flow run` today
     notes: list = field(default_factory=list)  # anything flow patched or guessed
+    mtp: dict = field(default_factory=dict)   # {"names": [...], "bytes": N} -- the file's MTP block
 
     def summary(self) -> dict:
         """Headline numbers from the config, looking through a nested ``text_config`` for the
@@ -179,3 +180,6 @@ class Model:
     tokenizer: object = None
     stores: dict = field(default_factory=dict)
     keep: object = None                  # what the weights' views look at: the loader's dicts
+    drafter: object = None               # the MTP drafter, when --mtp resolved to one
+    drafter_kind: str = "mtp"
+    drafter_keep: object = None          # what the drafter's weights look at

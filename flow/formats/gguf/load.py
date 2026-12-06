@@ -19,7 +19,7 @@ import mlx_kquant as kq
 from mlx.utils import tree_flatten
 from mlx_kquant.nn import install_kquant_modules
 
-from flow import events, leaves, ops, stream, tree
+from flow import events, leaves, mtp, ops, stream, tree
 from flow.model import Model
 from flow.tokenizer import Processor
 
@@ -60,10 +60,22 @@ def load(spec, options: dict | None = None) -> Model:
     model.load_weights(list(weights.items()), strict=False)
     model.eval()
     stores = stream.setup(model, spec, options, leaves)
+    # the MTP drafter, when the flag resolves to one: the same arrays, mapped into its own tree
+    drafter = drafter_kind = None
+    drafter_keep = None
+    loaded = mtp.load(spec, options, arrays, codecs)
+    if loaded:
+        drafter, drafter_kind, drafter_keep = loaded
+        events.emit("mtp", name=spec.path.stem, drafter=drafter_kind,
+                    bytes=spec.mtp.get("bytes", 0))
     # strict=False lets a checkpoint carry tensors the model has no module for, so it cannot also be
     # the thing that hides a name that matched nothing
     flat = dict(tree_flatten(model.parameters()))
-    missed = [k for k, v in weights.items() if k not in flat and v.shape != (1,)]
+    # the MTP block lands in the drafter's tree, not this one -- it is not a miss
+    mtp_layers = {f"model.layers.{spec.config['num_hidden_layers']}.", "mtp."}
+    missed = [k for k, v in weights.items()
+              if k not in flat and v.shape != (1,)
+              and not any(k.startswith(p) for p in mtp_layers)]
     if missed:
         events.emit("warn", name=spec.path.stem,
                     message=f"{len(missed)} weights matched no module",
@@ -73,4 +85,5 @@ def load(spec, options: dict | None = None) -> Model:
     # the weights are graph nodes on the loader's views, so the dicts that hold those views outlive
     # the loader: dropped here, the views die and the modules read the file's raw bytes instead
     return Model(spec=spec, model=model, tokenizer=Processor(spec.tokenizer), stores=stores,
-                 keep=(arrays, codecs, weights))
+                 keep=(arrays, codecs, weights), drafter=drafter, drafter_kind=drafter_kind or "mtp",
+                 drafter_keep=drafter_keep)

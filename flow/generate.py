@@ -84,6 +84,21 @@ def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | N
             "prefill_step_size": batch,     # the chunk the prefill bar steps by
             "verbose": True,                # mlx-vlm's prefill bar, which flow reformats
             **(kwargs or {})}      # the request's own arguments win
+    if model.drafter is not None:
+        # speculative decoding: the target verifies every draft token, so the output is the same
+        # one greedy decoding gives -- the drafter only buys speed
+        args["draft_model"] = model.drafter
+        args["draft_kind"] = model.drafter_kind
+        # the drafter guesses this many tokens per round besides the bonus; the verify block is
+        # drafts + 1 (llama.cpp's --spec-draft-n-max counts drafts the same way)
+        drafts = int(settings.get("mtp_drafts", 2) or 0)
+        if drafts > 0:
+            args["draft_block_size"] = drafts + 1
+        # mlx-vlm turns chunked prefill off whenever a drafter is set (hidden capture is model-
+        # contract dependent), but MTP needs only the last token's hidden per chunk, and chunking
+        # is what keeps a streaming model's prefill inside its budget
+        lm = getattr(model.model, "language_model", model.model)
+        lm.chunked_prefill_policy = lambda **kw: True
     reason = ""
     try:
         for chunk in stream_generate(net, tok, text, **args):

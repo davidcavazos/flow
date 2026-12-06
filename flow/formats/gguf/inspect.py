@@ -34,10 +34,19 @@ def inspect(path) -> ModelSpec:
         if stacked:
             spec.notes.append(f"{len(stacked)} tensors are stacked inside another, each sliced "
                               f"along its rows into {sum(len(v) for v in stacked.values())} landings")
-    spec.model_type = getattr(models.get(spec.arch), "MODEL_TYPE", "") \
-        or spec.config.get("model_type", "")
+    module = models.get(spec.arch)
+    spec.model_type = getattr(module, "MODEL_TYPE", "") or spec.config.get("model_type", "")
     spec.on_disk_bytes = sum(r.nbytes for r in spec.tensors.values())
-    spec.stream_kinds = stream.kinds(spec, getattr(models.get(spec.arch), "STREAMED", {}))
+    spec.stream_kinds = stream.kinds(spec, getattr(module, "STREAMED", {}))
+    # the MTP block is the layers after the decoder stack: an architecture that declares MTP names
+    # them here, and they stream nowhere -- the drafter owns them (flow.mtp)
+    if spec.config and (hasattr(module, "MTP_SPECIAL") or hasattr(module, "MTP_SPLIT")):
+        n = spec.config.get("num_hidden_layers") or 0
+        mtp_names = [name for name in spec.tensors
+                     if name.startswith("blk.") and int(name.split(".")[1]) >= n]
+        if mtp_names:
+            spec.mtp = {"names": sorted(mtp_names),
+                        "bytes": sum(spec.tensors[name].nbytes for name in mtp_names)}
     return spec
 
 

@@ -202,8 +202,10 @@ class Store:
 
     def __init__(self, groups: dict, budgets: dict, top_k: int, min_slots: int = 16,
                  stream_rows: int = 8192, threads: int = 8, nocache: bool = False,
-                 layer_resolve: bool = True, pin: bool = True, residency: bool = True):
+                 layer_resolve: bool = True, pin: bool = True, residency: bool = True,
+                 coalesce: bool = False):
         self.groups, self.budgets, self.top_k = groups, budgets, int(top_k)
+        self.coalesce = bool(coalesce)
         assert groups, "a store with no groups has nothing to stream"
         files = set()
         for spec in groups.values():
@@ -321,14 +323,69 @@ class Store:
 
     def read_many(self, jobs) -> None:
         """A call's misses, read concurrently -- lanes are the only queue depth there is (macOS has no
-        io_uring; pread releases the GIL, so threads are the lanes)."""
+        io_uring; pread releases the GIL, so threads are the lanes). With ``coalesce``, runs of
+        contiguous file ranges merge into one preadv each: a prefill chunk misses most of a stacked
+        tensor, and its experts sit next to each other in the file, so the sweep becomes a handful
+        of large sequential reads instead of thousands of small ones."""
         if not jobs:
+            return
+        if self.coalesce:
+            self._read_coalesced(jobs)
             return
         if self.pool is None or len(jobs) == 1:
             for job in jobs:
                 self.read(*job)
             return
         list(self.pool.map(lambda job: self.read(*job), jobs))
+
+    # one preadv carries at most this many segments on macOS
+    IOV_MAX = 1024
+
+    def _coalesce(self, jobs) -> list:
+        """``[(file, offset, [buf])]``: jobs sorted by file offset, adjacent ranges merged into one
+        run. Each buf is the arena slot the item lands in -- a preadv's segments may sit anywhere
+        in memory, so the scatter costs nothing."""
+        by_file = {}
+        for group, item, slot in jobs:
+            f, offset, nbytes = self.groups[group]["items"][item]
+            view = self.arenas[group][1]
+            by_file.setdefault(f, []).append((offset, nbytes, view[slot * nbytes:(slot + 1) * nbytes]))
+        runs = []
+        for f, lst in by_file.items():
+            lst.sort(key=lambda x: x[0])
+            start = off = None
+            bufs = []
+            for offset, nbytes, buf in lst:
+                if off is not None and offset == off:   # adjacent: same run
+                    off += nbytes
+                    bufs.append(buf)
+                else:
+                    if bufs:
+                        runs.append((f, start, off, bufs))
+                    start, off, bufs = offset, offset + nbytes, [buf]
+            if bufs:
+                runs.append((f, start, off, bufs))
+        return runs
+
+    def _read_coalesced(self, jobs) -> None:
+        units = []
+        for f, start, _end, bufs in self._coalesce(jobs):
+            offset, i = start, 0
+            while i < len(bufs):
+                chunk = bufs[i:i + self.IOV_MAX]
+                units.append((f, offset, chunk))
+                offset += sum(len(b) for b in chunk)
+                i += self.IOV_MAX
+        if self.pool is None or len(units) == 1:
+            for f, offset, bufs in units:
+                self._pread(f, offset, bufs)
+            return
+        list(self.pool.map(lambda u: self._pread(*u), units))
+
+    def _pread(self, f, offset, bufs) -> None:
+        got = os.preadv(self.fds[f], bufs, offset)
+        assert got == sum(len(b) for b in bufs), (f, offset, got)
+        self.bytes_read += got
 
     def read(self, group, item, slot) -> None:
         """One item's byte range, off the file, into the slot that holds it."""

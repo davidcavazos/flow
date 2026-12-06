@@ -25,7 +25,11 @@ def inspect(model) -> ModelSpec:
 
 def sizes(spec: ModelSpec) -> None:
     """The streamable set and what is left when it is not in memory -- the plugin names the first,
-    the budget decides the second, and every number a run quotes comes from here."""
+    the budget decides the second, and every number a run quotes comes from here. The MTP block
+    streams nowhere: the drafter owns those tensors, so they count as resident."""
+    if spec.mtp.get("names"):
+        mtp = set(spec.mtp["names"])
+        spec.stream_kinds = {n: k for n, k in spec.stream_kinds.items() if n not in mtp}
     spec.streamed = sorted(spec.stream_kinds)
     spec.streamable_bytes = sum(spec.tensors[n].nbytes for n in spec.streamed)
     spec.resident_bytes = spec.on_disk_bytes - spec.streamable_bytes

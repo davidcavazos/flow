@@ -118,7 +118,9 @@ def ngram(model, spec, names: list, budget: int, settings: dict, leaves) -> obje
     groups = store.groups_of(spec, names, "ngram")
     engine = store.Store(groups, {g: budget for g in groups}, spec.top_k(),
                          min_slots=int(settings.get("min_slots", 16)),
-                         threads=int(settings.get("threads", 8)))
+                         threads=int(settings.get("threads", 8)),
+                         nocache=bool(settings.get("store_nocache")),
+                         coalesce=bool(settings.get("coalesce_reads")))
     leaves.install(model, shards_for(model, spec, names), engine)
     engine.wire()
     return engine

@@ -15,15 +15,29 @@ def file_for(path=None) -> Path:
     return Path(path).expanduser() if path else PATH
 
 # the run settings, overridable per call; the budgets are in GB because that is how a box is quoted
-DEFAULTS = {"memory_limit_gb": 16, "expert_cache_gb": 1.0, "ngram_cache_gb": 0.0,
+DEFAULTS = {"memory_limit_gb": 16, "expert_cache_gb": 2.0, "ngram_cache_gb": 0.0,
             # None means no opinion: the model's own generation_config, or the default its chat
             # template carries, answers for these
             "temperature": None, "top_p": None, "top_k": None, "min_p": None, "seed": 0,
             "enable_thinking": None, "thinking_mode": None, "reasoning_effort": None,
             "thinking_budget": None, "preserve_thinking": None,
             "ctx_size": 1024, "max_tokens": 65768, "threads": 8, "min_slots": 16,
+            # store read knobs: coalesce contiguous misses into one preadv (on by default -- it is
+            # free and byte-identical), and keep the streaming reads out of the page cache (off: the
+            # page cache helps; the resident weights are mmap views and the streamed reads share it)
+            "coalesce_reads": True, "store_nocache": False,
+            # MTP speculative decoding: off, auto (on when the file carries an MTP block and it
+            # fits the budget), on, or a path to a separate MTP file. Off by default: with the
+            # streaming expert budget decode is SSD-bound, and MTP's verify step reads the union of
+            # k+1 tokens' experts -- measured a net loss at 1-2 GB caches (see .scratch/NOTES.md).
+            # It only pays off once ~half the expert table is resident, which the budget forbids.
+            "mtp": "off",
+            # how many tokens the MTP drafter guesses per round, besides the bonus token the target
+            # always accepts -- the verify block is this + 1 (llama.cpp's --spec-draft-n-max counts
+            # drafts the same way)
+            "mtp_drafts": 2,
             # tokens per prefill chunk, and the checkpoint interval it sets
-            "batch_size": 512,
+            "batch_size": 2048,
             # mlx-vlm's KV quantization: 8 bits for K and V; None keeps the cache at f16
             "kv_bits": 8, "kv_group_size": 64, "quantized_kv_start": 0,
             # turn-boundary checkpoints: in-memory entries, the disk tier
@@ -43,7 +57,11 @@ KNOBS = {"max_tokens": (int, "tokens to generate"),
          "kv_bits": (int, "KV cache bits: 4, 8 (default), 16"),
          "kv_group_size": (int, "KV quantization group size"),
          "quantized_kv_start": (int, "where the quantized KV starts"),
-         "threads": (int, "mlx threads"),
+         "threads": (int, "store read lanes"),
+         "coalesce_reads": (bool, "merge contiguous expert misses into one read"),
+         "store_nocache": (bool, "bypass the page cache for streamed reads"),
+         "mtp": (str, "MTP speculative decoding: auto | on | off | PATH to an MTP file"),
+         "mtp_drafts": (int, "MTP drafts per round, besides the bonus token (verify block = n + 1)"),
          "seed": (int, "rng seed"),
          "temperature": (float, "sampling temperature (0 = greedy)"),
          "top_p": (float, "nucleus sampling"),
@@ -63,13 +81,20 @@ KNOBS = {"max_tokens": (int, "tokens to generate"),
 
 
 def add_flags(parser, name="--"):
-    """Add every knob to a parser, as an opt-in flag."""
+    """Add every knob to a parser, as a flag. A bool knob is spelled after its default: one that
+    defaults off is turned on by ``--<name>``, one that defaults on is turned off by ``--no-<name>``
+    (so an unset flag leaves the default -- and the config under it -- in charge)."""
     for flag, (kind, help_text) in KNOBS.items():
-        arg = name + flag.replace("_", "-")
+        dashed = flag.replace("_", "-")
         if kind is bool:
-            parser.add_argument(arg, action="store_true", default=None, help=help_text)
+            if DEFAULTS.get(flag) is True:
+                parser.add_argument("--no-" + dashed, dest=flag, action="store_const",
+                                    const=False, default=None, help="disable: " + help_text)
+            else:
+                parser.add_argument(name + dashed, action="store_true", default=None,
+                                    help=help_text)
         else:
-            parser.add_argument(arg, type=kind, default=None, help=help_text)
+            parser.add_argument(name + dashed, type=kind, default=None, help=help_text)
     return parser
 
 

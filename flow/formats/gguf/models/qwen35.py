@@ -66,5 +66,22 @@ REORDER = {".attn_gate.weight": (0, 128, 0), ".ssm_alpha.weight": (0, 1, 0),
            ".ssm_dt.bias": (0, 1, 0), ".ssm_out.weight": (1, 128, 0),
            ".attn_qkv.weight": (0, 128, "2kd"), ".ssm_conv1d.weight": (0, 128, "2kd")}
 
+# MTP: llama.cpp stores the nextn block as blk.{n}.* -- the draft layer's own weights under the
+# main table's names -- plus blk.{n}.nextn.* for its fusion and head. The drafter's parameters are
+# the main tree's with the layer index zeroed. qwen3.5's MTP head is a single fused fc over
+# [enorm(e); hnorm(h)] and a final norm before the shared head (llama.cpp qwen35.cpp); no
+# hyper-connections, so no hc_head. The drafter's RMSNorms are plain (mlx.nn), as is the main
+# model's, and the file's norms are already the effective weight -- no op, unlike qwen4exp's
+# zero-centered norm, which is why this table carries none.
+MTP_SPECIAL = {
+    "nextn.enorm.weight": ("pre_fc_norm_embedding.weight", None),
+    "nextn.hnorm.weight": ("pre_fc_norm_hidden.weight", None),
+    "nextn.shared_head_norm.weight": ("norm.weight", None),
+}
+
+# the fused input projection, dequantized and cut along the input -- one target here (a single fc),
+# two for qwen4exp's hyper-connection head
+MTP_SPLIT = {"nextn.eh_proj.weight": ("fc.weight",)}
+
 # what the store may take instead of keeping resident, and which budget it answers to
 STREAMED = {"_exps.weight": "expert", "per_layer_token_embd.weight": "ngram"}

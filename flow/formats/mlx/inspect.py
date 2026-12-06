@@ -38,7 +38,12 @@ def inspect(path) -> ModelSpec:
     spec.notes = ["config: the checkpoint's own config.json",
                   "name map: the checkpoint's own names"]
     spec.on_disk_bytes = sum(r.nbytes for r in spec.tensors.values())
-    # mlx-vlm's own partition: the routed experts are what can live on SSD instead of in memory
+    # mlx-vlm's own partition: the routed experts are what can live on SSD instead of in memory.
+    # The MTP block's tensors are marked here and stream nowhere -- the drafter owns them (flow.mtp)
+    mtp_names = sorted(n for n in spec.tensors if n.startswith("mtp."))
+    if mtp_names:
+        spec.mtp = {"names": mtp_names,
+                    "bytes": sum(spec.tensors[n].nbytes for n in mtp_names)}
     spec.stream_kinds = {n: "expert" for n in
                          {s for v in experts.plan(list(spec.tensors))["experts"].values()
                           for _key, s, _mode in v}}

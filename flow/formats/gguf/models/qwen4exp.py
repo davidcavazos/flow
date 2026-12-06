@@ -144,6 +144,24 @@ STREAMED = qwen35.STREAMED
 FUSED = {".self_attn.indexer.index_qk_proj.weight":
          [".indexer.q_proj.weight", ".indexer.k_proj.weight"]}
 
+# MTP: llama.cpp stores the nextn block as the layer after the decoder stack -- blk.{n}.* is the
+# draft layer's own weights under the main table's names, blk.{n}.nextn.* its fusion and head. The
+# drafter's parameters are the main tree's with the layer index zeroed; these are the exceptions.
+# (llama.cpp src/models/qwen4exp.cpp: "[enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream", and the
+# hc_head projections are the MTP head's final mixer, the nextn block's answer to output_hc_*.)
+# (drafter path, the one op on the way, or None)
+MTP_SPECIAL = {
+    "nextn.enorm.weight": ("pre_fc_norm_embedding.weight", ("minus_one",)),
+    "nextn.hnorm.weight": ("pre_fc_norm_hidden.weight", ("minus_one",)),
+    "nextn.hc_head_norm.weight": ("hyper_connection_mixer.hc_norm.weight", ("minus_one",)),
+    "nextn.hc_head_down.weight": ("hyper_connection_mixer.input_mix_weight_down.weight", None),
+    "nextn.hc_head_up.weight": ("hyper_connection_mixer.input_mix_weight_up.weight", None),
+}
+
+# eh_proj is [fc_embedding | fc_hidden] fused along the input -- small enough to dequantize and
+# split, which is what the drafter's two Linears want
+MTP_SPLIT = {"nextn.eh_proj.weight": ("fc_embedding.weight", "fc_hidden.weight")}
+
 # the reverse of FUSED: the production checkpoint stacks two tensors into one, so the file has fewer
 # names than the tree has landings. Each slice is the tensor it was stacked from, so it lands -- and
 # takes that name's ops, the gated-delta reorders included -- under it. The order inside a stack is

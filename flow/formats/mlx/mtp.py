@@ -1,0 +1,18 @@
+"""The MLX MTP drafter: mlx-vlm's own splitter, off the checkpoint directory.
+
+The checkpoint's ``mtp.*`` tensors are already in mlx-vlm's spelling and already quantized the way
+the file quantizes them, so the splitter does the whole job -- selection, rename, quantization and
+the build -- and flow adds nothing to it.
+"""
+
+from flow import mtp
+
+
+def load(spec, settings, arrays=None, codecs=None):
+    """``(drafter, kind, keep)`` -- the splitter loads and builds in one pass."""
+    from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
+
+    splitter = get_mtp_splitter(source_config=spec.config)
+    if splitter is None:
+        return None
+    return splitter.load(spec.path, source_config=spec.config), mtp.kind_for(spec), None

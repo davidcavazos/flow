@@ -1,6 +1,7 @@
-"""One package per format. Every plugin exposes ``inspect(path)``, ``build_tokenizer(spec)`` and
-``load(spec, options)`` (the budgets are the caller's); nothing else in flow asks which format a spec
-came from."""
+"""One package per format. Every plugin exposes ``inspect(path)``, ``build_tokenizer(spec)``,
+``load(spec, options)`` (the budgets are the caller's) and ``mtp.load(spec, settings, arrays,
+codecs)`` -- the format's answer to "where do this file's MTP tensors come from"; nothing else in
+flow asks which format a spec came from."""
 
 from pathlib import Path
 

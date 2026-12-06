@@ -69,7 +69,9 @@ def store(spec, names, kind: str, budget: int, top_k: int, settings: dict) -> ob
     groups = engine.groups_of(spec, names, kind)
     return engine.Store(groups, {g: budget for g in groups}, top_k,
                         min_slots=int(settings.get("min_slots", 16)),
-                        threads=int(settings.get("threads", 8)))
+                        threads=int(settings.get("threads", 8)),
+                        nocache=bool(settings.get("store_nocache")),
+                        coalesce=bool(settings.get("coalesce_reads")))
 
 
 def paths(model, spec, names) -> dict:

@@ -166,6 +166,39 @@ def install(model, swaps: dict, store=None) -> int:
     return n[0]
 
 
+class ResidentKQuantSwitch(KQuantSwitchLinear):
+    """The resident switch leaf, with the ``num_experts`` mlx-vlm's ``SwitchGLU`` reads off it.
+    mlx-kquant's leaf takes the count but does not keep it; the streaming leaf keeps it as a
+    property, and so does this."""
+
+    @property
+    def num_experts(self):
+        return self.weight.shape[0]
+
+
+def install_switches(model, per_tensor: dict) -> int:
+    """3-D switch weights -> mlx-kquant's resident switch leaf. mlx-kquant's own installer type-tests
+    mlx-lm's ``SwitchLinear`` and will not see mlx-vlm's, so this keys on the module path like the
+    rest of the swaps here. ``per_tensor`` is ``{path.weight: codec}``."""
+    from mlx.utils import tree_map_with_path
+
+    n = [0]
+
+    def replace(path, module):
+        codec = per_tensor.get(f"{path}.weight")
+        if codec is None or len(module.weight.shape) != 3:
+            return module
+        if isinstance(module, (KQuantLinear, KQuantEmbedding, KQuantSwitchLinear)):
+            return module
+        n_experts, out_dims, in_dims = module.weight.shape
+        n[0] += 1
+        return ResidentKQuantSwitch(n_experts, out_dims, in_dims, "bias" in module, codec)
+
+    leaves = tree_map_with_path(replace, model.leaf_modules(), is_leaf=nn.Module.is_module)
+    model.update_modules(leaves)
+    return n[0]
+
+
 def install_reordered(model, perms: dict) -> int:
     """Swap the leaves whose reorder the wire cannot do for the permuted ones -- ``perms`` maps a
     leaf's path to ``(out_dims, in_dims, codec, perm_x, perm_y)``. The weight stays mlx-kquant's own

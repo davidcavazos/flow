@@ -83,6 +83,10 @@ def loaded(tensors, kquant, permuted, streamed):
            f"({permuted} permuted), {which}"
 
 
+def mtp(name, drafter, bytes):
+    return f"{tag('mtp')} {name} -- {drafter} drafter, {hsize(bytes)}"
+
+
 def warn(name, message, detail=None):
     line = f"{tag('warn')} {name} -- {message}"
     return line + (f" ({detail})" if detail else "")
@@ -139,6 +143,6 @@ def debug(topic, data):
     return f"{tag('debug')} {topic} -- {str(data)[:400]}"
 
 
-RENDERERS = {"load": load, "evict": evict, "loaded": loaded, "warn": warn, "req": req,
-             "cache": cache, "chk": chk, "disk": disk, "decode": decode, "cancel": cancel,
-             "request": request, "failed": failed, "debug": debug}
+RENDERERS = {"load": load, "evict": evict, "loaded": loaded, "mtp": mtp, "warn": warn,
+             "req": req, "cache": cache, "chk": chk, "disk": disk, "decode": decode,
+             "cancel": cancel, "request": request, "failed": failed, "debug": debug}

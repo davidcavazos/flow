@@ -9,7 +9,7 @@ the ordinary case and goes through mlx-vlm whole.
 import mlx.core as mx
 import mlx_vlm
 
-from flow import stream, tree
+from flow import mtp, stream, tree
 from flow.model import Model
 from flow.tokenizer import Processor
 
@@ -18,7 +18,8 @@ def load(spec, options: dict | None = None) -> Model:
     options = options or {}
     if not spec.stream_kinds or options.get("no_stream"):
         model, _processor = mlx_vlm.utils.load(str(spec.path))
-        return Model(spec=spec, model=model, tokenizer=Processor(spec.tokenizer))
+        return _with_drafter(Model(spec=spec, model=model, tokenizer=Processor(spec.tokenizer)),
+                             spec, options)
 
     module, _config, model = tree.build(spec.model_type, spec.config, spec.arch)
     sources = {file.name: mx.load(str(file)) for file in spec.files}
@@ -28,5 +29,15 @@ def load(spec, options: dict | None = None) -> Model:
         model, spec.config, {n: a for n, a in flat.items() if n not in streamed},
         str(spec.path), strict=False)
     stores = stream.setup(model, spec, options)
-    return Model(spec=spec, model=model, tokenizer=Processor(spec.tokenizer), stores=stores,
-                 keep=(sources,))
+    return _with_drafter(Model(spec=spec, model=model, tokenizer=Processor(spec.tokenizer),
+                               stores=stores, keep=(sources,)), spec, options)
+
+
+def _with_drafter(model: Model, spec, options: dict) -> Model:
+    """The MTP drafter, when the flag resolves to one -- mlx-vlm's splitter reads it off the disk."""
+    loaded = mtp.load(spec, options)
+    if not loaded:
+        return model
+    drafter, kind, keep = loaded
+    model.drafter, model.drafter_kind, model.drafter_keep = drafter, kind, keep
+    return model
