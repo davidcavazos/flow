@@ -1,9 +1,9 @@
 """Run one prompt, mlx-vlm's own way: its ``stream_generate``, its detokenizer, its stopping criteria.
 
-The answer goes to stdout as it streams; everything else -- the timings, the memory ledger, the
-sha256 -- goes to stderr, so a pipe gets the answer and nothing else. Prefill and decode are timed
-apart because they are different costs (compute-bound versus byte-bound), and averaging them hides
-both.
+The answer goes to stdout as it streams; everything else -- progress, timings, the sha256 -- is
+returned as data (metrics) or emitted as events for the CLI to render, so a pipe gets the answer
+and nothing else. Prefill and decode are timed apart because they are different costs
+(compute-bound versus byte-bound), and averaging them hides both.
 """
 
 import hashlib
@@ -12,7 +12,7 @@ import time
 from mlx_vlm.generate import stream_generate
 from mlx_vlm.utils import StoppingCriteria
 
-from . import checkpoints, config, progress, stream, util
+from . import checkpoints, config, events, progress, stream
 
 
 # the thinking settings the chat template reads; unset means the model's own default
@@ -51,7 +51,8 @@ def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | N
     mlx-vlm's own stopping criteria, so the generation still ends its own way -- the detokenizer
     finalizes and the prefix cache keeps its checkpoints, which is what lets the conversation
     resume. During prefill the same flag is asked at the checkpoint boundary, and a run that has
-    to stop does not start the next chunk (see :mod:`flow.checkpoints`). Either way it says so."""
+    to stop does not start the next chunk (see :mod:`flow.checkpoints`). Either way the metrics
+    say so."""
     tok, net = model.tokenizer, model.model
     # mlx-vlm asks the processor's tokenizer for its stopping criteria, and its own path sets it on
     # the tokenizer it was handed -- so put it there, not on the wrapper in front of it
@@ -105,9 +106,11 @@ def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | N
     progress.decode(len(out), elapsed, "stopped" if stopped else reason or "end")
     prefill_s = (first or start) - start
     n = len(out)
-    if cancel is not None and cancel():
-        util.say(f"cancel {name} -- {n_prompt} tok in, {n} out, client hung up")
+    cancelled = bool(cancel is not None and cancel())
+    if cancelled:
+        events.emit("cancel", name=name, prompt_tokens=n_prompt, tokens=n)
     metrics = {
+        "cancelled": cancelled,
         "prompt_tokens": n_prompt,
         "tokens": n,
         "prefill_seconds": prefill_s,

@@ -21,9 +21,8 @@ from pathlib import Path
 from mlx_vlm import apc, apc_coordinator as coordinator
 from mlx_vlm.models import cache as mcache
 
-from . import config, progress
+from . import config, events, progress
 from .formats.gguf import models as archs
-from .util import human_bytes, human_seconds, say
 
 ENTRIES = 5
 
@@ -50,11 +49,6 @@ class Run:
         return getattr(self.manager, name)
 
 
-def short(seconds: float) -> str:
-    """A lookup's time, in the unit it deserves."""
-    return f"{seconds * 1000:.1f}ms" if seconds < 0.2 else human_seconds(seconds)
-
-
 def install_lookups() -> None:
     """Say what the prefix cache found, once per request: a miss, or what it saved and where from.
 
@@ -72,13 +66,13 @@ def install_lookups() -> None:
         took = time.perf_counter() - start
         name = getattr(self.manager, "flow_name", "?")
         if not hit:
-            say(f"cache  {name} miss -- 0 tok in {short(took)}")
+            events.emit("cache", name=name, hit=False, tokens=0, seconds=took)
             return hit
         found = max(getattr(self.manager, "flow_found", ()) or (), key=lambda f: f[1],
                     default=None)
         source, path = (found[0], found[3]) if found else ("memory", "")
-        say(f"cache  {name} hit {hit['prefix_len']} tok in {short(took)} -- {source}"
-            + (f"\n       {path}" if path else ""))
+        events.emit("cache", name=name, hit=True, tokens=hit["prefix_len"], seconds=took,
+                    source=source, path=path)
         return hit
 
     coordinator.APCCoordinator.lookup = timed
@@ -105,20 +99,6 @@ def record(manager, name: str) -> None:
             return out
 
         setattr(manager, method, timed)
-
-    store = manager.store_exact_cache
-
-    def stored(token_ids, prompt_cache, **kw):
-        """Say what a checkpoint in memory costs, when the manager keeps one."""
-        size = apc._cache_nbytes(prompt_cache)
-        ok = store(token_ids, prompt_cache, **kw)
-        key = apc._sequence_hash(tuple(int(t) for t in token_ids), int(kw.get("extra_hash", 0)),
-                                 manager.block_size)
-        # if ok and key in manager._exact_cache:
-        #     say(f"chkmem {name} {len(token_ids)} tok {human_bytes(size)}")
-        return ok
-
-    manager.store_exact_cache = stored
 
 
 def path_of(manager, source: str) -> str:
@@ -211,8 +191,7 @@ def manager_for(settings: dict, model, name: str = "") -> object:
     install_cancel()
     arch = archs.get(model.spec.arch)
     if arch is not None and not getattr(arch, "CHECKPOINTS", True):
-        print(f"checkpoints {name}: off -- {model.spec.arch} cannot use them", file=sys.stderr,
-              flush=True)
+        events.emit("chk", name=name, arch=model.spec.arch)
         return None
     install()
     install_boundaries()
@@ -278,12 +257,12 @@ def report(name: str, manager) -> None:
         for cache_hash, tokens in manager.disk.pending[:count]:
             path = Path(getattr(manager.disk, "_exact_index", {}).get(cache_hash) or "")
             size = path.stat().st_size if path.is_file() else 0
-            say(f"chkdisk {name} {tokens} tok {human_bytes(size)}\n       {path}")
+            events.emit("disk", name=name, tokens=tokens, size=size, path=str(path))
         del manager.disk.pending[:count]
 
     def on_failure(count: int) -> None:
         manager._record_disk_write_failures(count)
-        say(f"chkdisk {name}: write failed ({count})")
+        events.emit("disk", name=name, failed=count)
 
     manager.disk.set_write_callbacks(on_write, on_failure)
 

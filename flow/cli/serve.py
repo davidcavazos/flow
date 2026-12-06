@@ -11,6 +11,8 @@ import sys
 from flow import config
 from flow.util import human_bytes, say
 
+from . import render
+
 FLAGS = config.KNOBS       # the flags that override the config, which overrides the defaults
 
 
@@ -29,6 +31,7 @@ def add(sub, name):
 
 
 def run(args) -> int:
+    render.install()
     models, limit = resolve(args)
     if isinstance(models, str):
         print(models, file=sys.stderr)

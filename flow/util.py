@@ -44,6 +44,10 @@ def human_seconds(s) -> str:
     return f"{h}h {m:02d}m {s:02d}s"
 
 
+def tok_s(rate: float) -> str:
+    return f"{rate:,.0f} tok/s" if rate else "-"
+
+
 def parse_size(text) -> int:
     """``'500M'``, ``'4G'``, ``'1024MiB'``, ``'12.5'`` -> bytes. No percentages."""
     if isinstance(text, (int, float)):
@@ -156,12 +160,6 @@ def say(text) -> None:
     print(text, file=sys.stderr, flush=True)
 
 
-def tick_off(*args, **kwargs) -> None:
-    """Diagnostics go to stderr; stdout is the report."""
-    kwargs.setdefault("file", sys.stderr)
-    print(*args, **kwargs)
-
-
 _T0 = time.perf_counter()
 
 
@@ -169,7 +167,7 @@ def tick(label: str, color: str = GRAY) -> None:
     """Time since the previous tick, on stderr -- one line per phase, so the slow one is named."""
     global _T0
     now = time.perf_counter()
-    tick_off(f"{color}{label} in {now - _T0:.2f}s{RESET}")
+    print(f"{color}{label} in {now - _T0:.2f}s{RESET}", file=sys.stderr, flush=True)
     _T0 = now
 
 

@@ -11,6 +11,8 @@ from flow.inspect import inspect
 from flow.load import Unsupported, load
 from flow.util import (GRAY, RESET, human_bytes, human_seconds, memline, tick)
 
+from . import render
+
 WIDTH = 12
 
 def print_metrics(line: str):
@@ -29,6 +31,7 @@ def add(sub, name):
 
 
 def run(args) -> int:
+    render.install()
     settings = settings_for(args)
     try:
         spec = inspect(args.model)
@@ -56,6 +59,8 @@ def run(args) -> int:
     print(flush=True)
     if metrics["stopped"]:
         print_metrics("\nstopped")
+    if metrics["cancelled"]:
+        print_metrics("cancelled")
     tick("generate")
     report(metrics, settings, json=args.json)
     return 130 if metrics["stopped"] else 0

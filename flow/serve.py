@@ -16,8 +16,6 @@ instead of the model's markup, and the next turn pays only for its new tokens.
 
 import asyncio
 import json
-import os
-import sys
 import threading
 import time
 import traceback
@@ -41,11 +39,11 @@ from mlx_vlm.tools.extractor import process_tool_calls
 from mlx_vlm.tools.registry import _infer_tool_parser as parser_name, load_tool_module
 from mlx_vlm.tools.streaming import ToolCallDeltaState
 
-from . import checkpoints, generate, stream
+from . import checkpoints, events, generate, stream
 from .inspect import inspect as inspect_model
 from .load import load
 from .tokenizer import count
-from .util import human_bytes, say
+from .util import human_bytes
 
 WORKERS = ThreadPoolExecutor(max_workers=1)      # one at a time, and never in the event loop
 
@@ -73,9 +71,10 @@ class Manager:
         """What mlx holds now -- weights, arenas and the caches of everything loaded."""
         return mx.get_active_memory() + mx.get_cache_memory()
 
-    def free(self) -> str:
-        """What the limit still has room for, counted the way the limit is counted."""
-        return human_bytes(self.limit - self.used()) if self.limit else "n/a"
+    def free(self):
+        """What the limit still has room for, in bytes, counted the way the limit is counted;
+        None when there is no limit."""
+        return self.limit - self.used() if self.limit else None
 
     def acquire(self, name: str) -> object:
         """The loaded model, loading it if needed -- and evicting for it if it fits but the room
@@ -83,7 +82,7 @@ class Manager:
         settings = self.models[name]
         if name in self.loaded:
             self.loaded[name]._lru = time.monotonic()
-            say(f"load   {name} -- already loaded, free {self.free()}")
+            events.emit("load", name=name, cost=None, free=self.free(), already=True)
             return self.loaded[name]
         spec = inspect_model(settings["model_path"])
         if not spec.supported:
@@ -103,9 +102,7 @@ class Manager:
                              f"against a {human_bytes(self.limit)} limit -- nothing was evicted")
         self.evict_for(cost["total"], room, name)
         model = load(spec, settings)
-        say(f"load   {name} -- {human_bytes(cost['total'])}, free {self.free()}")
-        say("       " + " + ".join(f"{k} {human_bytes(cost[k])}"
-                                  for k in ("weights", "arenas", "kv")))
+        events.emit("load", name=name, cost=cost, free=self.free())
         model._lru = time.monotonic()
         self.loaded[name] = model
         self.checkpoints[name] = checkpoints.manager_for(settings, model, name)
@@ -121,7 +118,7 @@ class Manager:
         gc_collect()
         mx.clear_cache()
         freed = before - self.used()
-        say(f"evict  {name} for {for_} -- freed {human_bytes(freed)}, free {self.free()}")
+        events.emit("evict", name=name, for_=for_, freed=freed, free=self.free())
 
     def evict_for(self, need: int, room: int, keep: str) -> None:
         while room < need:
@@ -214,9 +211,8 @@ class App:
                 return error(400, str(e))
             settings = self.m.settings_for(name)
             request_id = f"flow-{int(time.time() * 1000)}"
-            if os.environ.get("FLOW_DEBUG"):
-                print("messages:" + json.dumps([m.model_dump() for m in request.messages])[:400],
-                      file=sys.stderr)
+            events.emit("debug", topic="messages",
+                        data=[m.model_dump() for m in request.messages])
             if not request.stream:
                 return await self.one(request_id, name, model, settings, request)
             return StreamingResponse(self.stream(request_id, name, model, settings, request),
@@ -256,8 +252,8 @@ class App:
         return {"apc_manager": run}
 
     def notice(self, request, name: str, prompt: str) -> None:
-        """One line when a request lands: which model, and how many tokens it brings."""
-        say(f"req    {name} {count(self.tokenizer_of(request), prompt)} tok in")
+        """One event when a request lands: which model, and how many tokens it brings."""
+        events.emit("req", name=name, tokens=count(self.tokenizer_of(request), prompt))
 
     async def one(self, request_id, name, model, settings, request) -> JSONResponse:
         prompt = self.prompt_of(request, settings)
@@ -280,17 +276,15 @@ class App:
             usage=usage(metrics)).model_dump())
 
     def debug(self, request: ChatRequest, name: str, prompt: str, kwargs: dict) -> None:
-        """Under FLOW_DEBUG: what actually reaches generate -- the prompt, the client's knobs, the
-        tool parser and the checkpoints this request builds on."""
-        if not os.environ.get("FLOW_DEBUG"):
-            return
+        """What actually reaches generate -- the prompt, the client's knobs, the tool parser and
+        the checkpoints this request builds on. The CLI shows it only under FLOW_DEBUG."""
         manager = kwargs.get("apc_manager")
-        knobs = {k: v for k, v in sorted(kwargs.items()) if k != "apc_manager"}
         bounds = sorted(getattr(manager, "flow_keep", ()) or ()) if manager else []
-        print(f"generate {name} -- {len(prompt)} chars, {len(request.tools or [])} tools, "
-              f"parser {parser_name(self.tokenizer_of(request)) or '-'}, checkpoints "
-              f"{'on' if manager else 'off'} {bounds}, "
-              + json.dumps(knobs, default=str, sort_keys=True)[:300], file=sys.stderr)
+        events.emit("debug", topic="generate", data={
+            "prompt_chars": len(prompt), "tools": len(request.tools or []),
+            "parser": parser_name(self.tokenizer_of(request)) or "-",
+            "checkpoints": "on" if manager else "off", "bounds": bounds,
+            "knobs": {k: v for k, v in sorted(kwargs.items()) if k != "apc_manager"}})
 
     async def run(self, model, prompt: str, settings: dict, kwargs: dict, on_token=None,
                   name="", cancel=None):
@@ -376,7 +370,8 @@ class App:
             try:                # the calls already streamed are not repeated
                 rest = calls.finish(calls_out) if calls else calls_out
             except ValueError as e:
-                print(f"stream {name} -- {e}; what was sent stands", file=sys.stderr)
+                events.emit("warn", name=name, message="tool call parse failed, "
+                                                       "what was sent stands", detail=str(e))
                 rest = []
             if rest:
                 yield sse(chunk(delta(tool_calls=rest), finish))
@@ -389,20 +384,20 @@ class App:
 
 
 def log(request, name: str, metrics: dict, calls: list, answer: str = "") -> None:
-    """One line per request: who, what it cost, what came back, what the cache served. With
-    FLOW_DEBUG, the raw answer and what the client sent back for the previous turn."""
-    if os.environ.get("FLOW_DEBUG") and answer:
-        print("answer:  " + repr(answer)[:220], file=sys.stderr)
+    """One event per request: who, what it cost, what came back, what the cache served. The CLI
+    shows the raw answer and the previous turn's history only under FLOW_DEBUG."""
+    if answer:
         messages = request.messages if isinstance(request, ChatRequest) else request.get("messages", [])
-        print("history: " + str([(m.role if hasattr(m, "role") else m.get("role"),
-                                  sorted(k for k, v in (m if isinstance(m, dict)
-                                                       else m.model_dump()).items()
-                                        if k != "role" and v)) for m in messages])[:220],
-              file=sys.stderr)
-    cached = metrics.get("cached_tokens", 0)
-    print(f"request {name} -- {metrics['prompt_tokens']} in ({cached} cached), "
-          f"{metrics['tokens']} out, {metrics['decode_tokens_per_second']:.0f} tok/s decode, "
-          f"{len(calls)} tool calls", file=sys.stderr)
+        events.emit("debug", topic="answer", data=answer)
+        events.emit("debug", topic="history", data=[
+            (m.role if hasattr(m, "role") else m.get("role"),
+             sorted(k for k, v in (m if isinstance(m, dict)
+                                  else m.model_dump()).items() if k != "role" and v))
+            for m in messages])
+    events.emit("request", name=name, prompt_tokens=metrics["prompt_tokens"],
+                cached=metrics.get("cached_tokens", 0), tokens=metrics["tokens"],
+                rate=metrics["decode_tokens_per_second"], calls=len(calls),
+                cancelled=metrics.get("cancelled", False))
 
 
 def failure(name: str, e: Exception) -> JSONResponse:
@@ -414,8 +409,8 @@ def failure(name: str, e: Exception) -> JSONResponse:
 def report(name: str, e: Exception) -> None:
     """Say what raised, on both paths -- a stream has no response left to carry the detail -- and
     give back the memory the failed run leaves behind."""
-    print(f"request {name} failed -- {type(e).__name__}: {e}", file=sys.stderr)
-    traceback.print_exc(file=sys.stderr)
+    events.emit("failed", name=name, error=f"{type(e).__name__}: {e}",
+                trace=traceback.format_exc())
     gc_collect()
     mx.clear_cache()
 

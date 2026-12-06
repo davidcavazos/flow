@@ -19,7 +19,7 @@ import mlx_kquant as kq
 from mlx.utils import tree_flatten
 from mlx_kquant.nn import install_kquant_modules
 
-from flow import leaves, ops, stream, tree, util
+from flow import events, leaves, ops, stream, tree
 from flow.model import Model
 from flow.tokenizer import Processor
 
@@ -65,10 +65,11 @@ def load(spec, options: dict | None = None) -> Model:
     flat = dict(tree_flatten(model.parameters()))
     missed = [k for k, v in weights.items() if k not in flat and v.shape != (1,)]
     if missed:
-        util.tick_off(f"warn: {len(missed)} weights matched no module -- "
-                      + ", ".join(sorted(missed)[:4]))
-    util.tick_off(f"loaded: {len(weights)} tensors, {n_kq} kquant modules ({n_perm} permuted), "
-                  + (f"streaming {', '.join(sorted(stores))}" if stores else "nothing streamed"))
+        events.emit("warn", name=spec.path.stem,
+                    message=f"{len(missed)} weights matched no module",
+                    detail=", ".join(sorted(missed)[:4]))
+    events.emit("loaded", tensors=len(weights), kquant=n_kq, permuted=n_perm,
+                streamed=sorted(stores))
     # the weights are graph nodes on the loader's views, so the dicts that hold those views outlive
     # the loader: dropped here, the views die and the modules read the file's raw bytes instead
     return Model(spec=spec, model=model, tokenizer=Processor(spec.tokenizer), stores=stores,
