@@ -23,7 +23,7 @@ def inspect(model) -> ModelSpec:
     return spec
 
 
-def sizes(spec: ModelSpec) -> None:
+def sizes(spec: ModelSpec) -> ModelSpec:
     """The streamable set and what is left when it is not in memory -- the plugin names the first,
     the budget decides the second, and every number a run quotes comes from here. The MTP block
     streams nowhere: the drafter owns those tensors, so they count as resident."""

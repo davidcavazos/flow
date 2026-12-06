@@ -61,24 +61,24 @@ class ModelSpec:
     notes: list = field(default_factory=list)  # anything flow patched or guessed
     mtp: dict = field(default_factory=dict)   # {"names": [...], "bytes": N} -- the file's MTP block
 
+    def _cfg(self, key, default=None):
+        """A config key, looking through a nested ``text_config`` for the keys a multimodal wrapper
+        keeps there. List and dict values are skipped -- they are not numbers."""
+        value = self.config.get(key)
+        if value is None or isinstance(value, (list, dict)):
+            nested = self.config.get("text_config")
+            nested = nested.get(key) if isinstance(nested, dict) else None
+            value = nested if nested is not None and not isinstance(nested, (list, dict)) else None
+        return default if value is None else value
+
     def summary(self) -> dict:
-        """Headline numbers from the config, looking through a nested ``text_config`` for the
-        keys a multimodal wrapper keeps there."""
-        nested = self.config.get("text_config") or {}
-        if not isinstance(nested, dict):
-            nested = {}
-
-        def num(*keys):
-            for key in keys:
-                value = self.config.get(key) or nested.get(key)
-                if value is not None and not isinstance(value, (list, dict)):
-                    return value
-            return None
-
-        return {"layers": num("num_hidden_layers"), "hidden": num("hidden_size"),
-                "vocab": num("vocab_size"), "experts": num("num_experts") or 0,
-                "experts_per_token": num("num_experts_per_tok", "num_experts_per_token") or 0,
-                "ctx": num("max_position_embeddings", "context_length", "model_max_length")}
+        """Headline numbers from the config."""
+        return {"layers": self._cfg("num_hidden_layers"), "hidden": self._cfg("hidden_size"),
+                "vocab": self._cfg("vocab_size"), "experts": self._cfg("num_experts") or 0,
+                "experts_per_token": self._cfg("num_experts_per_tok")
+                or self._cfg("num_experts_per_token") or 0,
+                "ctx": self._cfg("max_position_embeddings")
+                or self._cfg("context_length") or self._cfg("model_max_length")}
 
     def max_context(self) -> int:
         return self.summary().get('ctx')
@@ -100,11 +100,8 @@ class ModelSpec:
 
     def kv_shape(self) -> tuple:
         """(kv heads, head size) -- the shape one layer's K (or V) holds for one token."""
-        nested = self.config.get("text_config") or {}
-        get = lambda key: self.config.get(key) if self.config.get(key) is not None \
-            else nested.get(key)
-        heads = get("num_key_value_heads") or get("num_attention_heads") or 1
-        return int(heads), int(get("head_dim") or (get("hidden_size") or 0) // heads)
+        heads = self._cfg("num_key_value_heads") or self._cfg("num_attention_heads") or 1
+        return int(heads), int(self._cfg("head_dim") or (self._cfg("hidden_size") or 0) // heads)
 
     def kv_state_bytes(self) -> int:
         """The constant the hybrid layers hold: each non-per-token layer's recurrent state and its
@@ -114,8 +111,7 @@ class ModelSpec:
         n = len(types) - types.count("full_attention")
         if not n:
             return 0
-        c, nested = self.config, self.config.get("text_config") or {}
-        get = lambda key, d=0: c.get(key) if c.get(key) is not None else nested.get(key, d)
+        get = lambda key, d=0: self._cfg(key, d)
         heads = get("linear_num_value_heads")
         # one layer's recurrent state is a heads x key x value matrix; its conv window is
         # (kernel - 1) rows of the projected key+value+gate width
@@ -130,8 +126,7 @@ class ModelSpec:
         a codec there, an element size here."""
         from . import ops
         heads, head = self.kv_shape()
-        row = {"f32": "float32", "f16": "float16", "bf16": "bfloat16",
-               "q8": "q8_0", "q4": "q4_0"}
+        row = {"q8": "q8_0", "q4": "q4_0"}    # the short quant names; native ones pass through
         per_layer = heads * (ops.bytes_per_row(row.get(k, k), head)
                              + ops.bytes_per_row(row.get(v, v), head))
         return self.kv_layers() * per_layer

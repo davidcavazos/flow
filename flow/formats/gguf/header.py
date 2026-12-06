@@ -12,12 +12,12 @@ from pathlib import Path
 
 from gguf.constants import GGMLQuantizationType
 from mlx_kquant.codec_geometry import CODEC_GEOMETRY
-from mlx_kquant.codec_geometry import bytes_per_row as kq_bytes_per_row
 
-# ggml type id -> (dtype name, bytes per element) for the types that are plain arrays
-NATIVE = {0: ("float32", 4), 1: ("float16", 2), 30: ("bfloat16", 2),
-          24: ("int8", 1), 25: ("int16", 2), 26: ("int32", 4), 27: ("int64", 8)}
-BYTES = {name: size for name, size in NATIVE.values()}
+from flow.dtypes import ELEMENT_BYTES, bytes_per_row
+
+# ggml type id -> dtype name for the types that are plain arrays
+NATIVE = {0: "float32", 1: "float16", 30: "bfloat16",
+          24: "int8", 25: "int16", 26: "int32", 27: "int64"}
 # the ids gguf-py does not name; mlx-kquant decodes them, so its geometry table is the authority
 # 43 is deliberately absent: stq1_0 and mxfp8 share it, and mlx-kquant's loader tells them apart by
 # the tensor's span, which a table of ids cannot.
@@ -85,30 +85,24 @@ def read(path, keep: tuple = ()) -> tuple[dict, dict]:
         data_off = off + (-off % meta.get("general.alignment", ALIGN))
         tensors = {}
         for name, dims, codec_id, position in infos:
-            dtype, element = dtype_of(codec_id)
+            dtype = dtype_of(codec_id)
             shape = tuple(reversed(dims))
-            tensors[name] = (shape, dtype, data_off + position, bytes_of(dtype, shape, element))
+            tensors[name] = (shape, dtype, data_off + position, bytes_of(dtype, shape))
 
     return ({k: (len(v) if k in strings and k not in keep else v) for k, v in meta.items()},
             tensors)
 
 
-def dtype_of(codec_id: int) -> tuple[str, int | None]:
-    """``(dtype name, bytes per element)`` -- the element size is None for a packed codec."""
-    return NATIVE[codec_id] if codec_id in NATIVE else (CODEC[codec_id], None)
+def dtype_of(codec_id: int) -> str:
+    """The dtype name a ggml codec id spells."""
+    return NATIVE[codec_id] if codec_id in NATIVE else CODEC[codec_id]
 
 
-def bytes_per_row(codec: str, in_dims: int) -> int:
-    """Wire-byte width of one row: mlx-kquant's arithmetic for a codec, else an element size."""
-    return kq_bytes_per_row(codec, in_dims) if codec in CODEC_GEOMETRY \
-        else in_dims * BYTES[codec]
-
-
-def bytes_of(dtype: str, shape: tuple, element: int | None = None) -> int:
+def bytes_of(dtype: str, shape: tuple) -> int:
     """Wire bytes for a whole tensor: rows x the codec's row width, or elements x element size."""
     if dtype in CODEC_GEOMETRY:
         return math.prod(shape[:-1]) * bytes_per_row(dtype, shape[-1])
-    return math.prod(shape) * element
+    return math.prod(shape) * ELEMENT_BYTES[dtype]
 
 
 def shards(path) -> list:

@@ -20,17 +20,11 @@ import math
 
 import mlx.core as mx
 from mlx_kquant.codec_geometry import CODEC_GEOMETRY, GATHER_ONLY_CODECS
-from mlx_kquant.codec_geometry import bytes_per_row as kq_bytes_per_row
 
-# element sizes for the dtypes that are plain arrays
-BYTES = {"float32": 4, "float16": 2, "bfloat16": 2, "int8": 1, "int16": 2,
-         "int32": 4, "int64": 8}
+from .dtypes import bytes_per_row
 
-
-def bytes_per_row(codec: str, in_dims: int) -> int:
-    """Wire-byte width of one row: mlx-kquant's arithmetic for a codec, else an element size."""
-    return kq_bytes_per_row(codec, in_dims) if codec in CODEC_GEOMETRY \
-        else in_dims * BYTES[codec]
+__all__ = ["bytes_per_row", "bytes_per_slot", "logical_in", "packed_axis", "needs_values",
+           "reorder_index", "run_ops", "unstack", "weights_of", "fused_order", "ops_suffix"]
 
 
 def bytes_per_slot(codec: str, dims: tuple) -> int:

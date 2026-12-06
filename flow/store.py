@@ -44,8 +44,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
 import mlx_kquant as kq
-from mlx_kquant.codec_geometry import CODEC_GEOMETRY, bytes_per_row
+from mlx_kquant.codec_geometry import CODEC_GEOMETRY
 from mlx_vlm.moe_offload import PEREXPERT_RE, STACKED_FUSED_RE, STACKED_RE
+
+from . import config
+from .dtypes import ELEMENT_BYTES, bytes_per_row
 
 # macOS's own cache knobs, the fcntl commands from <sys/fcntl.h>
 F_RDAHEAD, F_NOCACHE = 45, 48
@@ -53,11 +56,6 @@ _LIBC = ctypes.CDLL(None)       # mlock lives here
 
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 KINDS = ("weight", "scales", "biases")
-# safetensors spells its dtypes differently from mlx, and a native dtype's element size is the
-# only geometry the store needs for it -- a codec's comes from mlx-kquant's own table
-ELEMENTS = {"f32": 4, "f16": 2, "bf16": 2, "f8_e4m3": 1, "f8_e5m2": 1, "b16": 2,
-           "u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "u64": 8, "i64": 8,
-           "bool": 1}
 
 
 def arena_shape(ref) -> tuple:
@@ -68,7 +66,7 @@ def arena_shape(ref) -> tuple:
 
 
 def itemsize(ref) -> int:
-    return 1 if ref.dtype in CODEC_GEOMETRY else ELEMENTS[ref.dtype]
+    return 1 if ref.dtype in CODEC_GEOMETRY else ELEMENT_BYTES[ref.dtype]
 
 
 def group_of(name: str) -> tuple:
@@ -83,13 +81,6 @@ def group_of(name: str) -> tuple:
             j = m.groupdict().get("j")
             return group, (int(j) if j is not None else None), int(m["layer"]), m["proj"], m["kind"]
     return name, None, None, None, None
-
-
-def items_of(spec, names) -> dict:
-    """``{name: items}`` -- how many items one id addresses at that name: the slices of a stack or
-    the rows of a table, or one when the file names the item itself."""
-    return {n: 1 if group_of(spec.tensors[n].target)[1] is not None
-            else spec.tensors[n].shape[0] for n in names}
 
 
 def bytes_per_item(spec, name, items) -> int:
@@ -192,6 +183,17 @@ def floor_slots(top_k: int, min_slots: int = 16) -> int:
     return max(int(min_slots), 2 * int(top_k))
 
 
+def build(spec, names: list, kind: str, budget: int, settings: dict) -> "Store":
+    """One store, one budget: the groups the spec's byte ranges make, at the budget the caller gave
+    this kind. The clamp already happened (in :mod:`flow.stream`), so what it says is what it gets."""
+    groups = groups_of(spec, names, kind)
+    return Store(groups, {g: budget for g in groups}, spec.top_k(),
+                 min_slots=int(settings.get("min_slots", config.DEFAULTS["min_slots"])),
+                 threads=int(settings.get("threads", config.DEFAULTS["threads"])),
+                 nocache=bool(settings.get("store_nocache")),
+                 coalesce=bool(settings.get("coalesce_reads")))
+
+
 class Store:
     """The groups, the budget they share, and the ids they answer.
 
@@ -242,7 +244,6 @@ class Store:
             arr, view = kq.arena_alloc([n] + list(spec["shape"]), spec["itemsize"])
             if spec["itemsize"] > 1:                # a native dtype: the arena is bytes until viewed
                 arr = arr.view(getattr(mx, spec["dtype"]))
-            self.arenas[group] = (arr, view)
             self.arenas[group] = (arr, view)
             if self.pin and view.nbytes:
                 self.pin_arena(view)
@@ -449,6 +450,11 @@ class Store:
                           for proj in PROJECTIONS)
                 for j in needed}
 
+    def names(self) -> list:
+        """Every spec name behind the groups -- mlx-vlm's ``plan`` input, so its partition and the
+        store's cannot disagree about what a run streams."""
+        return sorted(n for spec in self.groups.values() for n in spec["names"])
+
     def stats(self) -> dict:
         """mlx-vlm's own shape, so one report serves every store."""
         total = self.hit + self.miss
@@ -459,16 +465,5 @@ class Store:
                 "hits": self.hit, "misses": self.miss, "evictions": self.evictions,
                 "hit_rate": (self.hit / total) if total else None,
                 "resolves": self.resolves, "bytes_read": self.bytes_read}
-
-
-def group_names(layer_id: int) -> dict:
-    """``{(proj, kind): name}`` -- the groups one layer has, spelled mlx-vlm spells them."""
-    return {(p, k): f"layers.{layer_id}.{p}.{k}" for p in PROJECTIONS for k in KINDS}
-
-
-def names(self) -> list:
-    """Every spec name behind the groups -- mlx-vlm's ``plan`` input, so its partition and the
-    store's cannot disagree about what a run streams."""
-    return sorted(n for spec in self.groups.values() for n in spec["names"])
 
 

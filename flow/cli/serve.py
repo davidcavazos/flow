@@ -21,10 +21,8 @@ def add(sub, name):
     p.add_argument("target", nargs="?",
                    help="a config file or a model -- default ~/.flow/config.toml")
     p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--port", type=int, default=8042)
     config.add_flags(p)
-    p.add_argument("--temp", dest="temperature", type=float, default=None,
-                   help="sampling temperature (0 = greedy)")   # the old name still works
     p.add_argument("--plan", action="store_true",
                    help="print what each model would cost, then serve")
     return p
@@ -87,13 +85,13 @@ def plan(models: dict, limit: int, args) -> None:
     """What will be served and what each model costs, from the file alone -- the same numbers the
     server decides with, printed before it starts."""
     from flow.inspect import inspect as inspect_model
-    from flow.serve import Manager
+    from flow.manager import Manager
     print(f"serve  http://{args.host}:{args.port}/v1 -- {len(models)} models, "
           f"limit {'none' if not limit else f'{limit / 1e9:.0f} GB'}", file=sys.stderr)
     manager = Manager(models, limit)
     for name, settings in models.items():
         spec = inspect_model(settings["model_path"])
-        cost = manager.cost(name, spec, settings)
+        cost = manager.cost(spec, settings)
         parts = " + ".join(f"{k} {human_bytes(cost[k])}" for k in ("weights", "arenas", "kv"))
         print(f"       {name:22} {settings['model_path']} -- {parts} "
               f"= {human_bytes(cost['total'])}, ctx {settings['ctx_size']}, "

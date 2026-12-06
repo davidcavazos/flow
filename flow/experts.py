@@ -22,12 +22,7 @@ from mlx_kquant.codec_geometry import CODEC_GEOMETRY
 from mlx_vlm import moe_offload
 from mlx_vlm.models.switch_layers import OffloadedSwitchGLU
 
-
-def plan(names) -> dict:
-    """The tree names' partition: resident vs the routed experts per layer, plus the n-gram table's
-    shards -- :mod:`flow.plan`, the one place both kinds are planned."""
-    from . import plan as _plan
-    return _plan.plan(names)
+from . import plan as streaming_plan
 
 
 class Switch(OffloadedSwitchGLU):
@@ -61,17 +56,10 @@ def quantization(codecs: dict, config: dict | None = None) -> dict:
     return {"quantization": block}
 
 
-def store(spec, names, kind: str, budget: int, top_k: int, settings: dict) -> object:
-    """One store, one budget: the groups the spec's byte ranges make, at the budget the caller gave
-    this kind. The clamp already happened (in :mod:`flow.stream`), so what it says is what it gets."""
-    from . import store as engine        # the engine, not this module
-
-    groups = engine.groups_of(spec, names, kind)
-    return engine.Store(groups, {g: budget for g in groups}, top_k,
-                        min_slots=int(settings.get("min_slots", 16)),
-                        threads=int(settings.get("threads", 8)),
-                        nocache=bool(settings.get("store_nocache")),
-                        coalesce=bool(settings.get("coalesce_reads")))
+def match(tree: list, target: str) -> str | None:
+    """The tree path a spec target names -- the file's and the tree's spellings differ by a prefix."""
+    return next((p for p in tree if p == target or p.endswith("." + target)
+                 or target.endswith("." + p)), None)
 
 
 def paths(model, spec, names) -> dict:
@@ -80,13 +68,10 @@ def paths(model, spec, names) -> dict:
     tree = [p for p, _ in tree_flatten(model.parameters())]
     out = {}
     for name in names:
-        target = spec.tensors[name].target
-        match = next((p for p in tree if p == target or p.endswith("." + target)
-                      or target.endswith("." + p)), None)
-        if match:
+        hit = match(tree, spec.tensors[name].target)
+        if hit:
             # mlx-vlm keys its per-path quantization on the module, not the parameter
-            out[match[: -len(".weight")] if match.endswith(".weight") else match] = \
-                spec.tensors[name].dtype
+            out[hit[: -len(".weight")] if hit.endswith(".weight") else hit] = spec.tensors[name].dtype
     return out
 
 
@@ -107,7 +92,7 @@ def patch(model, store, config: dict) -> object:
     switch_layers.OffloadedSwitchGLU = Switch
     try:
         # the budget is the store's, and the partition is the one handed in with it
-        store.partition = plan(store.names())
+        store.partition = streaming_plan.plan(store.names())
         moe_offload.patch_model(model, "", expert_cache_gb=None)
     finally:
         restore()
@@ -118,7 +103,9 @@ def setup(model, spec, names, budget, settings, leaves=None) -> object:
     """Stream one kind: build the store, then put it under the tree. mlx-kquant's codecs answer
     through flow's leaves, which call mlx-kquant's kernels; everything mlx itself knows (its own
     ``affine`` and the native dtypes) goes mlx-vlm's own way, through ``patch_model``."""
-    s = store(spec, names, "expert", budget, spec.top_k(), settings)
+    from . import store as engine
+
+    s = engine.build(spec, names, "expert", budget, settings)
     codecs = paths(model, spec, names)
     if any(c in CODEC_GEOMETRY for c in codecs.values()):
         leaves.install(model, swaps(model, spec, names), s)
@@ -137,8 +124,7 @@ def swaps(model, spec, names) -> dict:
     out = {}
     for name in names:
         ref = spec.tensors[name]
-        match = next((p for p in tree if p == ref.target or p.endswith("." + ref.target)
-                      or ref.target.endswith("." + p)), None)
-        if match:
-            out[match] = (engine.group_of(ref.target)[0], ref.dtype, tuple(ref.shape), 0)
+        hit = match(tree, ref.target)
+        if hit:
+            out[hit] = (engine.group_of(ref.target)[0], ref.dtype, tuple(ref.shape), 0)
     return out

@@ -29,7 +29,7 @@ DEFAULTS = {"memory_limit_gb": 16, "expert_cache_gb": 2.0, "ngram_cache_gb": 0.0
             # MTP speculative decoding: off, auto (on when the file carries an MTP block and it
             # fits the budget), on, or a path to a separate MTP file. Off by default: with the
             # streaming expert budget decode is SSD-bound, and MTP's verify step reads the union of
-            # k+1 tokens' experts -- measured a net loss at 1-2 GB caches (see .scratch/NOTES.md).
+            # k+1 tokens' experts -- measured a net loss at 1-2 GB caches.
             # It only pays off once ~half the expert table is resident, which the budget forbids.
             "mtp": "off",
             # how many tokens the MTP drafter guesses per round, besides the bonus token the target
@@ -95,6 +95,9 @@ def add_flags(parser, name="--"):
                                     help=help_text)
         else:
             parser.add_argument(name + dashed, type=kind, default=None, help=help_text)
+    # the old spelling of --temperature still works
+    parser.add_argument("--temp", dest="temperature", type=float, default=None,
+                        help="sampling temperature (0 = greedy)")
     return parser
 
 

@@ -8,8 +8,8 @@ from flow.cli import main
 from flow.inspect import inspect
 from flow.model import TensorRef
 
-GGUF = Path(__file__).parent / "Tiny-LLM.IQ4_XS.gguf"
-MLX = Path("~/.lmstudio/models/lmstudio-community/Qwen3.5-0.8B-MLX-4bit").expanduser()
+GGUF = Path(__file__).parent / "models" / "Tiny-LLM-IQ4_XS.gguf"
+MLX = Path(__file__).parent / "models" / "Tiny-LLM-mlx"
 
 
 @pytest.fixture(scope="module")
@@ -50,9 +50,11 @@ def test_cli(capsys):
     assert "supported" in capsys.readouterr().out
 
 
-@pytest.mark.skipif(not MLX.exists(), reason=f"{MLX} is not on this machine")
 def test_mlx_checkpoint():
     spec = inspect(MLX)
-    assert spec.format == "mlx" and spec.model_type == "qwen3_5"
-    assert spec.supported and spec.tokenizer.vocab_size > 0
-    assert spec.on_disk_bytes > 0
+    assert spec.format == "mlx" and spec.model_type == "llama"
+    assert spec.supported and not spec.gaps
+    assert spec.tokenizer.vocab_size == 32000
+    assert spec.on_disk_bytes == sum(r.nbytes for r in spec.tensors.values()) > 0
+    for ref in spec.tensors.values():
+        assert ref.offset + ref.nbytes <= Path(ref.file).stat().st_size

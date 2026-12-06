@@ -60,8 +60,8 @@ def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | N
     backend = getattr(backend, "tokenizer", backend)   # mlx-vlm asks the tokenizer, not the processor
     if getattr(backend, "stopping_criteria", None) is None and backend.eos_token_id is not None:
         backend.stopping_criteria = StoppingCriteria([backend.eos_token_id], tokenizer=backend)
-    criteria = backend.stopping_criteria
-    if cancel is not None:
+    criteria = getattr(backend, "stopping_criteria", None)
+    if cancel is not None and criteria is not None:
         backend.stopping_criteria = lambda token: bool(criteria(token)) or cancel()
     text = tok.apply_chat_template([{"role": "user", "content": prompt}],
                                    add_generation_prompt=True, tokenize=False,
@@ -79,11 +79,16 @@ def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | N
     batch = int(settings.get("batch_size") or config.DEFAULTS["batch_size"])
     progress.start(name or model.spec.path.stem, int(settings.get("ctx_size", 0)), batch)
     args = {**mlx_kwargs(settings),
-            "max_tokens": int(settings.get("max_tokens", 256)),
-            "max_kv_size": int(settings.get("ctx_size", 1024)),
+            "max_tokens": int(settings.get("max_tokens", config.DEFAULTS["max_tokens"])),
+            "max_kv_size": int(settings.get("ctx_size", config.DEFAULTS["ctx_size"])),
             "prefill_step_size": batch,     # the chunk the prefill bar steps by
             "verbose": True,                # mlx-vlm's prefill bar, which flow reformats
             **(kwargs or {})}      # the request's own arguments win
+    # mlx quantizes the KV cache in groups along the head, so a head dimension that is no
+    # multiple of the group size cannot be quantized -- the cache stays at its own width
+    if model.spec.kv_shape()[1] % int(args.get("kv_group_size") or 64):
+        for key in ("kv_bits", "kv_key_bits", "kv_value_bits", "quantized_kv_start"):
+            args.pop(key, None)
     if model.drafter is not None:
         # speculative decoding: the target verifies every draft token, so the output is the same
         # one greedy decoding gives -- the drafter only buys speed

@@ -41,8 +41,8 @@ The path can be a model alias from the config's `[models]` table; without a conf
 and `flow serve` are the ones that compare them against a machine.
 
 ```txt
-        path  /Users/david/models/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf
-       files  Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf
+        path  ~/models/my-model.gguf
+       files  my-model.gguf
       format  gguf
 architecture  qwen35moe
      mlx-vlm  mlx_vlm.models.qwen3_5_moe
@@ -67,7 +67,7 @@ budget that covers it costs. A model with no experts and no n-gram table has not
 The `kv` lines are the cache, from the config: what one token costs at each width worth quoting,
 what the hybrid layers hold as a constant, and what the model's own context length adds up to. The
 cache's own width is the model's compute dtype (f32 for these checkpoints); mlx quantizes at 2, 3,
-4, 5, 6 and 8 bits. They are estimates — measured against reality in `.scratch/NOTES.md`.
+4, 5, 6 and 8 bits. They are estimates, not measurements.
 
 ### `flow run MODEL PROMPT`
 
@@ -86,8 +86,8 @@ reads the tensors that stream straight off the file, so nothing is repacked: a G
 a checkpoint's safetensors headers both give byte ranges, and the model runs from where it lives.
 
 ```sh
-flow run qwen3.6-35b "Explain how photosynthesis works." --expert-cache-gb 2
-flow run flash-next "..." --expert-cache-gb 1 --ngram-cache-gb 1
+flow run my-model "Tell me a short story" --expert-cache-gb 2
+flow run my-moe-model "..." --expert-cache-gb 1 --ngram-cache-gb 1
 ```
 
 ### `flow serve [MODEL | CONFIG]`
@@ -110,7 +110,7 @@ cache lines above. One generation runs at a time.
 flow serve                                    # ~/.flow/config.toml
 flow serve ~/.flow/config.toml --port 8000
 flow serve my-model --memory-limit-gb 8
-pi -p --no-session --model flow/qwen3.5-0.8b "What is this project about?"
+pi -p --no-session --model flow/my-model "What is this project about?"
 ```
 
 ## Layout

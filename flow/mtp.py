@@ -15,6 +15,7 @@ drafter checkpoint or a native checkpoint with MTP tensors.
 
 import mlx_vlm
 
+from . import config
 from .model import ModelSpec
 
 KIND = "mtp"
@@ -70,7 +71,7 @@ def from_file(path: str):
 
 def mode(settings: dict) -> str:
     """The ``--mtp`` setting: off, auto, on, or a path."""
-    return str(settings.get("mtp") or "auto").strip().lower()
+    return str(settings.get("mtp") or config.DEFAULTS["mtp"]).strip().lower()
 
 
 def load(spec: ModelSpec, settings: dict, arrays=None, codecs=None):

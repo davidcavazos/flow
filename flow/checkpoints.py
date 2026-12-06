@@ -24,8 +24,6 @@ from mlx_vlm.models import cache as mcache
 from . import config, events, progress
 from .formats.gguf import models as archs
 
-ENTRIES = 5
-
 
 class Cancelled(Exception):
     """Raised at a checkpoint boundary when the run has been asked to cancel. The batch already
@@ -47,6 +45,15 @@ class Run:
 
     def __getattr__(self, name):
         return getattr(self.manager, name)
+
+
+def install_hooks() -> None:
+    """Every patch flow puts under mlx-vlm's prefix cache and memory accounting -- one entry point,
+    each patch guarded so it lands once."""
+    install_lookups()
+    install_cancel()
+    install_memory_profile()
+    install_boundaries()
 
 
 def install_lookups() -> None:
@@ -149,7 +156,7 @@ def install_boundaries() -> None:
     coordinator.APCCoordinator._flow_boundaries = True
 
 
-def install() -> None:
+def install_memory_profile() -> None:
     """Teach mlx-vlm's memory accounting about a quantized cache, whose state is a list."""
     if getattr(mcache, "_flow_lists_widened", False):
         return
@@ -184,17 +191,14 @@ def namespace(settings: dict, model) -> str:
 def manager_for(settings: dict, model, name: str = "") -> object:
     """The manager for one loaded model, or None when checkpoints are off -- including for an
     architecture whose file says the prefix cache cannot serve it."""
-    entries = int(settings.get("checkpoints", ENTRIES) or 0)
+    entries = int(settings.get("checkpoints", config.DEFAULTS["checkpoints"]) or 0)
     if entries <= 0:
         return None
-    install_lookups()
-    install_cancel()
     arch = archs.get(model.spec.arch)
     if arch is not None and not getattr(arch, "CHECKPOINTS", True):
         events.emit("chk", name=name, arch=model.spec.arch)
         return None
-    install()
-    install_boundaries()
+    install_hooks()
     interval = int(settings.get("batch_size", config.DEFAULTS["batch_size"]) or 0)
     disk_gb = float(settings.get("checkpoints_disk_gb", 0) or 0)
     shared = bool(settings.get("checkpoints_system_prompt", False))
@@ -283,7 +287,7 @@ def boundaries(tok, prompt: str, settings: dict) -> list:
     """Token positions to checkpoint: the end of every message but the newest. The ids decide --
     one close marker per message, in order -- because the boundary has to be a position in the
     stream the model is fed, and re-encoding a prefix of the text does not always give one."""
-    if int(settings.get("checkpoints", ENTRIES) or 0) <= 0:
+    if int(settings.get("checkpoints", config.DEFAULTS["checkpoints"]) or 0) <= 0:
         return []
     ids = list(tok.encode(prompt, add_special_tokens=False))
     marker, newline = tok.get_vocab().get(CLOSE, tok.eos_token_id), newline_id(tok)

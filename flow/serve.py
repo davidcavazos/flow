@@ -22,6 +22,8 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
+
+from .manager import Manager, gc_collect
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
 from mlx_vlm.server.request_normalization import (
@@ -40,101 +42,9 @@ from mlx_vlm.tools.registry import _infer_tool_parser as parser_name, load_tool_
 from mlx_vlm.tools.streaming import ToolCallDeltaState
 
 from . import checkpoints, events, generate, stream
-from .inspect import inspect as inspect_model
-from .load import load
 from .tokenizer import count
-from .util import human_bytes
 
 WORKERS = ThreadPoolExecutor(max_workers=1)      # one at a time, and never in the event loop
-
-
-class Manager:
-    """What is loaded, what it costs, and what has to go to make room."""
-
-    def __init__(self, models: dict, limit_bytes: int | None):
-        self.models, self.limit = models, limit_bytes       # {name: settings}
-        self.loaded: dict[str, object] = {}                  # name -> Model, in least-recently-used order
-        self.checkpoints: dict[str, object] = {}             # name -> the prefix-cache manager
-        self.mx_limit_set = False
-
-    def cost(self, name: str, spec, settings: dict) -> dict:
-        """What loading this model would add: weights, the store's arenas, the KV at this model's
-        context size and cache width. All of it config-derived -- nothing has to load to answer."""
-        arenas = sum(stream.caches(spec, settings).values())
-        dtype = spec.kv_dtype(settings.get("kv_bits"))
-        kv = spec.kv_bytes_per_token(dtype, dtype) * int(settings.get("ctx_size", 0)) \
-            + spec.kv_state_bytes()
-        return {"weights": spec.resident_bytes, "arenas": arenas, "kv": kv,
-                "total": spec.resident_bytes + arenas + kv}
-
-    def used(self) -> int:
-        """What mlx holds now -- weights, arenas and the caches of everything loaded."""
-        return mx.get_active_memory() + mx.get_cache_memory()
-
-    def free(self):
-        """What the limit still has room for, in bytes, counted the way the limit is counted;
-        None when there is no limit."""
-        return self.limit - self.used() if self.limit else None
-
-    def acquire(self, name: str) -> object:
-        """The loaded model, loading it if needed -- and evicting for it if it fits but the room
-        is taken. Raises ValueError with the breakdown when it cannot fit at all."""
-        settings = self.models[name]
-        if name in self.loaded:
-            self.loaded[name]._lru = time.monotonic()
-            events.emit("load", name=name, cost=None, free=self.free(), already=True)
-            return self.loaded[name]
-        spec = inspect_model(settings["model_path"])
-        if not spec.supported:
-            raise ValueError(f"{name} is not supported: " + "; ".join(spec.gaps))
-        cost, used = self.cost(name, spec, settings), self.used()
-        if not self.limit:
-            room = float("inf")
-        else:
-            if not self.mx_limit_set:
-                mx.set_memory_limit(self.limit)               # before anything allocates
-                self.mx_limit_set = True
-            room = self.limit - used
-        if cost["total"] > (self.limit or float("inf")):
-            breakdown = " + ".join(f"{k} {human_bytes(v)}" for k, v in cost.items()
-                                   if k != "total")
-            raise ValueError(f"{name} cannot fit: {breakdown} = {human_bytes(cost['total'])} "
-                             f"against a {human_bytes(self.limit)} limit -- nothing was evicted")
-        self.evict_for(cost["total"], room, name)
-        model = load(spec, settings)
-        events.emit("load", name=name, cost=cost, free=self.free())
-        model._lru = time.monotonic()
-        self.loaded[name] = model
-        self.checkpoints[name] = checkpoints.manager_for(settings, model, name)
-        return model
-
-    def evict(self, name: str, for_: str) -> None:
-        """Drop a model: its checkpoints go first, then the references, then mlx's arenas."""
-        before = self.used()
-        self.loaded.pop(name, None)
-        manager = self.checkpoints.pop(name, None)
-        if manager is not None:
-            manager.clear()
-        gc_collect()
-        mx.clear_cache()
-        freed = before - self.used()
-        events.emit("evict", name=name, for_=for_, freed=freed, free=self.free())
-
-    def evict_for(self, need: int, room: int, keep: str) -> None:
-        while room < need:
-            victims = sorted((n for n in self.loaded if n != keep), key=lambda n: self.loaded[n]._lru)
-            if not victims:
-                break
-            self.evict(victims[0], keep)
-            room = (self.limit or float("inf")) - self.used()
-
-    def settings_for(self, name: str) -> dict:
-        return self.models[name]
-
-
-def gc_collect() -> None:
-    import gc
-    gc.collect()
 
 
 def normalize(messages: list) -> list:
@@ -387,13 +297,10 @@ def log(request, name: str, metrics: dict, calls: list, answer: str = "") -> Non
     """One event per request: who, what it cost, what came back, what the cache served. The CLI
     shows the raw answer and the previous turn's history only under FLOW_DEBUG."""
     if answer:
-        messages = request.messages if isinstance(request, ChatRequest) else request.get("messages", [])
         events.emit("debug", topic="answer", data=answer)
         events.emit("debug", topic="history", data=[
-            (m.role if hasattr(m, "role") else m.get("role"),
-             sorted(k for k, v in (m if isinstance(m, dict)
-                                  else m.model_dump()).items() if k != "role" and v))
-            for m in messages])
+            (m.role, sorted(k for k, v in m.model_dump().items() if k != "role" and v))
+            for m in request.messages])
     events.emit("request", name=name, prompt_tokens=metrics["prompt_tokens"],
                 cached=metrics.get("cached_tokens", 0), tokens=metrics["tokens"],
                 rate=metrics["decode_tokens_per_second"], calls=len(calls),

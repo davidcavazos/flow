@@ -19,7 +19,7 @@ architecture's table -- a format supplies the table, not the rule.
 from mlx.utils import tree_flatten
 from mlx_kquant.codec_geometry import CODEC_GEOMETRY
 
-from . import experts, plan, store
+from . import config, experts, plan, store
 
 
 def kinds(spec, table: dict) -> dict:
@@ -49,7 +49,8 @@ def minimum(spec, settings: dict) -> dict:
                                  kind)
         capacity = {g: (len(gspec["items"]), gspec["per_item"]) for g, gspec in groups.items()}
         p = store.plan(capacity, {g: 0 for g in groups},
-                       store.floor_slots(spec.top_k(), int(settings.get("min_slots", 16))),
+                       store.floor_slots(spec.top_k(),
+                                         int(settings.get("min_slots", config.DEFAULTS["min_slots"]))),
                        row_items=[g for g in groups if groups[g]["row_item"]])
         out[kind] = sum(slots * per for slots, per in p.values())
     return out
@@ -77,6 +78,17 @@ def caches(spec, settings: dict) -> dict:
     resident, because the resident set already counts it."""
     budgets_, streaming_ = budgets(spec, settings), streaming(spec, settings)
     return {kind: budgets_[kind] for kind in streaming_.values()}
+
+
+def cost(spec, settings: dict) -> dict:
+    """What loading this model would add: weights, the store's arenas, the KV at this model's
+    context size and cache width. All of it config-derived -- nothing has to load to answer."""
+    arenas = sum(caches(spec, settings).values())
+    dtype = spec.kv_dtype(settings.get("kv_bits"))
+    kv = spec.kv_bytes_per_token(dtype, dtype) * int(settings.get("ctx_size", 0)) \
+        + spec.kv_state_bytes()
+    return {"weights": spec.resident_bytes, "arenas": arenas, "kv": kv,
+            "total": spec.resident_bytes + arenas + kv}
 
 
 def stats(store) -> dict:
@@ -115,12 +127,7 @@ def ngram(model, spec, names: list, budget: int, settings: dict, leaves) -> obje
     through mlx-kquant's kernels. The tree keeps the table split into shards so a lookup touches only
     the shards its indices fall in, so each leaf is told where its slice of the rows starts before the
     store is built."""
-    groups = store.groups_of(spec, names, "ngram")
-    engine = store.Store(groups, {g: budget for g in groups}, spec.top_k(),
-                         min_slots=int(settings.get("min_slots", 16)),
-                         threads=int(settings.get("threads", 8)),
-                         nocache=bool(settings.get("store_nocache")),
-                         coalesce=bool(settings.get("coalesce_reads")))
+    engine = store.build(spec, names, "ngram", budget, settings)
     leaves.install(model, shards_for(model, spec, names), engine)
     engine.wire()
     return engine

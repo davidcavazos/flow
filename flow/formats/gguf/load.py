@@ -39,11 +39,15 @@ def load(spec, options: dict | None = None) -> Model:
         codecs |= c
 
     # the name map, from the spec -- and the model's own sanitize for the last hop, so the loader and
-    # the leaf swaps cannot disagree about where a tensor lands
+    # the leaf swaps cannot disagree about where a tensor lands. The MTP block is left out: the
+    # drafter maps it into its own tree (flow.mtp), and the main tree has no modules for it.
+    mtp_names = set(spec.mtp.get("names", ()))
     weights, per_tensor, perms = ops.weights_of(
-        {ref.name: (ref.target, ref.ops) for ref in spec.tensors.values()}, arrays, codecs,
+        {ref.name: (ref.target, ref.ops) for ref in spec.tensors.values()
+         if ref.name not in mtp_names}, arrays, codecs,
         getattr(models.get(spec.arch), "FUSED", {}), skip,
-        {ref.name: ref.slices for ref in spec.tensors.values() if ref.slices})
+        {ref.name: ref.slices for ref in spec.tensors.values()
+         if ref.slices and ref.name not in mtp_names})
     if hasattr(model, "sanitize"):
         weights = model.sanitize(weights)
         rename = {p: next(iter(model.sanitize({p: mx.zeros(1)})), p)
@@ -71,11 +75,7 @@ def load(spec, options: dict | None = None) -> Model:
     # strict=False lets a checkpoint carry tensors the model has no module for, so it cannot also be
     # the thing that hides a name that matched nothing
     flat = dict(tree_flatten(model.parameters()))
-    # the MTP block lands in the drafter's tree, not this one -- it is not a miss
-    mtp_layers = {f"model.layers.{spec.config['num_hidden_layers']}.", "mtp."}
-    missed = [k for k, v in weights.items()
-              if k not in flat and v.shape != (1,)
-              and not any(k.startswith(p) for p in mtp_layers)]
+    missed = [k for k, v in weights.items() if k not in flat and v.shape != (1,)]
     if missed:
         events.emit("warn", name=spec.path.stem,
                     message=f"{len(missed)} weights matched no module",

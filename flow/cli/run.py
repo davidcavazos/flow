@@ -13,7 +13,6 @@ from flow.util import (GRAY, RESET, human_bytes, human_seconds, memline, tick)
 
 from . import render
 
-WIDTH = 12
 
 def print_metrics(line: str):
     print(f"{GRAY}{line}{RESET}", file=sys.stderr)
@@ -24,8 +23,6 @@ def add(sub, name):
     p.add_argument("model", help="a path, or an alias from ~/.flow/config.toml")
     p.add_argument("prompt", nargs="?", default="Tell me a short story")
     config.add_flags(p)
-    p.add_argument("--temp", dest="temperature", type=float, default=None,
-                   help="sampling temperature (0 = greedy)")   # the old name still works
     p.add_argument("--json", action="store_true", help="the metrics as JSON, on stderr")
     return p
 
@@ -81,18 +78,15 @@ def fits(spec, settings: dict) -> bool:
     """The whole resident set against the limit mlx is running under -- decided before a single byte
     is asked for, and reported either way."""
     from flow import stream
-    caches = stream.caches(spec, settings)
-    dtype = spec.kv_dtype(settings.get("kv_bits"))
-    kv = spec.kv_bytes_per_token(dtype, dtype) * int(settings.get("ctx_size", 0)) \
-        + spec.kv_state_bytes()
-    model_bytes = spec.resident_bytes + sum(caches.values()) + kv
+    model_bytes = stream.cost(spec, settings)["total"]
     limit_bytes = settings.get("memory_limit_gb") * 1e9
     print_metrics(f"model: {human_bytes(model_bytes)}")
     print_metrics(f"- resident   {human_bytes(spec.resident_bytes)}")
-    for name, cache_bytes in caches.items():
+    for kind, cache_bytes in stream.caches(spec, settings).items():
         if cache_bytes > 0:
-            print_metrics(f"- {name:10} {human_bytes(cache_bytes)}")
+            print_metrics(f"- {kind:10} {human_bytes(cache_bytes)}")
     max_context = spec.max_context()
+    dtype = spec.kv_dtype(settings.get("kv_bits"))
     kv_bytes = spec.kv_bytes_per_token(dtype, dtype)
     print_metrics(f"kv: {human_bytes(kv_bytes)} per token at {dtype}/{dtype}")
     print_metrics(f"- max context: {max_context} at {human_bytes(max_context * kv_bytes)}")

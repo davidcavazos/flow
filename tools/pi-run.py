@@ -10,9 +10,9 @@ Arguments before the first flag are the model and the prompts; every flag is pas
 ``flow serve`` except ``--cancel``, which is this script's own. Pi runs with ``--no-session``, so
 nothing is written to disk.
 
-    tools/pi-run.py qwen3.5-0.8b "What is this?" "And what does it stream?"
-    tools/pi-run.py qwen3.8-flash-next --memory-limit-gb 16 --port 8001
-    tools/pi-run.py qwen3.5-4b --cancel 3     # hang up on the request 3 seconds in
+    tools/pi-run.py my-model "What is this?" "And what does it stream?"
+    tools/pi-run.py my-model --memory-limit-gb 16 --port 8001
+    tools/pi-run.py my-model --cancel 3       # hang up on the request 3 seconds in
 """
 
 import json
