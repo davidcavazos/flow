@@ -79,6 +79,9 @@ class ModelSpec:
                 "experts_per_token": num("num_experts_per_tok", "num_experts_per_token") or 0,
                 "ctx": num("max_position_embeddings", "context_length", "model_max_length")}
 
+    def max_context(self) -> int:
+        return self.summary().get('ctx')
+
     # the KV cache combos worth quoting: f16 and the quantizations that are common, as (K, V)
     KV_COMBOS = (("f32", "f32"), ("f16", "f16"), ("q8", "q8"), ("q8", "q4"), ("q4", "q4"))
     # mlx's quantized KV widths, by bits -- anything else stays at the cache's own width

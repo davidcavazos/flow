@@ -7,9 +7,14 @@ so a pipe gets the answer and nothing else.
 import sys
 
 from flow import config, generate
+from flow.inspect import inspect
+from flow.load import Unsupported, load
 from flow.util import (GRAY, RESET, human_bytes, human_seconds, memline, tick)
 
 WIDTH = 12
+
+def print_metrics(line: str):
+    print(f"{GRAY}{line}{RESET}", file=sys.stderr)
 
 
 def add(sub, name):
@@ -26,33 +31,31 @@ def add(sub, name):
 def run(args) -> int:
     settings = settings_for(args)
     try:
-        from flow.inspect import inspect
         spec = inspect(args.model)
     except FileNotFoundError as e:
-        print(e, file=sys.stderr)
+        print(f"error: {e}", file=sys.stderr)
         return 1
     tick("inspect")
     if not spec.supported:
-        print("not supported:", file=sys.stderr)
+        print("error: not supported:", file=sys.stderr)
         for gap in spec.gaps:
-            print(f"  - {gap}", file=sys.stderr)
+            print(f"- {gap}", file=sys.stderr)
         return 1
     if not fits(spec, settings):
+        print("error: model does not fit", file=sys.stderr)
         return 1
-    from flow.load import Unsupported, load
     try:
         model = load(spec, settings)
     except Unsupported as e:
         print(e, file=sys.stderr)
         return 1
     tick("load")
-    print(memline(f" | limit {human_bytes(limit_bytes(settings))}"
-                  if settings.get("memory_limit_gb") else ""), file=sys.stderr)
+    print_metrics(memline())
     answer, metrics = generate.generate(model, args.prompt, settings,
                                         on_token=lambda t, last: print(t, end="", flush=True))
-    if metrics["stopped"]:
-        print("\nstopped", file=sys.stderr)      # Ctrl-C: the run stopped, the metrics still count
     print(flush=True)
+    if metrics["stopped"]:
+        print_metrics("\nstopped")
     tick("generate")
     report(metrics, settings, json=args.json)
     return 130 if metrics["stopped"] else 0
@@ -73,18 +76,29 @@ def fits(spec, settings: dict) -> bool:
     """The whole resident set against the limit mlx is running under -- decided before a single byte
     is asked for, and reported either way."""
     from flow import stream
-    caches = sum(stream.caches(spec, settings).values())
+    caches = stream.caches(spec, settings)
     dtype = spec.kv_dtype(settings.get("kv_bits"))
     kv = spec.kv_bytes_per_token(dtype, dtype) * int(settings.get("ctx_size", 0)) \
         + spec.kv_state_bytes()
-    total = spec.resident_bytes + caches + kv
-    line = (f"budget   {human_bytes(spec.resident_bytes)} resident + {human_bytes(caches)} caches "
-            f"+ {human_bytes(kv)} kv ({spec.kv_layers()} per-token layers x "
-            f"{settings.get('ctx_size')}, "
-            f"{dtype}) = {human_bytes(total)} against a {human_bytes(limit_bytes(settings))} limit")
-    fits_ = not settings.get("memory_limit_gb") or total <= limit_bytes(settings)
-    print(f"{line} -> {'fits' if fits_ else 'OVER'}", file=sys.stderr)
-    return fits_
+    model_bytes = spec.resident_bytes + sum(caches.values()) + kv
+    limit_bytes = settings.get("memory_limit_gb") * 1e9
+    print_metrics(f"model: {human_bytes(model_bytes)}")
+    print_metrics(f"- resident   {human_bytes(spec.resident_bytes)}")
+    for name, cache_bytes in caches.items():
+        if cache_bytes > 0:
+            print_metrics(f"- {name:10} {human_bytes(cache_bytes)}")
+    max_context = spec.max_context()
+    kv_bytes = spec.kv_bytes_per_token(dtype, dtype)
+    print_metrics(f"kv: {human_bytes(kv_bytes)} per token at {dtype}/{dtype}")
+    print_metrics(f"- max context: {max_context} at {human_bytes(max_context * kv_bytes)}")
+    ctx_fit_tokens = int((limit_bytes - model_bytes) / kv_bytes / 64) * 64
+    ctx_fit_bytes = ctx_fit_tokens * kv_bytes
+    print_metrics(f"budget: {human_bytes(model_bytes + max(ctx_fit_bytes, 0))} of {human_bytes(limit_bytes)} limit")
+    print_metrics(f"- model  {human_bytes(model_bytes)} minimum")
+    print_metrics(f"- kv     {human_bytes(max(ctx_fit_bytes, 0))} ({max(ctx_fit_tokens, 0)} tokens)")
+    if ctx_fit_bytes <= 0:
+        print_metrics(f"{GRAY}OVER BUDGET: {human_bytes(-ctx_fit_bytes)}")
+    return not settings.get("memory_limit_gb") or model_bytes <= limit_bytes
 
 
 def report(metrics: dict, settings: dict, json: bool = False) -> None:
@@ -92,12 +106,11 @@ def report(metrics: dict, settings: dict, json: bool = False) -> None:
     if json:
         print(_json.dumps(metrics, indent=2), file=sys.stderr)
         return
-    print(memline(f" | limit {human_bytes(limit_bytes(settings))}"
-                  if settings.get("memory_limit_gb") else ""), file=sys.stderr)
-    print(f"prefill: {metrics['prefill_tokens_per_second']:.0f} tok/s | {metrics['prompt_tokens']} "
-          f"tokens in {human_seconds(metrics['prefill_seconds'])}", file=sys.stderr)
-    print(f"decode:  {metrics['decode_tokens_per_second']:.0f} tok/s | {metrics['tokens'] - 1} "
-          f"tokens in {human_seconds(metrics['decode_seconds'])}", file=sys.stderr)
+    print_metrics(memline())
+    print_metrics(f"prefill: {metrics['prefill_tokens_per_second']:.0f} tok/s | {metrics['prompt_tokens']} "
+          f"tokens in {human_seconds(metrics['prefill_seconds'])}")
+    print_metrics(f"decode:  {metrics['decode_tokens_per_second']:.0f} tok/s | {metrics['tokens'] - 1} "
+          f"tokens in {human_seconds(metrics['decode_seconds'])}")
     for kind, store in sorted((metrics.get("stores") or {}).items()):
         calls = store["hits"] + store["misses"]
         extra = ", ".join(f"{v} {k}" for k, v in (("evictions", store["evictions"]),
@@ -106,6 +119,6 @@ def report(metrics: dict, settings: dict, json: bool = False) -> None:
                                                    store["bytes_read"]),
                                                   (f"{human_bytes(store['resident_bytes'])} resident",
                                                    store["resident_bytes"])) if v)
-        print(f"store:   {kind} {store['hits']}/{calls} hits {store['hit_percent']:.1f}%"
-              + (f", {extra}" if extra else ""), file=sys.stderr)
-    print(f"sha256:  {GRAY}{metrics['sha256'][:16]}{RESET}", file=sys.stderr)
+        print_metrics(f"store:   {kind} {store['hits']}/{calls} hits {store['hit_percent']:.1f}%"
+              + (f", {extra}" if extra else ""))
+    print_metrics(f"sha256:  {metrics['sha256'][:16]}")
