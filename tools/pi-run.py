@@ -190,6 +190,13 @@ def clip(text) -> str:
     return text if len(text) <= WIDTH else text[:WIDTH] + "..."
 
 
+def interpreter() -> str:
+    """The project's .venv has flow and its deps; the shebang's python may not."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    venv = os.path.join(root, ".venv", "bin", "python")
+    return venv if os.path.exists(venv) else sys.executable
+
+
 def stop(server) -> None:
     if server.poll() is not None:
         return
@@ -217,7 +224,7 @@ def main(argv: list) -> int:
 
     # the server keeps this script's stdout; pi's output is relayed to stderr
     # the server's stdout and stderr both belong to this script's stdout
-    server = subprocess.Popen([sys.executable, "-u", "-m", "flow.cli", "serve", model,
+    server = subprocess.Popen([interpreter(), "-u", "-m", "flow.cli", "serve", model,
                                *server_args], stderr=subprocess.STDOUT)
     try:
         if not wait_ready(port):
