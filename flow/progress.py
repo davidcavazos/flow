@@ -1,20 +1,20 @@
-"""Progress: the prefill bar, and the decode count as an event.
+"""Progress: the prefill bar, and the decode count as an info line.
 
 Prefill has known bounds -- the prompt -- so it gets a bar; mlx-vlm owns the prefill loop and
 drives its own tqdm, so the bar is that tqdm with flow's format, installed here, and it writes to
-stderr itself. Decode has no bounds, so ``decode()`` just emits the numbers and lets the CLI render
-them.
+stderr itself. Decode has no bounds, so ``decode()`` reports the numbers through the log, at info.
 
 One generation runs at a time, so the run state the bar reads (the context size, what the prefix
 cache already had) is a module global rather than an argument.
 """
 
 import sys
+import time
 
 from tqdm.std import tqdm as _tqdm
 
-from . import events
-from .util import human_seconds, say, tok_s
+from . import log
+from .util import ctx, human_seconds, parts, say, tok_s
 
 # the run the bar belongs to: name, context size, tokens the prefix cache already had
 run = {"name": "", "ctx": 0, "prefix": 0}
@@ -78,6 +78,32 @@ class Bar(_tqdm):
 
 
 def decode(tokens: int, seconds: float, reason: str = "") -> None:
-    """The running total, as an event for the CLI to render."""
-    events.emit("decode", name=run["name"], tokens=tokens, seconds=seconds, reason=reason,
-                used=run["prefix"] + tokens, total=run["ctx"])
+    """The running decode count, as an info line -- gated by the level, like everything else."""
+    if not log.enabled("info"):
+        return
+    rate = (tokens - 1) / seconds if seconds and tokens > 1 else 0
+    fields = parts(f"{tokens} tok", tok_s(rate), human_seconds(seconds),
+                   "ctx " + ctx(run["prefix"] + tokens, run["ctx"]), reason)
+    log.info(log.line("dec", f"{run['name']} -- {fields}"))
+
+
+class Counter:
+    """The running decode count, as ``dec`` events: every ``batch_size`` tokens, and once at the
+    end with the run's finish reason. ``on_text``, if given, sees every chunk first -- the CLI
+    prints it, the server queues it. The engine itself reports nothing; this is the caller's view
+    of the same cadence the old in-engine reporting had."""
+
+    def __init__(self, batch: int, on_text=None):
+        self.batch, self.n, self.start = int(batch or 0), 0, time.perf_counter()
+        self.on_text = on_text
+
+    def feed(self, text: str, last: bool = False) -> None:
+        if self.on_text:
+            self.on_text(text, last)
+        self.n += 1
+        if self.batch and self.n % self.batch == 0:
+            decode(self.n, time.perf_counter() - self.start)
+
+    def finish(self, metrics) -> None:
+        reason = "stopped" if metrics.stopped else metrics.finish_reason or "end"
+        decode(metrics.tokens, metrics.prefill_seconds + metrics.decode_seconds, reason)

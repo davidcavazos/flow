@@ -17,7 +17,7 @@ as many rows as its geometry says.
 from gguf.constants import MODEL_ARCH_NAMES
 from gguf.tensor_mapping import get_tensor_name_map
 
-from flow.model import Slice
+from flow.spec import Slice
 
 from . import models
 

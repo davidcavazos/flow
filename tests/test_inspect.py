@@ -6,7 +6,7 @@ import pytest
 
 from flow.cli import main
 from flow.inspect import inspect
-from flow.model import TensorRef
+from flow.spec import TensorRef
 
 GGUF = Path(__file__).parent / "models" / "Tiny-LLM-IQ4_XS.gguf"
 MLX = Path(__file__).parent / "models" / "Tiny-LLM-mlx"

@@ -3,17 +3,17 @@ mlx-vlm -- the module it would build and the tokenizer it would use. Nothing is 
 
 from mlx_vlm.utils import get_model_and_args
 
-from .config import resolve
 from .formats import plugin_for
-from .model import ModelSpec
-from . import stream
+from .settings import model_path
+from .spec import ModelSpec
+from .runtime import stream
 
 # what mlx-vlm raises when it cannot name a module for a config
 ERRORS = (ValueError, KeyError, ImportError, NotImplementedError, TypeError, AttributeError)
 
 
 def inspect(model) -> ModelSpec:
-    path = resolve(model)
+    path = model_path(model)
     plugin = plugin_for(path)
     spec = plugin.inspect(path)
     sizes(spec)

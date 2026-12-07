@@ -15,8 +15,8 @@ drafter checkpoint or a native checkpoint with MTP tensors.
 
 import mlx_vlm
 
-from . import config
-from .model import ModelSpec
+from flow.settings import Settings
+from flow.spec import ModelSpec
 
 KIND = "mtp"
 
@@ -71,7 +71,7 @@ def from_file(path: str):
 
 def mode(settings: dict) -> str:
     """The ``--mtp`` setting: off, auto, on, or a path."""
-    return str(settings.get("mtp") or config.DEFAULTS["mtp"]).strip().lower()
+    return str(settings.get("mtp") or Settings().mtp).strip().lower()
 
 
 def load(spec: ModelSpec, settings: dict, arrays=None, codecs=None):
@@ -88,6 +88,6 @@ def load(spec: ModelSpec, settings: dict, arrays=None, codecs=None):
             raise ValueError(f"{spec.path}: no MTP block in the file, or mlx-vlm has no drafter "
                              f"for {spec.model_type!r}")
         return None
-    from .formats import PLUGINS
+    from flow.formats import PLUGINS
 
     return PLUGINS[spec.format].mtp.load(spec, settings, arrays, codecs)

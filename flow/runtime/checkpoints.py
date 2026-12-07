@@ -21,8 +21,10 @@ from pathlib import Path
 from mlx_vlm import apc, apc_coordinator as coordinator
 from mlx_vlm.models import cache as mcache
 
-from . import config, events, progress
-from .formats.gguf import models as archs
+from flow import log, progress
+from flow.settings import Settings
+from flow.util import brief, human_bytes, indented
+from flow.formats.gguf import models as archs
 
 
 class Cancelled(Exception):
@@ -81,13 +83,13 @@ def install_lookups() -> None:
         took = time.perf_counter() - start
         name = getattr(self.manager, "flow_name", "?")
         if not hit:
-            events.emit("cache", name=name, hit=False, tokens=0, seconds=took)
+            log.debug(log.line("cache", f"{name} -- miss, {brief(took)}"))
             return hit
         found = max(getattr(self.manager, "flow_found", ()) or (), key=lambda f: f[1],
                     default=None)
         source, path = (found[0], found[3]) if found else ("memory", "")
-        events.emit("cache", name=name, hit=True, tokens=hit["prefix_len"], seconds=took,
-                    source=source, path=path)
+        text = f"{name} -- hit {hit['prefix_len']} tok, {brief(took)}, {source}"
+        log.debug(log.line("cache", text + (f"\n{indented(path)}" if path else "")))
         return hit
 
     coordinator.APCCoordinator.lookup = timed
@@ -199,15 +201,15 @@ def namespace(settings: dict, model) -> str:
 def manager_for(settings: dict, model, name: str = "") -> object:
     """The manager for one loaded model, or None when checkpoints are off -- including for an
     architecture whose file says the prefix cache cannot serve it."""
-    entries = int(settings.get("checkpoints", config.DEFAULTS["checkpoints"]) or 0)
+    entries = int(settings.get("checkpoints", Settings().checkpoints) or 0)
     if entries <= 0:
         return None
     arch = archs.get(model.spec.arch)
     if arch is not None and not getattr(arch, "CHECKPOINTS", True):
-        events.emit("chk", name=name, arch=model.spec.arch)
+        log.warning(log.line("chk", f"{name} -- off, {model.spec.arch} cannot use checkpoints"))
         return None
     install_hooks()
-    interval = int(settings.get("batch_size", config.DEFAULTS["batch_size"]) or 0)
+    interval = int(settings.get("batch_size", Settings().batch_size) or 0)
     disk_gb = float(settings.get("checkpoints_disk_gb", 0) or 0)
     shared = bool(settings.get("checkpoints_system_prompt", False))
     manager = apc.from_env(model_namespace=namespace(settings, model), overrides={
@@ -223,7 +225,7 @@ def manager_for(settings: dict, model, name: str = "") -> object:
     apc.self_check_model_apc(model.model, kv_bits=settings.get("kv_bits"), log=False)
     manager.exact_cache_min_tokens = 1        # flow decides which boundaries are worth storing
     manager.flow_keep = set()                 # the boundaries of the request now running
-    manager.flow_cancel = None                # and its cancel flag (see flow.serve)
+    manager.flow_cancel = None                # and its cancel flag (see flow.server.app)
     record(manager, name)
     if disk_gb or shared:                   # the filter decides what the tier is allowed to keep
         manager.disk = DiskFilter(manager.disk, manager)
@@ -269,12 +271,13 @@ def report(name: str, manager) -> None:
         for cache_hash, tokens in manager.disk.pending[:count]:
             path = Path(getattr(manager.disk, "_exact_index", {}).get(cache_hash) or "")
             size = path.stat().st_size if path.is_file() else 0
-            events.emit("disk", name=name, tokens=tokens, size=size, path=str(path))
+            log.debug(log.line("disk", f"{name} -- {tokens} tok, {human_bytes(size)}"
+                                       f"\n{indented(str(path))}"))
         del manager.disk.pending[:count]
 
     def on_failure(count: int) -> None:
         manager._record_disk_write_failures(count)
-        events.emit("disk", name=name, failed=count)
+        log.debug(log.line("disk", f"{name} -- write failed ({count})"))
 
     manager.disk.set_write_callbacks(on_write, on_failure)
 
@@ -295,7 +298,7 @@ def boundaries(tok, prompt: str, settings: dict) -> list:
     """Token positions to checkpoint: the end of every message but the newest. The ids decide --
     one close marker per message, in order -- because the boundary has to be a position in the
     stream the model is fed, and re-encoding a prefix of the text does not always give one."""
-    if int(settings.get("checkpoints", config.DEFAULTS["checkpoints"]) or 0) <= 0:
+    if int(settings.get("checkpoints", Settings().checkpoints) or 0) <= 0:
         return []
     ids = list(tok.encode(prompt, add_special_tokens=False))
     marker, newline = tok.get_vocab().get(CLOSE, tok.eos_token_id), newline_id(tok)

@@ -41,7 +41,7 @@ The path can be a model alias from the config's `[models]` table; without a conf
 and `flow serve` are the ones that compare them against a machine.
 
 ```txt
-        path  ~/models/my-model.gguf
+        path  path/to/my-model.gguf
        files  my-model.gguf
       format  gguf
 architecture  qwen35moe
@@ -110,32 +110,71 @@ cache lines above. One generation runs at a time.
 flow serve                                    # ~/.flow/config.toml
 flow serve ~/.flow/config.toml --port 8000
 flow serve my-model --memory-limit-gb 8
-pi -p --no-session --model flow/my-model "What is this project about?"
+curl http://127.0.0.1:8000/v1/chat/completions -d '{"model": "my-model",
+  "messages": [{"role": "user", "content": "What is this project about?"}]}'
 ```
+
+### Logging
+
+The engine reports through one mechanism, gated by a level: `none`, `error`, `warning`, `info`
+(default), `debug`. Printing never affects what a run computes. Set it in `~/.flow/config.toml`
+(`logging_level = "debug"`) or per call (`--logging-level debug`); the command line beats the config.
+
+- `info` — what is happening: loads, requests, the decode count, the prefill bar
+- `debug` — the detail: prefix-cache hits, checkpoint writes, the raw messages and answers
 
 ## Layout
 
+The pipeline is five plain functions, and the tree follows it:
+
 ```txt
-flow/cli/          the commands — argparse and printing
+flow/__init__.py   the public API: install, inspect, Settings, ModelSpec, ModelPlan, Model, Metrics
+flow/spec.py       ModelSpec — the format-agnostic IR; pure queries, JSON, the human report
+flow/plan.py       ModelPlan — the budget clamps, the ledger, fits, the pre-made args
+flow/engine.py     Model.load / generate / chat, Metrics — the sanctioned side effects
+flow/settings.py   Settings, the resolution chain, the config file, the CLI flag table
 flow/inspect.py    the dispatch: path -> ModelSpec, then the mlx-vlm check
-flow/load.py       the same dispatch, for a spec that passed it
-flow/model.py      ModelSpec — the contract; everything past here is format-agnostic
-flow/config.py     ~/.flow/config.toml
-flow/serve.py      the server: the OpenAI endpoint, the load-on-demand policy, the ledger
+flow/formats/      one package per format (gguf/, mlx/): fills a ModelSpec, nothing else
+flow/runtime/      private to the load path: store, experts, leaves, mtp, checkpoints, ops, tree
+flow/server/       the OpenAI endpoint — app.py (the App and its routes, the side effects) over
+                   chat/parse/tools/thinking/wire (pure transformations) + manager (load, evict)
+                   + mlx.py (the one place mlx-vlm's server surface is touched)
+flow/cli/          the commands — argparse, the progress bar, the log level
+flow/log.py        the engine's one side effect: level-gated reporting (none/error/warning/info/debug)
 flow/tokenizer.py  format-agnostic tokenizer interface
-flow/util.py       bytes, seconds, host memory
-flow/stream.py     the budgets: what can live on SSD, what the caller allowed each kind to keep
-flow/store.py      the byte-budgeted LRU: one arena per group, read off the file by byte range
-flow/ops.py        the layout ops: the architecture's tables, the interpreter, the pass that runs them
-flow/leaves.py     the leaf swaps, keyed on module path, over the store's arenas
-flow/experts.py    thin mlx-vlm wrappers: its partition, its patch, its report
-flow/formats/      one package per format (gguf/, mlx/)
+flow/util.py       bytes, seconds, host memory, the log line's formatting helpers
 ```
+
+The layering rules: formats never load; `spec`/`plan`/`engine` never import a format; `runtime/` is
+private to the load path; `cli/` and `server/` are the only layers that print or serve, and both
+consume `Model` and `Metrics` and nothing below. In `server/`, `app.py` holds the side effects and
+the routes; the logic is the pure modules it calls, each doing one focused job.
+
+Reporting is one mechanism: `flow/log.py`. The engine, the runtime and the server report through
+its four level functions; how much is shown is `logging_level` (`~/.flow/config.toml` or
+`--logging-level`), default `info`. Printing never affects what a run computes.
 
 The rule that keeps it small: **everything architecture-specific for a format lives in
 `flow/formats/<format>/models/<arch>.py`**, one file each, filling a small protocol (a config builder,
 a fix, a name table, ops, a module name). An architecture with no file is the normal case — it runs on
 the generic path.
 
-`flow run` and `flow serve` consume the same ModelSpec unchanged: the config, the name map, the byte
-ranges, the tokenizer and the size plan are exactly what a loader needs.
+`flow run` and `flow serve` are the same pipeline: inspect, plan, load, generate. The server adds
+the OpenAI wire, the load-on-demand policy and the LRU ledger; the CLI adds the rendering.
+
+## The public API
+
+```python
+import flow
+
+spec = flow.inspect(model_path)          # what the model is, from its file alone
+plan = spec.plan(settings)               # what it would cost, whether it fits, the args
+model = plan.load()                      # raises PlanError when it does not fit
+answer, metrics = model.generate(prompt, on_token=lambda t, last: print(t, end=""))
+reply, metrics = model.chat(messages)    # template render + generate
+```
+
+`Settings` resolves request > `[models.NAME]` > `[flow]` top-level > model metadata > flow defaults.
+`ModelSpec`, `ModelPlan`, `Settings` and `Metrics` are dataclasses with `to_dict`/`from_dict` (JSON)
+and `__str__` (the human report the CLI prints). `flow.install()` runs on import — idempotent and
+order-independent; `FLOW_NO_INSTALL=1` opts out.

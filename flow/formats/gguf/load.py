@@ -2,7 +2,7 @@
 
 Everything that is not about the file lives in the generic layer: the tree comes from :mod:`flow.tree`,
 the name map's ops run through :func:`flow.ops.weights_of`, the leaf swaps are :mod:`flow.leaves`' and
-the streaming is :mod:`flow.stream`'s. What is left here is the two things only a GGUF can answer --
+the streaming is :mod:`flow.runtime.stream`'s. What is left here is the two things only a GGUF can answer --
 where the arrays and their codecs come from, and which leaf classes a ggml codec needs.
 
 The path, in order: mlx-kquant's loader for the resident set (zero-copy mmap views plus the codecs),
@@ -19,8 +19,10 @@ import mlx_kquant as kq
 from mlx.utils import tree_flatten
 from mlx_kquant.nn import install_kquant_modules
 
-from flow import events, leaves, mtp, ops, stream, tree
-from flow.model import Model
+from flow import log
+from flow.runtime import leaves, mtp, ops, stream, tree
+from flow.util import human_bytes
+from flow.engine import Model
 from flow.tokenizer import Processor
 
 from . import models
@@ -70,18 +72,18 @@ def load(spec, options: dict | None = None) -> Model:
     loaded = mtp.load(spec, options, arrays, codecs)
     if loaded:
         drafter, drafter_kind, drafter_keep = loaded
-        events.emit("mtp", name=spec.path.stem, drafter=drafter_kind,
-                    bytes=spec.mtp.get("bytes", 0))
+        log.info(log.line("mtp", f"{spec.path.stem} -- {drafter_kind} drafter, "
+                                 f"{human_bytes(spec.mtp.get('bytes', 0))}"))
     # strict=False lets a checkpoint carry tensors the model has no module for, so it cannot also be
     # the thing that hides a name that matched nothing
     flat = dict(tree_flatten(model.parameters()))
     missed = [k for k, v in weights.items() if k not in flat and v.shape != (1,)]
     if missed:
-        events.emit("warn", name=spec.path.stem,
-                    message=f"{len(missed)} weights matched no module",
-                    detail=", ".join(sorted(missed)[:4]))
-    events.emit("loaded", tensors=len(weights), kquant=n_kq, permuted=n_perm,
-                streamed=sorted(stores))
+        log.warning(log.line("warn", f"{spec.path.stem} -- {len(missed)} weights matched no "
+                                     f"module ({', '.join(sorted(missed)[:4])})"))
+    which = f"streaming {', '.join(sorted(stores))}" if stores else "nothing streamed"
+    log.info(log.line("loaded", f"{len(weights)} tensors, {n_kq} kquant modules "
+                                f"({n_perm} permuted), {which}"))
     # the weights are graph nodes on the loader's views, so the dicts that hold those views outlive
     # the loader: dropped here, the views die and the modules read the file's raw bytes instead
     return Model(spec=spec, model=model, tokenizer=Processor(spec.tokenizer), stores=stores,

@@ -1,0 +1,113 @@
+"""What is loaded, what it costs, and what has to go to make room.
+
+The memory limit is the hard number for all loaded models together: a model that cannot fit under
+it is refused before anything moves, and one that fits but finds no room evicts least-recently-used
+until it does. No HTTP here -- ``flow.server.app`` and ``flow serve --plan`` both use this.
+"""
+
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import mlx.core as mx
+
+from flow import log
+from flow.engine import Model
+from flow.inspect import inspect
+from flow.runtime import checkpoints
+from flow.settings import Settings
+from flow.spec import ModelSpec
+from flow.util import human_bytes
+
+
+def hsize(n) -> str:
+    """A byte count, or ``n/a`` when there is no limit to count against."""
+    return human_bytes(n) if n is not None else "n/a"
+
+
+@dataclass
+class Entry:
+    """One servable model: a name, where it lives, and the settings it runs under."""
+
+    name: str
+    path: Path
+    settings: Settings
+
+
+def gc_collect() -> None:
+    import gc
+    gc.collect()
+
+
+class Manager:
+    """What is loaded, what it costs, and what has to go to make room."""
+
+    def __init__(self, entries: dict, limit_bytes):
+        self.entries, self.limit = entries, limit_bytes   # {name: Entry}
+        self.loaded: dict = {}                            # name -> Model, touched for LRU order
+        self.checkpoints: dict = {}                       # name -> the prefix-cache manager
+        self._specs: dict = {}                            # path -> ModelSpec, inspected once
+        self.mx_limit_set = False
+
+    def spec_of(self, entry: Entry) -> ModelSpec:
+        """The model's spec, inspected once per path -- ``inspect`` is a header walk, but there is
+        no reason to walk it per request."""
+        key = str(entry.path)
+        if key not in self._specs:
+            self._specs[key] = inspect(entry.path)
+        return self._specs[key]
+
+    def used(self) -> int:
+        """What mlx holds now -- weights, arenas and the caches of everything loaded."""
+        return mx.get_active_memory() + mx.get_cache_memory()
+
+    def free(self):
+        """What the limit still has room for, in bytes, counted the way the limit is counted;
+        None when there is no limit."""
+        return self.limit - self.used() if self.limit else None
+
+    def acquire(self, name: str) -> Model:
+        """The loaded model, loading it if needed -- and evicting for it if it fits but the room
+        is taken. Raises ValueError with the breakdown when it cannot fit at all."""
+        entry = self.entries[name]
+        if name in self.loaded:
+            self.loaded[name]._lru = time.monotonic()
+            log.info(log.line("load", f"{name} -- already loaded, free {hsize(self.free())}"))
+            return self.loaded[name]
+        plan = self.spec_of(entry).plan(entry.settings)
+        if not plan.fits:
+            raise ValueError(plan.reason)
+        if self.limit and not self.mx_limit_set:
+            mx.set_memory_limit(self.limit)               # before anything allocates
+            self.mx_limit_set = True
+        room = self.limit - self.used() if self.limit else float("inf")
+        self.evict_for(plan.cost["total"], room, name)
+        model = plan.load()
+        breakdown = " + ".join(f"{k} {hsize(plan.cost[k])}" for k in ("weights", "arenas", "kv"))
+        log.info(log.line("load", f"{name} -- {hsize(plan.cost['total'])} ({breakdown}), "
+                                  f"free {hsize(self.free())}"))
+        model._lru = time.monotonic()
+        self.loaded[name] = model
+        self.checkpoints[name] = checkpoints.manager_for(entry.settings.to_dict(), model, name)
+        return model
+
+    def evict(self, name: str, for_: str) -> None:
+        """Drop a model: its checkpoints go first, then the references, then mlx's arenas."""
+        before = self.used()
+        self.loaded.pop(name, None)
+        manager = self.checkpoints.pop(name, None)
+        if manager is not None:
+            manager.clear()
+        gc_collect()
+        mx.clear_cache()
+        freed = before - self.used()
+        log.info(log.line("evict", f"{name} for {for_} -- freed {hsize(freed)}, "
+                                   f"free {hsize(self.free())}"))
+
+    def evict_for(self, need: int, room: float, keep: str) -> None:
+        while room < need:
+            victims = sorted((n for n in self.loaded if n != keep), key=lambda n: self.loaded[n]._lru)
+            if not victims:
+                break
+            self.evict(victims[0], keep)
+            room = (self.limit or float("inf")) - self.used()

@@ -68,7 +68,7 @@ REORDER = {".attn_gate.weight": (0, 128, 0), ".ssm_alpha.weight": (0, 1, 0),
 
 # MTP: llama.cpp stores the nextn block as blk.{n}.* -- the draft layer's own weights under the
 # main table's names -- plus blk.{n}.nextn.* for its fusion and head. The drafter's parameters are
-# the main tree's with the layer index zeroed. qwen3.5's MTP head is a single fused fc over
+# the main tree's with the layer index zeroed. The MTP head is a single fused fc over
 # [enorm(e); hnorm(h)] and a final norm before the shared head (llama.cpp qwen35.cpp); no
 # hyper-connections, so no hc_head. The drafter's RMSNorms are plain (mlx.nn), as is the main
 # model's, and the file's norms are already the effective weight -- no op, unlike qwen4exp's

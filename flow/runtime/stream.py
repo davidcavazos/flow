@@ -19,7 +19,8 @@ architecture's table -- a format supplies the table, not the rule.
 from mlx.utils import tree_flatten
 from mlx_kquant.codec_geometry import CODEC_GEOMETRY
 
-from . import config, experts, plan, store
+from flow.settings import Settings
+from . import experts, partition, store
 
 
 def kinds(spec, table: dict) -> dict:
@@ -50,7 +51,7 @@ def minimum(spec, settings: dict) -> dict:
         capacity = {g: (len(gspec["items"]), gspec["per_item"]) for g, gspec in groups.items()}
         p = store.plan(capacity, {g: 0 for g in groups},
                        store.floor_slots(spec.top_k(),
-                                         int(settings.get("min_slots", config.DEFAULTS["min_slots"]))),
+                                         int(settings.get("min_slots", Settings().min_slots))),
                        row_items=[g for g in groups if groups[g]["row_item"]])
         out[kind] = sum(slots * per for slots, per in p.values())
     return out
@@ -138,7 +139,7 @@ def shards_for(model, spec, names: list) -> dict:
     where its slice starts and the store keeps the whole tensor's byte ranges. The shards are found
     by shape -- ``<container>.shards.<j>.weight``, :mod:`flow.plan`'s rule -- because the file's
     name for the table is not the tree's path to it."""
-    containers = plan.shards([p for p, _ in tree_flatten(model.leaf_modules())])
+    containers = partition.shards([p for p, _ in tree_flatten(model.leaf_modules())])
     assert containers, "the n-gram table streams, but the tree has no sharded embedding for it"
     params = dict(tree_flatten(model.parameters()))
     out: dict = {}

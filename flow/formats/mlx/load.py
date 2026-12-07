@@ -9,8 +9,8 @@ the ordinary case and goes through mlx-vlm whole.
 import mlx.core as mx
 import mlx_vlm
 
-from flow import mtp, stream, tree
-from flow.model import Model
+from flow.runtime import mtp, stream, tree
+from flow.engine import Model
 from flow.tokenizer import Processor
 
 

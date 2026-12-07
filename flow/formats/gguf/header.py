@@ -13,7 +13,7 @@ from pathlib import Path
 from gguf.constants import GGMLQuantizationType
 from mlx_kquant.codec_geometry import CODEC_GEOMETRY
 
-from flow.dtypes import ELEMENT_BYTES, bytes_per_row
+from flow.runtime.dtypes import ELEMENT_BYTES, bytes_per_row
 
 # ggml type id -> dtype name for the types that are plain arrays
 NATIVE = {0: "float32", 1: "float16", 30: "bfloat16",

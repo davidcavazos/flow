@@ -8,8 +8,8 @@ because the resident set already counts it.
 
 from pathlib import Path
 
-from flow import stream
-from flow.model import ModelSpec, TensorRef
+from flow.runtime import stream
+from flow.spec import ModelSpec, TensorRef
 
 CONFIG = {"num_hidden_layers": 2, "num_experts": 256, "num_experts_per_tok": 8}
 EXPERTS = TensorRef(name="blk.0.ffn_gate_exps.weight", file="x", offset=4096,

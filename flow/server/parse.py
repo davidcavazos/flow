@@ -1,0 +1,112 @@
+"""The answer side, as transformations: the model's markup in, OpenAI structure out.
+
+Two forms of the same job. :func:`parse` is the whole answer at once (the non-streaming path);
+:class:`StreamParser` is it one chunk at a time, holding the splitter and call-parser state between
+chunks (the streaming path). Both are pure of side effects -- a failed call parse comes back as
+data (:attr:`StreamFinish.warning`), for the caller to log, not as an event from in here.
+
+The splitter and the streaming state machines are mlx-vlm's (via :mod:`flow.server.mlx`); the
+thinking split is flow's (:mod:`flow.server.thinking`); the bare-call rewrite and the parser
+routing are :mod:`flow.server.tools`.
+"""
+
+from dataclasses import dataclass, field
+from typing import Optional
+
+from .mlx import (ChatMessage, ToolCallDeltaState, ToolCallStreamState, finish_content_streams,
+                  make_response_stream_state, process_tool_calls, prompt_has_open_thinking,
+                  strip_protocol_markers)
+from .thinking import split_thinking
+from .tools import for_parser, parser_for, wrap
+from .wire import delta
+
+
+def parse(text: str, tokenizer, tools, prompt: str, settings: dict) -> tuple:
+    """``(reasoning, content, calls)`` -- what the model meant, stated the way OpenAI states it.
+
+    The splitter takes the reasoning (its own field), the parser takes the calls (as data), and what
+    is left is the answer. A generation prompt that already opened the thinking block is the normal
+    case, so the split is told where the answer starts.
+    """
+    module = parser_for(tokenizer)
+    text = wrap(text, module, tools)      # bare calls take the wrapped form
+    start, end = settings.get("thinking_start_token"), settings.get("thinking_end_token")
+    opened = prompt_has_open_thinking(prompt, settings.get("enable_thinking"), start, end)
+    reasoning, content = split_thinking(text, start, end, opened, processor=tokenizer)
+    if module is None:
+        return reasoning, content, []
+    result = process_tool_calls(text, module, tools)
+    if result.calls:
+        # the parser's remaining text is the answer -- and a model can put the call inside the
+        # thinking block, so the reasoning is split from what is left too
+        reasoning, content = split_thinking(result.remaining_text or "", start, end, opened,
+                                            processor=tokenizer)
+        content = strip_protocol_markers(content, module) or None
+    return reasoning, content, result.calls
+
+
+@dataclass
+class StreamFinish:
+    """What the end of a stream owes the client: any leftover reasoning/content, the final tool
+    calls, the finish reason -- and a warning if the final call parse failed (the calls already
+    streamed stand; the caller logs it)."""
+
+    tail: Optional[ChatMessage] = None
+    calls: list = field(default_factory=list)
+    all_calls: list = field(default_factory=list)
+    reason: str = "stop"
+    warning: str = ""
+
+
+class StreamParser:
+    """Feeds generated text through the thinking splitter and the tool-call parser, and emits the
+    OpenAI deltas. Streaming is stateful by nature; the state is the point of this class, and its
+    job is narrow: :meth:`feed` for the next delta, :meth:`finish` for the tail."""
+
+    def __init__(self, tokenizer, tools, prompt: str, kwargs: dict):
+        self.module = parser_for(tokenizer)
+        self.tools = tools
+        start, end = kwargs.get("thinking_start_token"), kwargs.get("thinking_end_token")
+        self.opened = prompt_has_open_thinking(prompt, kwargs.get("enable_thinking"), start, end)
+        # the call parser sees the whole answer, markup and all: a small model can put the call
+        # inside the thinking block, and the final parse would find it there too
+        self.thinking = make_response_stream_state(tokenizer, self.opened, start, end)
+        self.calls = ToolCallDeltaState(self.module, tools) if self.module else None
+        self.rewriter = for_parser(self.module, tools)
+        markers = ((self.module.tool_call_start, self.module.tool_call_end)
+                   if self.module else (None, None))
+        self.visible = ToolCallStreamState(*markers)         # strips call spans from the answer
+        self.think_visible = ToolCallStreamState(*markers)   # and from the reasoning
+
+    def feed(self, text: str, last: bool = False) -> Optional[ChatMessage]:
+        """One chunk -> the delta it produces, or None when nothing visible changed."""
+        if self.rewriter is not None:
+            text = self.rewriter.feed(text, last=last)
+        piece = self.thinking.feed(text, last=last)
+        fragments = self.calls.feed(text) if self.calls else []
+        message = delta(content=self.visible.feed(piece.content, last=last),
+                        reasoning=self.think_visible.feed(piece.reasoning, last=last),
+                        tool_calls=fragments or None)
+        return message if message.model_dump(exclude_none=True, exclude={"role"}) else None
+
+    def finish(self, answer: str) -> StreamFinish:
+        """The end of the stream: flush the state, then final-parse the whole answer the same
+        wrapped form the stream saw."""
+        reasoning, content = finish_content_streams(self.thinking, self.visible)
+        tail = self.think_visible.feed(reasoning or "", last=True)
+        tail_message = None
+        if reasoning or content or tail:
+            tail_message = delta(content=content, reasoning=(reasoning or "") + (tail or "") or None)
+
+        parsed = (process_tool_calls(wrap(answer, self.module, self.tools), self.module, self.tools)
+                  if self.module else None)
+        calls_out = parsed.calls if parsed else []
+        reason = "tool_calls" if calls_out else "stop"
+        calls, warning = [], ""
+        if calls_out:
+            try:                # the calls already streamed are not repeated
+                calls = self.calls.finish(calls_out) if self.calls else calls_out
+            except ValueError as e:
+                warning = str(e)
+        return StreamFinish(tail=tail_message, calls=calls, all_calls=calls_out,
+                            reason=reason, warning=warning)

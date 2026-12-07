@@ -11,8 +11,8 @@ import mlx.core as mx
 import mlx_kquant as kq
 from mlx_kquant.nn import install_kquant_modules
 
-from flow import leaves, mtp, ops
-from flow.model import Slice
+from flow.runtime import leaves, mtp, ops
+from flow.spec import Slice
 
 from . import models
 
@@ -55,8 +55,8 @@ def fill(drafter, spec, arrays, codecs) -> tuple:
     assert not perms, "the MTP block carries no packed-axis reorder"
 
     # the fused input projection (llama.cpp: mm(eh_proj, [enorm(e); hnorm(h)])) -- small, so
-    # dequantize and cut along the input into the drafter's Linear(s): two for qwen4exp's
-    # hyper-connection head (fc_embedding | fc_hidden), one for qwen3.5's single fc
+    # dequantize and cut along the input into the drafter's Linear(s): two for the
+    # hyper-connection head (fc_embedding | fc_hidden), one for the single-fc architecture
     for name, targets in ((prefix + k, v) for k, v in mtp_split.items()):
         wire = arrays.get(name)
         if wire is None or codecs.get(name) is None:

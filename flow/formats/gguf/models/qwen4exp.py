@@ -165,7 +165,7 @@ MTP_SPLIT = {"nextn.eh_proj.weight": ("fc_embedding.weight", "fc_hidden.weight")
 # the reverse of FUSED: the production checkpoint stacks two tensors into one, so the file has fewer
 # names than the tree has landings. Each slice is the tensor it was stacked from, so it lands -- and
 # takes that name's ops, the gated-delta reorders included -- under it. The order inside a stack is
-# the names' own, and matches the mlx-community Qwen4-35B-A3B checkpoint row for row.
+# the names' own, and matches the reference checkpoint row for row.
 SPLIT = {".attn_qkv_gate.weight": [".attn_qkv.weight", ".attn_gate.weight"],
          ".ssm_beta_alpha.weight": [".ssm_beta.weight", ".ssm_alpha.weight"],
          ".hc_attn_down_inject.weight": [".hc_attn_down.weight", ".hc_attn_inject.weight"],

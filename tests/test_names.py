@@ -4,7 +4,7 @@ two. The corpus has no architecture that does either, so these are built from th
 import mlx.core as mx
 import pytest
 
-from flow import ops
+from flow.runtime import ops
 from flow.formats.gguf import names
 from flow.formats.gguf.models import qwen4exp
 

@@ -22,7 +22,7 @@ from mlx_kquant.codec_geometry import CODEC_GEOMETRY
 from mlx_vlm import moe_offload
 from mlx_vlm.models.switch_layers import OffloadedSwitchGLU
 
-from . import plan as streaming_plan
+from . import partition as streaming_plan
 
 
 class Switch(OffloadedSwitchGLU):

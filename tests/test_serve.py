@@ -3,7 +3,9 @@ it decides about memory. The markers are built with chr() so this file stays pri
 
 from types import SimpleNamespace
 
-from flow import checkpoints, serve
+from flow.engine import Metrics
+from flow.runtime import checkpoints
+from flow.server import chat, parse, tools, wire
 from flow.formats.gguf import models as archs
 from mlx_vlm.server.responses_state import (
     ThinkingStreamState, ToolCallStreamState, finish_content_streams,
@@ -35,7 +37,7 @@ def test_the_answer_is_split_into_its_parts():
     text = ("The user wants the file read.\n"
             + OPEN + "\nwhat to do next\n" + CLOSE + "\n\n"
             + CALL_OPEN + "\n" + CALL + "\n" + CALL_CLOSE + "\n")
-    thinking, content, calls = serve.parse(text, Tok(), TOOLS, "", {})
+    thinking, content, calls = parse.parse(text, Tok(), TOOLS, "", {})
     assert thinking == "what to do next"
     assert content == "The user wants the file read."
     assert calls[0]["function"] == {"name": "read_file", "arguments": '{"path": "README.md"}'}
@@ -44,20 +46,20 @@ def test_the_answer_is_split_into_its_parts():
 
 def test_a_generation_prompt_that_opened_the_block_keeps_the_reasoning_split():
     text = "thinking about it\n" + CLOSE + "\nthe answer"
-    thinking, content, calls = serve.parse(text, Tok(), TOOLS, "the prompt " + OPEN, {})
+    thinking, content, calls = parse.parse(text, Tok(), TOOLS, "the prompt " + OPEN, {})
     assert thinking == "thinking about it"
     assert content == "the answer"
     assert calls == []
 
 
 def test_an_answer_without_a_call_is_not_a_call():
-    assert serve.parse("just an answer", Tok(), TOOLS, "", {}) == (None, "just an answer", [])
+    assert parse.parse("just an answer", Tok(), TOOLS, "", {}) == (None, "just an answer", [])
 
 
 def test_pi_instructions_become_the_leading_system_message():
     messages = [{"role": "developer", "content": "x"}, {"role": "user", "content": "y"},
                 {"role": "assistant", "content": "z"}]
-    assert [m["role"] for m in serve.normalize(messages)] == ["system", "user", "assistant"]
+    assert [m["role"] for m in chat.normalize(messages)] == ["system", "user", "assistant"]
 
 
 def test_the_template_gets_the_fields_it_wants():
@@ -67,7 +69,7 @@ def test_the_template_gets_the_fields_it_wants():
                                  "function": {"name": "bash",
                                               "arguments": '{"command": "ls"}'}}]},
                 {"role": "assistant", "content": "two files"}]
-    out = serve.normalize(messages)
+    out = chat.normalize(messages)
     assert out[2]["tool_calls"] == []            # an assistant turn with no call still gets the field
     call = out[1]["tool_calls"][0]
     assert call["id"] == "c1" and call["function"]["arguments"] == {"command": "ls"}
@@ -77,10 +79,10 @@ def test_a_streamed_answer_carries_structure_not_markup():
     # the same three states the stream route feeds token by token
     text = ("The user wants the file read.\n" + OPEN + "\nwhat to do next\n" + CLOSE + "\n\n"
             + CALL_OPEN + "\n" + CALL + "\n" + CALL_CLOSE + "\n")
-    answer = serve.parse(text, Tok(), TOOLS, "", {})
+    answer = parse.parse(text, Tok(), TOOLS, "", {})
     thinking, visible = (make_response_stream_state(Tok(), False, None, None),
                          ThinkingStreamState(False, None, None))
-    module = serve.parser_for(Tok())
+    module = tools.parser_for(Tok())
     calls = ToolCallDeltaState(module, TOOLS)
     kept = ToolCallStreamState(module.tool_call_start, module.tool_call_end)
 
@@ -102,9 +104,35 @@ def test_a_streamed_answer_carries_structure_not_markup():
     assert "".join(c["function"]["arguments"] for c in tool_calls) == '{"path": "README.md"}'
 
 
+def test_the_stream_parser_wires_the_same_structure():
+    # the same answer through StreamParser: the deltas it emits and the finish it returns are what
+    # the stream route sends -- reasoning and content split, the call reached the client, and the
+    # finish carries the full parse (the streamed call is not repeated in the remainder)
+    text = ("The user wants the file read.\n" + OPEN + "\nwhat to do next\n" + CLOSE + "\n\n"
+            + CALL_OPEN + "\n" + CALL + "\n" + CALL_CLOSE + "\n")
+    parser = parse.StreamParser(Tok(), TOOLS, "", {})
+    contents, reasonings, streamed = [], [], []
+    for token in text.split(" "):
+        message = parser.feed(token + " ", last=False)
+        if message is None:
+            continue
+        contents.append(message.content)
+        reasonings.append(message.reasoning_content)
+        streamed += message.tool_calls or []
+    finish = parser.finish(text)
+
+    flat = lambda parts: " ".join(" ".join(p for p in parts if p).split())
+    assert flat(reasonings) == "what to do next"
+    assert flat(contents) == "The user wants the file read."
+    assert [c["function"]["name"] for c in finish.all_calls] == ["read_file"]
+    assert "".join(c["function"]["arguments"] for c in finish.all_calls) == '{"path": "README.md"}'
+    assert "read_file" in [c["function"]["name"] for c in streamed]   # it reached the client
+    assert finish.reason == "tool_calls" and finish.warning == ""
+
+
 def test_usage_is_the_openai_shape():
-    metrics = {"prompt_tokens": 300, "tokens": 2, "cached_tokens": 256}
-    assert serve.usage(metrics).model_dump() == {
+    metrics = Metrics(prompt_tokens=300, tokens=2, cached_tokens=256)
+    assert wire.usage(metrics).model_dump() == {
         "prompt_tokens": 300, "completion_tokens": 2, "total_tokens": 302,
         "prompt_tokens_details": {"cached_tokens": 256}}
 

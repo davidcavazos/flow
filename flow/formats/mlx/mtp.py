@@ -5,7 +5,7 @@ the file quantizes them, so the splitter does the whole job -- selection, rename
 the build -- and flow adds nothing to it.
 """
 
-from flow import mtp
+from flow.runtime import mtp
 
 
 def load(spec, settings, arrays=None, codecs=None):

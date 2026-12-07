@@ -47,7 +47,7 @@ import mlx_kquant as kq
 from mlx_kquant.codec_geometry import CODEC_GEOMETRY
 from mlx_vlm.moe_offload import PEREXPERT_RE, STACKED_FUSED_RE, STACKED_RE
 
-from . import config
+from flow.settings import Settings
 from .dtypes import ELEMENT_BYTES, bytes_per_row
 
 # macOS's own cache knobs, the fcntl commands from <sys/fcntl.h>
@@ -116,7 +116,7 @@ def groups_of(spec, names, kind: str) -> dict:
     that names a single item joins the group its own name spells. ``row_item`` marks the groups whose
     item is one row, the only ones that can run uncached.
 
-    ``spec`` is the canonical :class:`flow.model.ModelSpec`, so this is the whole of what the store
+    ``spec`` is the canonical :class:`flow.spec.ModelSpec`, so this is the whole of what the store
     needs from either format: every item is a byte range and nothing is copied or repacked."""
     out: dict = {}
     for name in names:
@@ -185,11 +185,11 @@ def floor_slots(top_k: int, min_slots: int = 16) -> int:
 
 def build(spec, names: list, kind: str, budget: int, settings: dict) -> "Store":
     """One store, one budget: the groups the spec's byte ranges make, at the budget the caller gave
-    this kind. The clamp already happened (in :mod:`flow.stream`), so what it says is what it gets."""
+    this kind. The clamp already happened (in :mod:`flow.runtime.stream`), so what it says is what it gets."""
     groups = groups_of(spec, names, kind)
     return Store(groups, {g: budget for g in groups}, spec.top_k(),
-                 min_slots=int(settings.get("min_slots", config.DEFAULTS["min_slots"])),
-                 threads=int(settings.get("threads", config.DEFAULTS["threads"])),
+                 min_slots=int(settings.get("min_slots", Settings().min_slots)),
+                 threads=int(settings.get("threads", Settings().threads)),
                  nocache=bool(settings.get("store_nocache")),
                  coalesce=bool(settings.get("coalesce_reads")))
 

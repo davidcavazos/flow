@@ -4,9 +4,6 @@ import json
 import sys
 
 from flow.inspect import inspect
-from flow.util import human_bytes
-
-WIDTH = 12
 
 
 def add(sub, name):
@@ -25,69 +22,5 @@ def run(args) -> int:
     if args.json:
         print(json.dumps(spec.to_dict(), indent=2, default=str))
     else:
-        print_report(spec)
+        print(spec)
     return 0 if spec.supported else 1
-
-
-def line(label: str, value) -> None:
-    print(f"{label:>{WIDTH}}  {value}")
-
-
-def minimum_memory(spec) -> None:
-    """Per kind: the floor a budget is clamped up to -- the least a run can ask for and still route a
-    call -- and the size of the streamable set, which is what a cache costs once the run's budget
-    covers it. A budget between the two costs what it says."""
-    if not spec.stream_kinds:
-        return
-    from flow import config, stream
-    sizes, floors = stream.sizes(spec), stream.minimum(spec, config.DEFAULTS)
-    line("caches", " + ".join(f"{k} {human_bytes(floors[k])} floor to {human_bytes(sizes[k])}"
-                              for k in sorted(sizes)))
-    line("min memory", f"{human_bytes(spec.resident_bytes + sum(floors.values()))} -- resident "
-         f"{human_bytes(spec.resident_bytes)} + the floors")
-
-
-def kv_lines(spec) -> None:
-    """What the cache costs, from the config: per token at each dtype pair worth quoting, the
-    constant the hybrid layers hold, and the whole context at the model's own length. The per-token
-    number counts the per-token layers only -- a gated-delta-net layer's state is the constant."""
-    if not spec.kv_layers():
-        return
-    heads, head = spec.kv_shape()
-    line("kv/token", " | ".join(f"{k}/{v} {human_bytes(spec.kv_bytes_per_token(k, v))}"
-                                for k, v in spec.KV_COMBOS)
-         + f" -- {spec.kv_layers()} per-token layers, {heads} kv heads x {head}")
-    state = spec.kv_state_bytes()
-    if state:
-        line("kv state", f"{human_bytes(state)} f32 -- the hybrid layers, not per token")
-    ctx = spec.summary()["ctx"]
-    if ctx:
-        line(f"kv @ {ctx}", " | ".join(
-            f"{k}/{v} {human_bytes(spec.kv_bytes_per_token(k, v) * ctx + state)}"
-            for k, v in spec.KV_COMBOS))
-
-
-def print_report(spec) -> None:
-    s, tok = spec.summary(), spec.tokenizer
-    line("path", spec.path)
-    line("files", ", ".join(p.name for p in spec.files))
-    line("format", spec.format)
-    line("architecture", spec.arch or "-")
-    line("mlx-vlm", f"mlx_vlm.models.{spec.model_type}" if spec.model_type else "-")
-    line("model", f"{s['layers']} layers, hidden {s['hidden']}, vocab {s['vocab']}, "
-                  f"{s['experts']} experts x {s['experts_per_token']}/token, ctx {s['ctx']}")
-    line("tokenizer", f"{tok.type}, vocab {tok.vocab_size}, chat template "
-         f"{'yes' if tok.chat_template else 'no'}" if tok else "-")
-    line("tensors", f"{len(spec.tensors)}: " + ", ".join(
-        f"{c} x{n}" for c, n in spec.codec_histogram().items()))
-    line("on disk", f"{human_bytes(spec.on_disk_bytes)} -- resident "
-                    f"{human_bytes(spec.resident_bytes)}, streamable "
-                    f"{human_bytes(spec.streamable_bytes)}")
-    kv_lines(spec)
-    minimum_memory(spec)
-    for note in spec.notes:
-        label, _, value = note.partition(": ")
-        line(label, value)
-    line("supported", "yes" if spec.supported else "NO")
-    for gap in spec.gaps:
-        print(f"{'':>{WIDTH}}  - {gap}")

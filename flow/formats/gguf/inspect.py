@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
-from flow import stream
-from flow.model import ModelSpec, TensorRef
+from flow.runtime import stream
+from flow.spec import ModelSpec, TensorRef
 from flow.tokenizer import build_gguf
 from . import config, header, models, names
 

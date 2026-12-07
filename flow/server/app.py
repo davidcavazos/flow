@@ -1,0 +1,242 @@
+"""The server: an OpenAI-compatible endpoint over the same inspect -> plan -> load -> generate
+path as ``flow run``.
+
+This module is the :class:`App` and its routes -- where the side effects live: the worker thread,
+the events, the SSE stream. The logic is in the modules it calls, each doing one focused job the
+App just orchestrates:
+
+- :mod:`flow.server.chat`    -- request messages and knobs -> prompt and generate kwargs (pure)
+- :mod:`flow.server.parse`   -- the model's markup -> OpenAI structure (pure; ``StreamParser``)
+- :mod:`flow.server.wire`    -- data -> OpenAI schemas and SSE events (pure)
+- :mod:`flow.server.manager` -- what is loaded, what it costs, LRU eviction
+- :mod:`flow.server.mlx`     -- the one place mlx-vlm's server-internal surface is touched
+
+Models load on demand and are dropped least-recently-used when a new one needs the room; the memory
+limit is the hard number for all loaded models together. One generation runs at a time (mlx has one
+device), on a single worker thread, so models never run side by side.
+"""
+
+import asyncio
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+
+import mlx.core as mx
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from flow import log, progress
+from flow.runtime import checkpoints
+from flow.tokenizer import count
+from flow.util import indented, parts
+
+from . import chat, parse, tools, wire
+from .manager import Manager, gc_collect
+from .mlx import ChatChoice, ChatRequest, ChatResponse, ModelInfo, ModelsResponse
+
+WORKERS = ThreadPoolExecutor(max_workers=1)      # one at a time, and never in the event loop
+
+
+class App:
+    def __init__(self, models: dict, limit_bytes):
+        self.m = Manager(models, limit_bytes)
+        self.api = FastAPI()
+
+        @self.api.get("/v1/models")
+        def models_route():
+            return ModelsResponse(object="list", data=[
+                ModelInfo(id=n, object="model", created=0, loaded=n in self.m.loaded)
+                for n in self.m.entries]).model_dump()
+
+        @self.api.post("/v1/chat/completions")
+        async def completions(request: ChatRequest):
+            name = request.model
+            if name not in self.m.entries:
+                return wire.error(404, f"unknown model {name!r}; this server serves "
+                                       + ", ".join(self.m.entries))
+            try:
+                model = await asyncio.get_event_loop().run_in_executor(WORKERS,
+                                                                       self.m.acquire, name)
+            except (ValueError, FileNotFoundError) as e:
+                return wire.error(400, str(e))
+            settings = self.m.entries[name].settings
+            request_id = f"flow-{int(time.time() * 1000)}"
+            log.debug(log.line("debug", f"messages -- "
+                        f"{[m.model_dump() for m in request.messages]}"))
+            if not request.stream:
+                return await self.one(request_id, name, model, settings, request)
+            return StreamingResponse(self.stream(request_id, name, model, settings, request),
+                                     media_type="text/event-stream")
+
+    # -- the request's view of the model ------------------------------------------
+
+    def tokenizer_of(self, request):
+        return self.m.loaded[request.model].tokenizer
+
+    def checkpoints_of(self, request, settings, prompt, cancel=None) -> dict:
+        """This request's view of the model's prefix cache: the turn boundaries it builds on -- the
+        only ones the disk tier keeps, the rest stay in memory -- and its cancel flag."""
+        manager = self.m.checkpoints.get(request.model)
+        if manager is None:
+            return {}
+        values = settings.to_dict()
+        bounds = checkpoints.boundaries(self.tokenizer_of(request), prompt, values)
+        run = checkpoints.Run(manager)      # this request's view: its boundaries and its cancel
+        run.flow_keep, run.flow_disk, run.flow_cancel = set(bounds), checkpoints.disk_set(
+            bounds, values), cancel
+        return {"apc_manager": run}
+
+    def notice(self, request, name: str, prompt: str) -> None:
+        """One line when a request lands: which model, and how many tokens it brings."""
+        log.info(log.line("req", f"{name} -- {count(self.tokenizer_of(request), prompt)} tok in"))
+
+    def debug(self, request, name: str, prompt: str, kwargs: dict) -> None:
+        """What actually reaches generate -- shown at debug level."""
+        manager = kwargs.get("apc_manager")
+        bounds = sorted(getattr(manager, "flow_keep", ()) or ()) if manager else []
+        log.debug(log.line("debug", "generate -- " + str({
+            "prompt_chars": len(prompt), "tools": len(request.tools or []),
+            "parser": tools.infer_tool_parser(self.tokenizer_of(request).chat_template) or "-",
+            "checkpoints": "on" if manager else "off", "bounds": bounds,
+            "knobs": {k: v for k, v in sorted(kwargs.items()) if k != "apc_manager"}})))
+
+    # -- the two response paths ----------------------------------------------------
+
+    async def one(self, request_id, name, model, settings, request):
+        """The non-streaming path: one answer, parsed into structure, in one response."""
+        prompt = chat.prompt_of(self.tokenizer_of(request), request.messages, request.tools,
+                                settings, chat.kwargs_of(request))
+        kwargs = {**chat.gen_kwargs(request),
+                  **self.checkpoints_of(request, settings, prompt)}
+        self.notice(request, name, prompt)
+        self.debug(request, name, prompt, kwargs)
+        try:
+            answer, metrics = await self.run(model, prompt, settings, kwargs, name=name)
+        except Exception as e:
+            return failure(name, e)
+        reasoning, content, calls = parse.parse(answer, model.tokenizer, request.tools, prompt,
+                                                settings.to_dict())
+        log_request(request, name, metrics, calls, answer)
+        message = wire.delta(content=content or None, reasoning=reasoning or None,
+                             tool_calls=calls or None)
+        return JSONResponse(ChatResponse(
+            id=request_id, created=int(time.time()), model=name,
+            choices=[ChatChoice(index=0, message=message,
+                                finish_reason="tool_calls" if calls else "stop")],
+            usage=wire.usage(metrics)).model_dump())
+
+    async def stream(self, request_id, name, model, settings, request):
+        """The streaming path: deltas as they arrive -- the answer, the reasoning and the calls each
+        in their own field, so what a client keeps is structure and not the model's markup.
+
+        A client that hangs up (an aborted request closes the connection) closes this generator --
+        the run is told to stop and says so on its way out."""
+        prompt = chat.prompt_of(self.tokenizer_of(request), request.messages, request.tools,
+                                settings, chat.kwargs_of(request))
+        cancel = threading.Event()          # set when the client hangs up
+        kwargs = {**chat.gen_kwargs(request),
+                  **self.checkpoints_of(request, settings, prompt, cancel.is_set)}
+        self.notice(request, name, prompt)
+        self.debug(request, name, prompt, kwargs)
+        created, parser = int(time.time()), parse.StreamParser(model.tokenizer, request.tools,
+                                                               prompt, kwargs)
+        loop, queue, failed = asyncio.get_running_loop(), asyncio.Queue(), []
+
+        def on_token(text, last):
+            loop.call_soon_threadsafe(queue.put_nowait, (text, last))
+
+        async def drive():
+            try:
+                answer, metrics = await loop.run_in_executor(
+                    WORKERS, self._generate, model, prompt, settings, kwargs, on_token, name,
+                    cancel.is_set)
+            except Exception as e:            # the client gets an error event, not a closed socket
+                report(name, e)
+                failed.append(e)
+                answer, metrics = None, None
+            queue.put_nowait(None)            # the reader stops here
+            return answer, metrics
+
+        chunk = lambda message, finish=None: wire.sse(
+            wire.chunk(request_id, created, name, message, finish))
+        yield chunk(wire.delta())
+        task = asyncio.create_task(drive())
+        try:
+            while (item := await queue.get()) is not None:
+                text, last = item
+                message = parser.feed(text, last=last)
+                if message is not None:
+                    yield chunk(message)
+        except (asyncio.CancelledError, GeneratorExit):
+            cancel.set()        # the run stops at its next token or chunk, and says what it has
+            raise
+
+        answer, metrics = await task
+        if failed:
+            yield wire.error_event(f"generation failed: {failed[0]}")
+            return
+        finish = parser.finish(answer)
+        if finish.warning:
+            log.warning(log.line("warn", f"{name} -- tool call parse failed, "
+                                         f"what was sent stands ({finish.warning})"))
+        if finish.tail is not None:
+            yield chunk(finish.tail)
+        if finish.calls:
+            yield chunk(wire.delta(tool_calls=finish.calls), finish.reason)
+        log_request(request, name, metrics, finish.all_calls, answer)
+        yield chunk(wire.delta(), finish.reason)
+        if request.stream_options and request.stream_options.include_usage:
+            yield wire.sse(wire.usage_chunk(request_id, created, name, metrics))
+        yield wire.DONE
+
+    # -- the run, on the worker thread ---------------------------------------------
+
+    async def run(self, model, prompt, settings, kwargs, on_token=None, name="", cancel=None):
+        return await asyncio.get_event_loop().run_in_executor(
+            WORKERS, self._generate, model, prompt, settings, kwargs, on_token, name, cancel)
+
+    @staticmethod
+    def _generate(model, prompt, settings, kwargs, on_token, name, cancel):
+        """One generation: the bar and the decode count start, the run goes through the model's own
+        generate, and the finish line is reported like the run's."""
+        progress.start(name or model.spec.path.stem, settings.ctx_size, settings.batch_size)
+        counter = progress.Counter(settings.batch_size, on_text=on_token)
+        answer, metrics = model.generate(prompt, on_token=counter.feed, cancel=cancel, **kwargs)
+        counter.finish(metrics)
+        return answer, metrics
+
+
+# -- the side effects: the request line, and giving a failed run's memory back -------------
+
+def log_request(request, name: str, metrics, calls: list, answer: str = "") -> None:
+    """One line per request: who, what it cost, what came back, what the cache served. The raw
+    answer and the previous turn's history are debug detail."""
+    if answer:
+        log.debug(log.line("debug", f"answer -- {answer}"))
+        log.debug(log.line("debug", "history -- " + str([
+            (m.role, sorted(k for k, v in m.model_dump().items() if k != "role" and v))
+            for m in request.messages])))
+    fields = parts(f"{metrics.prompt_tokens} in ({metrics.cached_tokens} cached)",
+                   f"{metrics.tokens} out", f"{metrics.decode_tokens_per_second:.0f} tok/s",
+                   f"{len(calls)} calls", "cancelled" if metrics.cancelled else "")
+    log.info(log.line("done", f"{name} -- {fields}"))
+
+
+def failure(name: str, e: Exception) -> JSONResponse:
+    """A generation that raised: the detail goes to the log, a 5xx to the client."""
+    report(name, e)
+    return wire.error(500, f"generation failed: {e}")
+
+
+def report(name: str, e: Exception) -> None:
+    """Say what raised, on both paths -- a stream has no response left to carry the detail -- and
+    give back the memory the failed run leaves behind."""
+    log.error(log.line("error", f"{name} -- {type(e).__name__}: {e}")
+              + "\n" + indented(traceback.format_exc()))
+    gc_collect()
+    mx.clear_cache()
+
+
+def app_for(models: dict, limit_bytes) -> FastAPI:
+    return App(models, limit_bytes).api

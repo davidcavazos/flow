@@ -1,28 +1,82 @@
-"""Tool calls a model wrote without the parser's wrapper markers.
+"""Tool-call conventions, as pure transformations.
 
-Qwen-family models sometimes omit the wrapper tokens around a call. llama.cpp's parser for the
-format treats the full ``<function=name>`` opener -- the name being a declared tool -- as a
-trigger too, on the reasoning that ``<function`` alone occurs in ordinary content (a C++
-``#include`` for one). Rather than carry a second parser, the text is rewritten into the wrapped
-form before anything looks at it -- the way a compiler inserts a missing semicolon -- so one
-parser and one view of the text serve both shapes.
+Two jobs, both text-in/text-out:
+
+- **routing** -- which parser owns a model's chat template. Adapted from mlx-vlm 0.8.3
+  (``tools/registry.py``: ``_infer_tool_parser``, ``_template_text``); the parser table itself
+  (``SPECS``) stays mlx-vlm's public data, reached through :mod:`flow.server.mlx`.
+- **bare calls** -- Qwen-family models sometimes omit the wrapper markers around a call. Rather
+  than carry a second parser, the text is rewritten into the wrapped form before anything looks at
+  it -- the way a compiler inserts a missing semicolon -- so one parser and one view of the text
+  serve both shapes.
 """
 
 import re
+from typing import Optional
 
+from .mlx import SPECS, load_tool_module
+
+_BY_NAME = {spec.name: spec for spec in SPECS}
+
+# the close marker a bare call ends on
 CLOSE = "</function>"
+
+
+# -- routing --------------------------------------------------------------------
+
+def template_text(chat_template) -> Optional[str]:
+    """The template string tool-call detection reads. A tokenizer may carry several named
+    templates (a dict, or a list of ``{name, template}``); the ``tool_use`` variant is the one
+    rendered when tools are passed, so it is authoritative, then ``default``, then any."""
+    if isinstance(chat_template, str):
+        return chat_template
+    if isinstance(chat_template, list):
+        chat_template = {entry.get("name"): entry.get("template")
+                         for entry in chat_template if isinstance(entry, dict)}
+    if isinstance(chat_template, dict):
+        for key in ("tool_use", "default"):
+            if isinstance(chat_template.get(key), str):
+                return chat_template[key]
+        return next((v for v in chat_template.values() if isinstance(v, str)), None)
+    return None
+
+
+def infer_tool_parser(chat_template, override: Optional[str] = None) -> Optional[str]:
+    """The parser name for this chat template, or None when no format matches. An override is
+    validated against the table and returned as-is."""
+    if override is not None:
+        if override not in _BY_NAME:
+            raise ValueError(f"unknown tool parser override: {override!r}")
+        return override
+    text = template_text(chat_template)
+    if text is None:
+        return None
+    matches = [spec for spec in SPECS if spec.matches(text)]
+    return max(matches, key=lambda spec: spec.priority).name if matches else None
+
+
+def parser_module(name: str):
+    """The parser module mlx-vlm ships for this name."""
+    return load_tool_module(name)
+
+
+def parser_for(tokenizer):
+    """The tool parser for this tokenizer's chat template, or None if it has no format."""
+    name = infer_tool_parser(tokenizer.chat_template)
+    return parser_module(name) if name else None
+
+
+# -- bare calls -----------------------------------------------------------------
+
+def _names(tools):
+    return sorted({(t.get("function") or {}).get("name") or "" for t in tools or []} - {""})
 
 
 def _opener(tools):
     """``<function=name>`` for each declared tool, or None when there are none."""
     names = _names(tools)
-    if not names:
-        return None
-    return re.compile("<function=(?:" + "|".join(re.escape(n) for n in names) + r")>")
-
-
-def _names(tools):
-    return sorted({(t.get("function") or {}).get("name") or "" for t in tools or []} - {""})
+    return None if not names else re.compile(
+        "<function=(?:" + "|".join(re.escape(n) for n in names) + r")>")
 
 
 def for_parser(module, tools):

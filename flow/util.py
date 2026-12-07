@@ -4,6 +4,7 @@ Nothing here knows about models or formats. :func:`resolve_size` is the CLI's tr
 what a human typed (``500M``, ``4G``, ``80%``) into the integer bytes the API takes.
 """
 
+import hashlib
 import os
 import re
 import resource
@@ -20,6 +21,32 @@ UNITS = {"": 1, "B": 1, "K": 1000, "KB": 1000, "M": 1000**2, "MB": 1000**2,
          "Gi": 1024**3, "GiB": 1024**3, "Ti": 1024**4, "TiB": 1024**4}
 _SIZE = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*([KMGT]i?B?|B)?\s*$", re.IGNORECASE)
 _PERCENT = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*%\s*$")
+
+
+def brief(seconds: float) -> str:
+    """A duration's time, in the unit it deserves."""
+    return f"{seconds * 1000:.1f}ms" if seconds < 0.2 else human_seconds(seconds)
+
+
+def ctx(used: int, total: int) -> str:
+    """Context usage as ``pct% (used k/total k)``."""
+    return "-" if not total else f"{100 * used // total}% ({used // 1000}k/{total // 1000}k)"
+
+
+def parts(*fields) -> str:
+    """The fields that carry something, comma-joined -- a log line's tail."""
+    return ", ".join(str(f) for f in fields if f not in (None, "", 0)) or "-"
+
+
+def indented(text: str, width: int = 7) -> str:
+    """Continuation lines, indented under a log line's tag."""
+    return "\n".join(" " * width + line for line in text.splitlines())
+
+
+def sha256(text: str) -> str:
+    """The answer's digest -- the caller's to compute, not the engine's: an agentic loop runs many
+    turns and most never look at it."""
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def human_bytes(n) -> str:

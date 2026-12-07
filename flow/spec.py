@@ -1,15 +1,20 @@
-"""The contract: what a model is, known without loading it.
+"""The model spec: what a model is, known without loading it -- the canonical, format-agnostic
+intermediate representation.
 
-Both format plugins fill the same dataclasses and everything past this point reads only these
+Both format frontends fill the same dataclasses and everything past this point reads only these
 fields. A field belongs here only if it is derivable from the file -- limits, budgets and
-thresholds are the caller's, so they stay out.
+thresholds are the caller's, so they stay out; those live in :mod:`flow.settings` and
+:mod:`flow.plan`.
 
-Architecture-specific knowledge lives in ``flow/formats/<format>/models/<arch>.py``; this module
-only names the result.
+The spec is data: pure queries (sizes, KV arithmetic, summaries) and two surfaces --
+``to_dict``/``from_dict`` for JSON, ``__str__`` for the human report. Architecture-specific
+knowledge lives in ``flow/formats/<format>/models/<arch>.py``; this module only names the result.
 """
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 
 @dataclass
@@ -21,6 +26,14 @@ class Slice:
     target: str                               # its path in the model tree
     ops: tuple = ()                           # the layout ops its own name carries
     rows: int = 0                             # how many rows it takes, from the front of the stack
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "target": self.target, "ops": list(self.ops), "rows": self.rows}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Slice":
+        return cls(name=data["name"], target=data["target"], ops=tuple(data.get("ops", ())),
+                   rows=data.get("rows", 0))
 
 
 @dataclass
@@ -37,6 +50,18 @@ class TensorRef:
     ops: tuple = ()                           # layout ops the loader runs on it, in order
     slices: tuple = ()                        # the tensors stacked inside it, in stack order
 
+    def to_dict(self) -> dict:
+        return {**vars(self), "shape": list(self.shape), "ops": list(self.ops),
+                "slices": [s.to_dict() for s in self.slices]}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TensorRef":
+        data = dict(data)
+        data["shape"] = tuple(data["shape"])
+        data["ops"] = tuple(data.get("ops", ()))
+        data["slices"] = tuple(Slice.from_dict(s) for s in data.get("slices", ()))
+        return cls(**data)
+
 
 @dataclass
 class ModelSpec:
@@ -50,7 +75,7 @@ class ModelSpec:
     metadata: dict = field(default_factory=dict)      # what the file itself states
     config: dict = field(default_factory=dict)        # the HF-style config the file describes
     tensors: dict = field(default_factory=dict)       # name -> TensorRef
-    tokenizer: object = None                  # built by flow.tokenizer, None if it cannot build
+    tokenizer: object = None                  # built by the frontend, None if it cannot build
     on_disk_bytes: int = 0
     resident_bytes: int = 0                   # what has to be in memory to run
     streamable_bytes: int = 0                 # what can live on SSD instead
@@ -60,6 +85,8 @@ class ModelSpec:
     gaps: list = field(default_factory=list)  # what would stop `flow run` today
     notes: list = field(default_factory=list)  # anything flow patched or guessed
     mtp: dict = field(default_factory=dict)   # {"names": [...], "bytes": N} -- the file's MTP block
+
+    # -- pure queries -------------------------------------------------------------
 
     def _cfg(self, key, default=None):
         """A config key, looking through a nested ``text_config`` for the keys a multimodal wrapper
@@ -122,9 +149,9 @@ class ModelSpec:
         return n * (state + conv) * 4
 
     def kv_bytes_per_token(self, k: str = "f16", v: str = "f16") -> int:
-        """What one cached token costs, at a (K, V) dtype pair. Names go through :mod:`flow.ops`:
+        """What one cached token costs, at a (K, V) dtype pair. Names go through the codec table:
         a codec there, an element size here."""
-        from . import ops
+        from .runtime import ops
         heads, head = self.kv_shape()
         row = {"q8": "q8_0", "q4": "q4_0"}    # the short quant names; native ones pass through
         per_layer = heads * (ops.bytes_per_row(row.get(k, k), head)
@@ -135,11 +162,19 @@ class ModelSpec:
         """Experts one call routes -- the floor a cache is clamped up to is two calls' worth."""
         return int(self.summary()["experts_per_token"] or 1)
 
+    def plan(self, settings=None):
+        """The run plan: what loading would cost, whether it fits, and the args to run with.
+        Pure -- nothing is loaded; :meth:`flow.plan.ModelPlan.load` is where that happens."""
+        from .plan import build
+        return build(self, settings)
+
     def codec_histogram(self) -> dict:
         counts: dict[str, int] = {}
         for ref in self.tensors.values():
             counts[ref.dtype] = counts.get(ref.dtype, 0) + 1
         return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    # -- serialization ------------------------------------------------------------
 
     def to_dict(self) -> dict:
         """JSON-safe: the tokenizer is a live object, so it is described, not copied."""
@@ -152,9 +187,7 @@ class ModelSpec:
                 "files": [str(p) for p in self.files], "arch": self.arch,
                 "model_type": self.model_type, "metadata": dict(self.metadata),
                 "config": dict(self.config),
-                "tensors": {name: {**vars(ref), "shape": list(ref.shape),
-                                   "slices": [vars(s) for s in ref.slices]}
-                            for name, ref in self.tensors.items()},
+                "tensors": {name: ref.to_dict() for name, ref in self.tensors.items()},
                 "kv": {f"{k}/{v}": self.kv_bytes_per_token(k, v)
                        for k, v in (("f16", "f16"), ("q8", "q8"), ("q8", "q4"), ("q4", "q4"))},
                 "tokenizer": tok,
@@ -164,17 +197,86 @@ class ModelSpec:
                 "supported": self.supported, "gaps": list(self.gaps), "notes": list(self.notes),
                 "summary": self.summary()}
 
+    @classmethod
+    def from_dict(cls, data: dict) -> "ModelSpec":
+        """The inverse of :meth:`to_dict`. The tokenizer is described, not carried -- a spec read
+        back from JSON has none, and :meth:`flow.engine.Model.load` says so."""
+        data = dict(data)
+        data["path"] = Path(data["path"])
+        data["files"] = [Path(p) for p in data.get("files", [])]
+        data["tensors"] = {name: TensorRef.from_dict(t)
+                           for name, t in data.get("tensors", {}).items()}
+        data.pop("kv", None)
+        data.pop("tokenizer", None)
+        data.pop("summary", None)
+        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
 
-@dataclass
-class Model:
-    """A loaded model, ready to run: the tree, its weights, the tokenizer, and the stores behind the
-    tensors that live on SSD -- ``{kind: store}``, empty when everything is resident."""
+    # -- the human report -----------------------------------------------------------
 
-    spec: ModelSpec
-    model: object = None
-    tokenizer: object = None
-    stores: dict = field(default_factory=dict)
-    keep: object = None                  # what the weights' views look at: the loader's dicts
-    drafter: object = None               # the MTP drafter, when --mtp resolved to one
-    drafter_kind: str = "mtp"
-    drafter_keep: object = None          # what the drafter's weights look at
+    def __str__(self) -> str:
+        """What ``flow inspect`` prints: the file's facts, the KV arithmetic, the cache floors,
+        and the support verdict. Widths and labels are the CLI's contract -- tests read them."""
+        from .runtime import stream
+        from .settings import Settings
+        from .util import human_bytes
+
+        width = 12
+        line = lambda label, value: f"{label:>{width}}  {value}"
+        s, tok = self.summary(), self.tokenizer
+        out = [line("path", self.path),
+               line("files", ", ".join(p.name for p in self.files)),
+               line("format", self.format),
+               line("architecture", self.arch or "-"),
+               line("mlx-vlm", f"mlx_vlm.models.{self.model_type}" if self.model_type else "-"),
+               line("model", f"{s['layers']} layers, hidden {s['hidden']}, vocab {s['vocab']}, "
+                             f"{s['experts']} experts x {s['experts_per_token']}/token, "
+                             f"ctx {s['ctx']}"),
+               line("tokenizer", f"{tok.type}, vocab {tok.vocab_size}, chat template "
+                    f"{'yes' if tok.chat_template else 'no'}" if tok else "-"),
+               line("tensors", f"{len(self.tensors)}: " + ", ".join(
+                   f"{c} x{n}" for c, n in self.codec_histogram().items())),
+               line("on disk", f"{human_bytes(self.on_disk_bytes)} -- resident "
+                               f"{human_bytes(self.resident_bytes)}, streamable "
+                               f"{human_bytes(self.streamable_bytes)}")]
+        out += self._kv_lines(line, human_bytes)
+        out += self._cache_lines(line, human_bytes, stream, Settings())
+        out += [line(*note.partition(": ")[::2]) if ": " in note else line(note, "")
+                for note in self.notes]
+        out.append(line("supported", "yes" if self.supported else "NO"))
+        out += [f"{'':>{width}}  - {gap}" for gap in self.gaps]
+        return "\n".join(out)
+
+    def _kv_lines(self, line, human_bytes) -> list:
+        """What the cache costs, from the config: per token at each dtype pair worth quoting, the
+        constant the hybrid layers hold, and the whole context at the model's own length. The
+        per-token number counts the per-token layers only -- a hybrid layer's state is the
+        constant, not per token."""
+        if not self.kv_layers():
+            return []
+        heads, head = self.kv_shape()
+        out = [line("kv/token", " | ".join(
+            f"{k}/{v} {human_bytes(self.kv_bytes_per_token(k, v))}" for k, v in self.KV_COMBOS)
+            + f" -- {self.kv_layers()} per-token layers, {heads} kv heads x {head}")]
+        state = self.kv_state_bytes()
+        if state:
+            out.append(line("kv state", f"{human_bytes(state)} f32 -- the hybrid layers, "
+                                        "not per token"))
+        ctx = self.summary()["ctx"]
+        if ctx:
+            out.append(line(f"kv @ {ctx}", " | ".join(
+                f"{k}/{v} {human_bytes(self.kv_bytes_per_token(k, v) * ctx + state)}"
+                for k, v in self.KV_COMBOS)))
+        return out
+
+    def _cache_lines(self, line, human_bytes, stream, settings) -> list:
+        """Per kind: the floor a budget is clamped up to -- the least a run can ask for and still
+        route a call -- and the size of the streamable set, which is what a cache costs once the
+        budget covers it."""
+        if not self.stream_kinds:
+            return []
+        sizes, floors = stream.sizes(self), stream.minimum(self, settings.to_dict())
+        return [line("caches", " + ".join(f"{k} {human_bytes(floors[k])} floor to "
+                                          f"{human_bytes(sizes[k])}" for k in sorted(sizes))),
+                line("min memory", f"{human_bytes(self.resident_bytes + sum(floors.values()))}"
+                                   f" -- resident {human_bytes(self.resident_bytes)} "
+                                   f"+ the floors")]

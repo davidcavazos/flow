@@ -6,8 +6,8 @@ from pathlib import Path
 
 from transformers import AutoConfig
 
-from flow import plan
-from flow.model import ModelSpec, TensorRef
+from flow.runtime import partition
+from flow.spec import ModelSpec, TensorRef
 from flow.tokenizer import build_dir
 
 
@@ -45,7 +45,7 @@ def inspect(path) -> ModelSpec:
         spec.mtp = {"names": mtp_names,
                     "bytes": sum(spec.tensors[n].nbytes for n in mtp_names)}
     spec.stream_kinds = {n: "expert" for n in
-                         {s for v in plan.plan(list(spec.tensors))["experts"].values()
+                         {s for v in partition.plan(list(spec.tensors))["experts"].values()
                           for _key, s, _mode in v}}
     return spec
 

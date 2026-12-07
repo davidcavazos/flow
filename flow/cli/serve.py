@@ -8,12 +8,10 @@ flags beat is the one passed as the argument, or the default one.
 import os
 import sys
 
-from flow import config
-from flow.util import human_bytes, say
-
-from . import render
-
-FLAGS = config.KNOBS       # the flags that override the config, which overrides the defaults
+from flow import log
+from flow.server.manager import Entry
+from flow.settings import CONFIG_PATH, add_flags, model_path, models, resolve, typed
+from flow.util import say
 
 
 def add(sub, name):
@@ -22,19 +20,20 @@ def add(sub, name):
                    help="a config file or a model -- default ~/.flow/config.toml")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8042)
-    config.add_flags(p)
+    add_flags(p)
     p.add_argument("--plan", action="store_true",
                    help="print what each model would cost, then serve")
     return p
 
 
 def run(args) -> int:
-    render.install()
-    models, limit = resolve(args)
+    models, limit, config_path = resolve_models(args)
     if isinstance(models, str):
         print(models, file=sys.stderr)
         return 1
-    from flow.serve import app_for
+    # the level is global for the server: the command line over the config's top level
+    log.set_level(resolve(request=typed(args), config_path=config_path).logging_level)
+    from flow.server.app import app_for
     import uvicorn
     if args.plan:
         plan(models, limit, args)
@@ -50,57 +49,59 @@ def run(args) -> int:
     return 0
 
 
-def resolve(args):
-    """``({name: settings}, limit_bytes)`` -- the config under the command line, the command line
-    under nothing. A model target serves one model; a config target (or none) serves its table."""
-    override = config.typed(args)
+def resolve_models(args):
+    """``({name: Entry}, limit_bytes, config_path)`` -- the config under the command line, the
+    command line under nothing. A model target serves one model; a config target (or none) serves
+    its table. The config path comes back so the caller can resolve global settings (the log level)
+    against the same file."""
+    override = typed(args)
     target = str(args.target) if args.target else None
 
     path = None
-    if target and not target.endswith(".toml") and not config.PATH.exists():
+    if target and not target.endswith(".toml") and not CONFIG_PATH.exists():
         path = target                                   # a path, no config to read
     elif target and target.endswith(".toml"):
         path = target
     elif not target:
-        path = str(config.PATH) if config.PATH.exists() else None
+        path = str(CONFIG_PATH) if CONFIG_PATH.exists() else None
         if path is None:
             return ("no config: pass a config file or a model, or write ~/.flow/config.toml "
-                    "with a [models] table"), 0
-    table = config.models(path)
+                    "with a [models] table"), 0, None
+    table = models(path)
     if not table:
-        return f"{path} has no [models] table -- serve needs at least one model", 0
+        return f"{path} has no [models] table -- serve needs at least one model", 0, path
     names = [target] if (target and not target.endswith(".toml")) else sorted(table)
 
-    models = {}
+    entries = {}
     for name in names:
-        settings = {**config.model_settings(name, path),
-                    "model_path": str(config.resolve(name, path))}
-        settings.update(override)
-        models[name] = settings
-    limit = int(next(iter(models.values()))["memory_limit_gb"] * 1e9)   # the server's, not a model's
-    return models, limit
+        settings = resolve(request=override, config_path=path, model=name)
+        entries[name] = Entry(name, model_path(name, path), settings)
+    limit_gb = next(iter(entries.values())).settings.memory_limit_gb
+    return entries, int(limit_gb * 1e9) if limit_gb else None, path
 
 
-def plan(models: dict, limit: int, args) -> None:
+def plan(models, limit, args) -> None:
     """What will be served and what each model costs, from the file alone -- the same numbers the
     server decides with, printed before it starts."""
-    from flow.inspect import inspect as inspect_model
-    from flow.manager import Manager
+    from flow.server.manager import Manager
+    from flow.util import human_bytes
     print(f"serve  http://{args.host}:{args.port}/v1 -- {len(models)} models, "
           f"limit {'none' if not limit else f'{limit / 1e9:.0f} GB'}", file=sys.stderr)
     manager = Manager(models, limit)
-    for name, settings in models.items():
-        spec = inspect_model(settings["model_path"])
-        cost = manager.cost(spec, settings)
+    for name, entry in models.items():
+        spec = manager.spec_of(entry)
+        p = spec.plan(entry.settings)
+        if not p.fits:
+            print(f"       {name:22} {entry.path} -- {p.reason}", file=sys.stderr)
+            continue
+        cost = p.cost
         parts = " + ".join(f"{k} {human_bytes(cost[k])}" for k in ("weights", "arenas", "kv"))
-        print(f"       {name:22} {settings['model_path']} -- {parts} "
-              f"= {human_bytes(cost['total'])}, ctx {settings['ctx_size']}, "
-              f"kv {spec.kv_dtype(settings.get('kv_bits'))}", file=sys.stderr)
-    first = next(iter(models.values()))
-    disk = first["checkpoints_disk_gb"]
-    shared = first["checkpoints_system_prompt"]
+        print(f"       {name:22} {entry.path} -- {parts} = {human_bytes(cost['total'])}, "
+              f"ctx {entry.settings.ctx_size}, "
+              f"kv {spec.kv_dtype(entry.settings.kv_bits)}", file=sys.stderr)
+    first = next(iter(models.values())).settings
+    disk, shared = first.checkpoints_disk_gb, first.checkpoints_system_prompt
     tier = "off" if not disk and not shared else f"{disk:.0f} GB" if disk \
         else "shared checkpoint only"
-    print(f"       checkpoints      {first['checkpoints']} entries, every "
-          f"{first['batch_size']} tok, disk {tier} at {first['checkpoints_dir']}",
-          file=sys.stderr)
+    print(f"       checkpoints      {first.checkpoints} entries, every "
+          f"{first.batch_size} tok, disk {tier} at {first.checkpoints_dir}", file=sys.stderr)
