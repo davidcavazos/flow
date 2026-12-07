@@ -31,7 +31,7 @@ from mlx_vlm.server.request_normalization import (
     _chat_message_to_prompt as to_prompt,
     _normalize_instruction_messages as fold_instructions)
 from mlx_vlm.server.responses_state import (
-    ThinkingStreamState, ToolCallStreamState, finish_content_streams,
+    ToolCallStreamState, finish_content_streams,
     make_response_stream_state, prompt_has_open_thinking, strip_protocol_markers)
 from mlx_vlm.server.responses_state import _split_thinking as split_thinking
 from mlx_vlm.server.schemas import (ChatChoice, ChatMessage, ChatRequest, ChatResponse,
@@ -41,7 +41,7 @@ from mlx_vlm.tools.extractor import process_tool_calls
 from mlx_vlm.tools.registry import _infer_tool_parser as parser_name, load_tool_module
 from mlx_vlm.tools.streaming import ToolCallDeltaState
 
-from . import checkpoints, events, generate, stream
+from . import checkpoints, events, generate, stream, toolcalls
 from .tokenizer import count
 
 WORKERS = ThreadPoolExecutor(max_workers=1)      # one at a time, and never in the event loop
@@ -79,20 +79,19 @@ def parse(text: str, tok, tools, prompt: str, settings: dict) -> tuple:
     is left is the answer. A generation prompt that already opened the thinking block is the normal
     case, so the split is told where the answer starts.
     """
-    reasoning, content = split_thinking(text, settings.get("thinking_start_token"),
-                                        settings.get("thinking_end_token"),
-                                        prompt_has_open_thinking(
-                                            prompt, settings.get("enable_thinking"),
-                                            settings.get("thinking_start_token"),
-                                            settings.get("thinking_end_token")),
-                                        processor=tok)
     module = parser_for(tok)
+    text = toolcalls.wrap(text, module, tools)      # bare calls take the wrapped form
+    start, end = settings.get("thinking_start_token"), settings.get("thinking_end_token")
+    opened = prompt_has_open_thinking(prompt, settings.get("enable_thinking"), start, end)
+    reasoning, content = split_thinking(text, start, end, opened, processor=tok)
     if module is None:
         return reasoning, content, []
     result = process_tool_calls(text, module, tools)
     if result.calls:
-        # the parser's remaining text is the answer; the splitter has already seen the whole answer
-        _, content = split_thinking(result.remaining_text or "", processor=tok)
+        # the parser's remaining text is the answer -- and a model can put the call inside the
+        # thinking block, so the reasoning is split from what is left too
+        reasoning, content = split_thinking(result.remaining_text or "", start, end, opened,
+                                            processor=tok)
         content = strip_protocol_markers(content, module) or None
     return reasoning, content, result.calls
 
@@ -145,6 +144,8 @@ class App:
         under both."""
         args = gen_args_for(request, self.tokenizer_of(request)).to_generate_kwargs()
         out = {key: value for key, value in args.items() if key in request.model_fields_set}
+        if "max_tokens" not in out and getattr(request, "max_completion_tokens", None) is not None:
+            out["max_tokens"] = request.max_completion_tokens   # pi's spelling of the cap
         out.update(kwargs_of(request) or {})     # pi sends its thinking settings here
         return out
 
@@ -239,12 +240,14 @@ class App:
         start, end = kwargs.get("thinking_start_token"), kwargs.get("thinking_end_token")
         opened = prompt_has_open_thinking(prompt, kwargs.get("enable_thinking"), start, end)
         module = parser_for(tok)
-        # the call parser needs the markup the splitter strips, so it gets its own view
-        thinking, view = make_response_stream_state(tok, opened, start, end), \
-            ThinkingStreamState(opened, start, end)
+        # the call parser sees the whole answer, markup and all: a small model can put the call
+        # inside the thinking block, and the final parse would find it there too
+        thinking = make_response_stream_state(tok, opened, start, end)
         calls = ToolCallDeltaState(module, tools) if module else None
-        visible = ToolCallStreamState(module.tool_call_start if module else None,
-                                      module.tool_call_end if module else None)
+        rewriter = toolcalls.for_parser(module, tools)
+        markers = (module.tool_call_start, module.tool_call_end) if module else (None, None)
+        visible = ToolCallStreamState(*markers)         # strips call spans from the answer
+        think_visible = ToolCallStreamState(*markers)   # and from the reasoning
 
         def delta(*, content=None, reasoning=None, tool_calls=None):
             return ChatMessage(role="assistant", content=content, reasoning_content=reasoning,
@@ -255,10 +258,13 @@ class App:
         try:
             while (item := await queue.get()) is not None:
                 text, last = item
+                if rewriter is not None:
+                    text = rewriter.feed(text, last=last)
                 piece = thinking.feed(text, last=last)
-                fragments = calls.feed(view.feed(text, last=last).content) if calls else []
+                fragments = calls.feed(text) if calls else []
                 message = delta(content=visible.feed(piece.content, last=last),
-                                reasoning=piece.reasoning, tool_calls=fragments or None)
+                                reasoning=think_visible.feed(piece.reasoning, last=last),
+                                tool_calls=fragments or None)
                 if message.model_dump(exclude_none=True, exclude={"role"}):
                     yield sse(chunk(message))
         except (asyncio.CancelledError, GeneratorExit):
@@ -271,9 +277,13 @@ class App:
             yield f"data: {event}\n\n"
             return
         reasoning, content = finish_content_streams(thinking, visible)
-        if reasoning or content:
-            yield sse(chunk(delta(content=content, reasoning=reasoning)))
-        parsed = process_tool_calls(answer, module, tools) if module else None
+        tail = think_visible.feed(reasoning or "", last=True)
+        if reasoning or content or tail:
+            yield sse(chunk(delta(content=content,
+                                  reasoning=(reasoning or "") + (tail or "") or None)))
+        # the final parse sees the same wrapped form the stream did
+        parsed = process_tool_calls(toolcalls.wrap(answer, module, tools), module, tools) \
+            if module else None
         calls_out = parsed.calls if parsed else []
         finish = "tool_calls" if calls_out else "stop"
         if calls_out:

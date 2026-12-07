@@ -94,7 +94,9 @@ class Tokenizer:
         return out.ids if hasattr(out, "ids") else out     # tokenizers' Encoding, or a list
 
     def decode(self, ids):
-        return self.tok.decode(list(ids))
+        # the text keeps special tokens: some files mark the think markers as special (qwen4's
+        # do), and the parsers need them -- a skipped marker swallows the answer into the reasoning
+        return self.tok.decode(list(ids), skip_special_tokens=False)
 
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs) -> str:
         env = jinja2.Environment(undefined=jinja2.StrictUndefined, extensions=[Generation])

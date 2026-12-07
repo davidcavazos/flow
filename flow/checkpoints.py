@@ -46,6 +46,14 @@ class Run:
     def __getattr__(self, name):
         return getattr(self.manager, name)
 
+    def store_exact_cache(self, token_ids, prompt_cache, **kw):
+        """Stamp this request's disk set onto the tier's filter, then store. The filter sits on the
+        manager, which outlives the request, so it cannot hold the set itself."""
+        disk = self.manager.disk
+        if disk is not None:
+            disk.flow_disk = self.flow_disk
+        return self.manager.store_exact_cache(token_ids, prompt_cache, **kw)
+
 
 def install_hooks() -> None:
     """Every patch flow puts under mlx-vlm's prefix cache and memory accounting -- one entry point,
@@ -215,7 +223,6 @@ def manager_for(settings: dict, model, name: str = "") -> object:
     apc.self_check_model_apc(model.model, kv_bits=settings.get("kv_bits"), log=False)
     manager.exact_cache_min_tokens = 1        # flow decides which boundaries are worth storing
     manager.flow_keep = set()                 # the boundaries of the request now running
-    manager.flow_disk = set()                 # which of them the disk tier keeps
     manager.flow_cancel = None                # and its cancel flag (see flow.serve)
     record(manager, name)
     if disk_gb or shared:                   # the filter decides what the tier is allowed to keep
@@ -234,6 +241,7 @@ class DiskFilter:
 
     def __init__(self, disk, manager):
         self.disk, self.manager = disk, manager
+        self.flow_disk = ()                   # the set the request now storing asks for
         self.pending: list = []               # [(cache_hash, tokens)] the tier has accepted
 
     def __getattr__(self, name):
@@ -245,7 +253,7 @@ class DiskFilter:
         return out
 
     def save_exact_cache(self, cache_hash, token_ids, extra_hash, prompt_cache, **kw):
-        if len(token_ids) not in self.manager.flow_disk:
+        if len(token_ids) not in self.flow_disk:
             return False
         ok = self.disk.save_exact_cache(cache_hash, token_ids, extra_hash, prompt_cache, **kw)
         if ok:

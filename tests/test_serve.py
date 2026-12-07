@@ -157,13 +157,20 @@ def test_the_disk_tier_keeps_only_what_flow_asked_for():
             return True
 
     class Manager:
-        flow_disk = set()
+        disk = None
+
+        def store_exact_cache(self, token_ids, prompt_cache, **kw):
+            # the real manager hands every store to the tier, which is where the filter sits
+            self.disk.save_exact_cache(1, token_ids, 0, [])
+            return True
 
     disk, manager = Disk(), Manager()
     kept = checkpoints.DiskFilter(disk, manager)
-    manager.flow_disk = {2}
-    kept.save_exact_cache(1, [1, 2], 0, [])          # one flow wants kept
-    kept.save_exact_cache(1, [1], 0, [])             # one it does not: memory only
+    manager.disk = kept
+    run = checkpoints.Run(manager)
+    run.flow_disk = {2}
+    run.store_exact_cache([1, 2], [])                # the request stamps the filter, then stores
+    run.store_exact_cache([1], [])                   # not in this request's set: memory only
     assert disk.saved == [2]
 
 

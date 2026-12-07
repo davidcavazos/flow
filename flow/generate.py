@@ -63,10 +63,7 @@ def generate(model, prompt: str, settings: dict, on_token=None, kwargs: dict | N
     criteria = getattr(backend, "stopping_criteria", None)
     if cancel is not None and criteria is not None:
         backend.stopping_criteria = lambda token: bool(criteria(token)) or cancel()
-    text = tok.apply_chat_template([{"role": "user", "content": prompt}],
-                                   add_generation_prompt=True, tokenize=False,
-                                   **template_kwargs(settings)) \
-        if tok.chat_template else prompt
+    text = prompt            # the caller renders the chat template; see cli/run.py and serve.py
     seed = settings.get("seed")
     if seed is not None:
         import mlx.core as mx

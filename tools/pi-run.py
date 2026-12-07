@@ -173,9 +173,9 @@ def message_line(message: dict) -> str:
         if kind == "text":
             parts.append(clip(block.get("text", "")))
         elif kind == "thinking":
-            parts.append("[think] " + clip(block.get("thinking", "")))
+            parts.append("\n[think] " + clip(block.get("thinking", "")))
         elif kind == "toolCall":
-            parts.append(f"[call {block.get('name')}] {clip(json.dumps(block.get('arguments', {})))}")
+            parts.append(f"\n[call {block.get('name')}] {clip(json.dumps(block.get('arguments', {})))}")
     usage = message.get("usage") or {}
     if usage:
         parts.append(f"[{usage.get('input', 0)} in, {usage.get('cacheRead', 0)} cached, "

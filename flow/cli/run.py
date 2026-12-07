@@ -51,7 +51,12 @@ def run(args) -> int:
         return 1
     tick("load")
     print_metrics(memline())
-    answer, metrics = generate.generate(model, args.prompt, settings,
+    tok = model.tokenizer
+    prompt = tok.apply_chat_template([{"role": "user", "content": args.prompt}],
+                                     add_generation_prompt=True, tokenize=False,
+                                     **generate.template_kwargs(settings)) \
+        if tok.chat_template else args.prompt
+    answer, metrics = generate.generate(model, prompt, settings,
                                         on_token=lambda t, last: print(t, end="", flush=True))
     print(flush=True)
     if metrics["stopped"]:
