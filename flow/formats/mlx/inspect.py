@@ -4,11 +4,8 @@ import json
 import struct
 from pathlib import Path
 
-from transformers import AutoConfig
-
 from flow.runtime import partition
 from flow.spec import ModelSpec, TensorRef
-from flow.tokenizer import build_dir
 
 
 def safetensors_header(path) -> dict:
@@ -24,9 +21,11 @@ def inspect(path) -> ModelSpec:
     if not files:
         raise ValueError(f"{path}: no safetensors files")
     with open(path / "config.json") as f:
-        spec = ModelSpec(path=path, format="mlx", files=files, metadata=json.load(f))
-    spec.config = AutoConfig.from_pretrained(str(path)).to_dict()
-    spec.model_type = spec.config.get("model_type", "")
+        config = json.load(f)
+    spec = ModelSpec(path=path, format="mlx", files=files, metadata=config)
+    # the directory's config.json is already the HF config; flow reads it as-is
+    spec.config = config
+    spec.model_type = config.get("model_type", "")
     for f in files:
         for name, entry in safetensors_header(f).items():
             if name == "__metadata__":
@@ -48,7 +47,3 @@ def inspect(path) -> ModelSpec:
                          {s for v in partition.plan(list(spec.tensors))["experts"].values()
                           for _key, s, _mode in v}}
     return spec
-
-
-def build_tokenizer(spec: ModelSpec):
-    return build_dir(spec.path)

@@ -4,7 +4,6 @@ from pathlib import Path
 
 from flow.runtime import stream
 from flow.spec import ModelSpec, TensorRef
-from flow.tokenizer import build_gguf
 from . import config, header, models, names
 
 
@@ -48,8 +47,3 @@ def inspect(path) -> ModelSpec:
             spec.mtp = {"names": sorted(mtp_names),
                         "bytes": sum(spec.tensors[name].nbytes for name in mtp_names)}
     return spec
-
-
-def build_tokenizer(spec: ModelSpec):
-    # the builder wants the vocabulary and the merge table in full; every other array stays a length
-    return build_gguf(spec.arch, header.read(spec.files[0], header.TOKEN_KEYS)[0])

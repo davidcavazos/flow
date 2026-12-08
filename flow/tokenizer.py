@@ -1,14 +1,14 @@
 """The tokenizer, behind the interface mlx-vlm asks for: ``get_vocab``, ``encode``, ``decode``,
 ``apply_chat_template``, the special ids.
 
-Two ways to build it, one per format: a GGUF file describes its tokenizer in its header and
-transformers' own torch-free builder assembles it; an MLX checkpoint directory ships a
-``tokenizer.json``, which transformers reads directly. Both come back as the same class, so
-nothing past here asks which format the spec came from.
+This module is format-agnostic: the :class:`Tokenizer` wrapper and its jinja chat-template
+rendering. Each format owns how one is built -- ``flow.formats.gguf.tokenizer`` assembles it from a
+GGUF header, ``flow.formats.mlx.tokenizer`` reads a checkpoint directory's ``tokenizer.json`` --
+and both hand the result back as the same class, so nothing past here asks which format the spec
+came from.
 
 ``config`` is what the tokenizer was built with -- the chat template, the add_bos flag, the special
-tokens. Where the wrapped tokenizer already has one of them (transformers' own tokenizers do), it
-answers for itself.
+tokens. The backend (a ``tokenizers.Tokenizer``) answers for itself where it can.
 """
 
 import datetime
@@ -18,9 +18,6 @@ import jinja2
 from jinja2.ext import Extension
 import mlx.core as mx
 from mlx_vlm.tokenizer_utils import TokenizerWrapper
-from transformers import AutoTokenizer
-from transformers.integrations.gguf.gguf_tokenizer_mapping import (
-    GGUF_TOKENIZER_MAPPING, convert_gguf_tokenizer)
 
 SPECIAL_TOKENS = {"bos_token": "bos_token_id", "eos_token": "eos_token_id",
                   "unk_token": "unknown_token_id", "pad_token": "padding_token_id"}
@@ -144,35 +141,6 @@ class Processor(TokenizerWrapper):
     @property
     def tokenizer(self):
         return self._tokenizer
-
-
-def build_gguf(arch: str, metadata: dict) -> Tokenizer:
-    """The tokenizer a GGUF describes, built by transformers' own builder. The metadata has to
-    carry the vocabulary and merge table in full -- arrays are lengths elsewhere."""
-    grouped = {group: {name: metadata[f"tokenizer.{key}"]
-                       for key, name in renames.items() if f"tokenizer.{key}" in metadata}
-               for group, renames in GGUF_TOKENIZER_MAPPING.items()}
-    tok, config = convert_gguf_tokenizer(arch, grouped["tokenizer"])
-    if grouped["tokenizer"].get("tokenizer_type") == "llama":
-        # older files carry no flag, and llama.cpp adds BOS to a sentencepiece vocabulary that
-        # does not say otherwise
-        config.setdefault("add_bos_token", True)
-    elif grouped["tokenizer"].get("tokenizer_type") == "gemma4":
-        config["add_bos_token"] = False       # the reference tokenizer adds no BOS
-    for name, key in SPECIAL_TOKENS.items():
-        tid = metadata.get(f"tokenizer.ggml.{key}")
-        if tid is not None:
-            config[key], config[name] = tid, grouped["tokenizer"]["tokens"][tid]
-    config.setdefault("chat_template", metadata.get("tokenizer.chat_template"))
-    return Tokenizer(tok, config, type=grouped["tokenizer"].get("tokenizer_type", "?"),
-                     source="transformers' GGUF builder")
-
-
-def build_dir(path) -> Tokenizer:
-    """The tokenizer an MLX checkpoint directory ships."""
-    tok = AutoTokenizer.from_pretrained(str(path))
-    return Tokenizer(tok, {}, type=type(tok).__name__,
-                     source="the checkpoint's tokenizer.json")
 
 
 def count(tok, text: str) -> int:

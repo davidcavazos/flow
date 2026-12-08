@@ -1,4 +1,5 @@
-"""qwen35moe: the same tree and the same names as qwen35, under its own mlx-vlm module."""
+"""qwen35moe: the same tree, names and gated-delta config as qwen35, under its own mlx-vlm module,
+plus the expert block the file states and only an MoE checkpoint has."""
 
 from . import qwen35
 
@@ -7,5 +8,19 @@ ROOT_MAP = qwen35.ROOT_MAP
 PREFIX = qwen35.PREFIX
 OPS = qwen35.OPS
 REORDER = qwen35.REORDER
-MODEL_TYPE = "qwen3_5_moe"
+SPLIT = qwen35.SPLIT
+split_rows = qwen35.split_rows
 STREAMED = qwen35.STREAMED
+
+MODEL_TYPE = "qwen3_5_moe"
+
+# qwen35's gated-delta keys, plus the expert block
+KEYS = qwen35.KEYS | {"moe_intermediate_size": "expert_feed_forward_length",
+                      "shared_expert_intermediate_size": "expert_shared_feed_forward_length",
+                      "num_experts": "expert_count",
+                      "num_experts_per_tok": "expert_used_count"}
+
+# qwen35's derivations, plus the dense FFN width: an all-expert file has no feed_forward_length, and
+# the shared expert is the only dense width it states
+DERIVED = qwen35.DERIVED | {
+    "intermediate_size": lambda m, p: m[f"{p}.expert_shared_feed_forward_length"]}

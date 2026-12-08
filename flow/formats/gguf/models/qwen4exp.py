@@ -69,23 +69,11 @@ DERIVED = {
 }
 
 
-def build_config(metadata: dict, names: tuple, prefix: str = ARCH) -> dict:
-    key = lambda name: metadata[f"{prefix}.{name}"]  # noqa: E731
-    config = {"model_type": "qwen4_exp_text", "architectures": ["Qwen4ExpForConditionalGeneration"]}
-    for hf, gguf in KEYS.items():
-        if f"{prefix}.{gguf}" in metadata:
-            config[hf] = key(gguf)
-    for hf, derive in DERIVED.items():
-        config[hf] = derive(metadata, prefix)
-    for hf, value in DEFAULTS.items():
-        config.setdefault(hf, value)     # fill what the file cannot state; the file wins
-    config["vocab_size"] = metadata["tokenizer.ggml.tokens"]       # a length: arrays are counts
-    config["tie_word_embeddings"] = "output.weight" not in names
+def fix_config(config: dict, metadata: dict, names: tuple) -> dict:
     # the model's eos, not the tokenizer's: the n-gram layer hashes it (it is the context fill value)
-    config["eos_token_id"] = key("ple.eos_token_id") or metadata.get("tokenizer.ggml.eos_token_id")
-    for name, key_name in (("bos_token_id", "tokenizer.ggml.bos_token_id"),
-                           ("pad_token_id", "tokenizer.ggml.padding_token_id")):
-        config[name] = metadata.get(key_name)
+    ple_eos = metadata.get(f"{ARCH}.ple.eos_token_id")
+    if ple_eos:
+        config["eos_token_id"] = ple_eos
     return config
 
 

@@ -1,33 +1,62 @@
-"""The config a GGUF describes: transformers' torch-free builders where it has one, flow's builder
-in ``models/<arch>.py`` where it does not, and a gap where neither does.
+"""The config a GGUF describes, built by flow itself -- no transformers.
 
-Keys the file physically cannot state (a file carries a rope theta, never a rope type) are filled at
-HF's own defaults, never overwriting what the file says.
+A GGUF repo ships no ``config.json``: the metadata is the config, under llama.cpp's key names, with
+the architecture's own prefix (``qwen35.``, ``llama.``, ...). Most of it maps to the same HF config
+key for every architecture -- :data:`GENERIC` covers that -- so the generic path here derives the
+shape, the vocabulary and the special tokens for any architecture. What only one architecture has
+(the gated-delta block, the experts, the hyper-connections) lives in ``models/<arch>.py`` as
+``KEYS`` (a direct lookup), ``DERIVED`` (arithmetic), ``DEFAULTS`` (what the file cannot state) and
+``fix_config`` (a correction no table expresses); :func:`build` folds them in.
+
+Everything the file states about the model's shape is set even where it matches a default, since a
+default is one checkpoint's value and would silently apply to another.
 """
-
-from transformers import AutoConfig
-from transformers.integrations.gguf.gguf_config_mapping import GGUF_CONFIG_ARCHS
 
 from . import models
 
-DEFAULTS = {"rope_parameters": {"rope_type": "default"}}
+# metadata suffix under the arch's prefix -> the HF config key, for the keys most arches share
+GENERIC = {
+    "embedding_length": "hidden_size",
+    "block_count": "num_hidden_layers",
+    "attention.head_count": "num_attention_heads",
+    "attention.head_count_kv": "num_key_value_heads",
+    "attention.key_length": "head_dim",
+    "attention.layer_norm_rms_epsilon": "rms_norm_eps",
+    "attention.layer_norm_epsilon": "rms_norm_eps",     # llama's spelling
+    "context_length": "max_position_embeddings",
+    "feed_forward_length": "intermediate_size",
+}
+# the tokenizer ids that name a special token, and the config key each becomes
+SPECIAL_IDS = (("eos_token_id", "eos_token_id"), ("bos_token_id", "bos_token_id"),
+               ("pad_token_id", "padding_token_id"))
 
 
 def build(arch: str, metadata: dict, names: tuple) -> tuple[dict, str, list]:
-    """``(config, source, gaps)`` -- source names who built it, gaps name what is missing."""
+    """``(config, source, gaps)`` for the file with this metadata and these tensor names."""
     module = models.get(arch)
-    if module and hasattr(module, "build_config"):
-        config, source = module.build_config(metadata, names), f"flow's builder ({arch})"
-    elif arch in GGUF_CONFIG_ARCHS:
-        config, source = GGUF_CONFIG_ARCHS[arch](metadata, names), "transformers' builder"
-    else:
-        return {}, "none", [f"no torch-free config builder for {arch!r}: add build_config() to "
-                            f"flow/formats/gguf/models/{arch}.py"]
-    for key, defaults in DEFAULTS.items():
-        if isinstance(config.get(key), dict):
-            config[key].setdefault("rope_type", "default")
-    # the arch's own defaults, with the file's keys on top -- what HF's dataclasses would hold
-    config = {**AutoConfig.for_model(config.get("model_type", "")).to_dict(), **config}
+    config = {}
+    for suffix, hf in GENERIC.items():
+        if f"{arch}.{suffix}" in metadata:
+            config[hf] = metadata[f"{arch}.{suffix}"]
+    # block_count counts the MTP/nextn blocks too; the decoder stack stops before them
+    mtp = metadata.get(f"{arch}.nextn_predict_layers", 0)
+    if mtp and "num_hidden_layers" in config:
+        config["num_hidden_layers"] -= mtp
+    if module:
+        for hf, suffix in getattr(module, "KEYS", {}).items():
+            if f"{arch}.{suffix}" in metadata:
+                config[hf] = metadata[f"{arch}.{suffix}"]
+        for hf, derive in getattr(module, "DERIVED", {}).items():
+            config[hf] = derive(metadata, arch)
+        for hf, value in getattr(module, "DEFAULTS", {}).items():
+            config.setdefault(hf, value)
+    config["model_type"] = getattr(module, "MODEL_TYPE", arch)
+    config["vocab_size"] = metadata["tokenizer.ggml.tokens"]      # a length: arrays are counts
+    config["tie_word_embeddings"] = "output.weight" not in names
+    for hf, suffix in SPECIAL_IDS:
+        config[hf] = metadata.get(f"tokenizer.ggml.{suffix}")
     if module and hasattr(module, "fix_config"):
-        config, source = module.fix_config(config), source + " + flow's fix"
-    return config, source, []
+        config = module.fix_config(config, metadata, names)
+    if isinstance(config.get("rope_parameters"), dict):
+        config["rope_parameters"].setdefault("rope_type", "default")
+    return config, f"flow's builder ({arch})", []

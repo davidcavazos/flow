@@ -11,8 +11,6 @@ form of the same split lives in :mod:`flow.server.parse`.
 import logging
 from typing import Any, Optional, Tuple
 
-from transformers.utils.chat_parsing.response_templates import load_response_template
-
 logger = logging.getLogger("flow.server")
 
 CONTENT_MARKERS = ("<|START_TEXT|>", "<|END_TEXT|>")
@@ -134,6 +132,9 @@ def response_template_tokenizer(processor):
 def response_template_prefix(tokenizer, prompt: str) -> str:
     if not prompt:
         return ""
+    # only a tokenizer that carries a response template reaches here -- flow's own builders do not
+    # produce one, so this stays off the critical path and transformers is imported lazily
+    from transformers.utils.chat_parsing.response_templates import load_response_template
     template = load_response_template(tokenizer.response_template)
     # without an assistant anchor, the parser would include the whole prompt as output
     return prompt if template.start_anchor_re.search(prompt) else ""

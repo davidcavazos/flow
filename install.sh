@@ -43,8 +43,7 @@ echo ""
 
 # ── Step 2: force-upgrade mlx-vlm to the latest (no-deps skips the conflict)
 # mlx-vlm 0.8.3+ needs httpx but --no-deps won't pull it
-$PIP install -U mlx-vlm --no-deps
-$PIP install httpx
+$PIP install -U mlx-vlm httpx --no-deps
 echo ""
 
 # ── Summary ───────────────────────────────────────────────────────────────

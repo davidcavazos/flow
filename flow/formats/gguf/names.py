@@ -52,6 +52,7 @@ def build(arch: str, metadata: dict, names: tuple, config: dict) -> tuple[dict, 
         ops = [op_table[suffix]] if suffix in op_table else []
         if r > 1 and suffix in reorder:
             axis, hd, front = reorder[suffix]
+            hd = config["linear_value_head_dim"] if hd == "vhd" else hd
             front = 2 * config["linear_key_head_dim"] * k if front == "2kd" else front
             ops.append(("reorder", axis, hd, front, k, r))
         return prefix + path, tuple(ops)

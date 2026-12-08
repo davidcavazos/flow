@@ -1,6 +1,9 @@
-"""qwen35: transformers builds its config, so this file is the name map -- gguf-py spells the
-gated-delta block, the router and the stacked experts the way *transformers'* tree does, and
-mlx-vlm's tree was written apart from that. Every row here is a name the two disagree on.
+"""qwen35: the name map and the config the generic builder cannot derive.
+
+The name map: gguf-py spells the gated-delta block, the router and the stacked experts the way
+*transformers'* tree does, and mlx-vlm's tree was written apart from that. Every row here is a name
+the two disagree on. The config: what the file states about the gated-delta block and the rope, on
+top of the shape the generic path derives for any architecture.
 """
 
 # file suffix -> mlx-vlm module path, for the numbered per-layer tensors
@@ -47,6 +50,35 @@ ROOT_MAP = {"token_embd.weight": "model.embed_tokens.weight",
 # GGUF builder names
 MODEL_TYPE = "qwen3_5"
 
+# the config keys only this architecture has, on top of the generic shape: the gated-delta block
+# and the attention interval. The suffixes are relative to the arch's metadata prefix.
+KEYS = {"full_attention_interval": "full_attention_interval",
+        "linear_conv_kernel_dim": "ssm.conv_kernel",
+        "linear_key_head_dim": "ssm.state_size",
+        "linear_num_key_heads": "ssm.group_count",
+        "linear_num_value_heads": "ssm.time_step_rank"}
+
+
+def _decoder_layers(m: dict, p: str) -> int:
+    """block_count counts the MTP/nextn blocks too; the decoder stack is everything before them."""
+    return m[f"{p}.block_count"] - m.get(f"{p}.nextn_predict_layers", 0)
+
+
+DERIVED = {
+    # the value dimension is stated whole, where the config wants it per head
+    "linear_value_head_dim": lambda m, p: m[f"{p}.ssm.inner_size"] // m[f"{p}.ssm.time_step_rank"],
+    # a layer is full attention every full_attention_interval-th; the rest are gated-delta
+    "layer_types": lambda m, p: ["full_attention" if (i + 1) % m[f"{p}.full_attention_interval"] == 0
+                                 else "linear_attention" for i in range(_decoder_layers(m, p))],
+    "rope_parameters": lambda m, p: {
+        "rope_theta": m[f"{p}.rope.freq_base"],
+        # one section per axis, padded to four; the ones the model uses are kept
+        "mrope_section": [s for s in m[f"{p}.rope.dimension_sections"] if s],
+        "mrope_interleaved": True,
+        # a rotary width in dimensions, where the config takes a fraction of the head
+        "partial_rotary_factor": m[f"{p}.rope.dimension_count"] / m[f"{p}.attention.key_length"]},
+}
+
 # mlx-vlm's tree wants every name under the text model's prefix
 PREFIX = "language_model."
 
@@ -60,11 +92,28 @@ OPS = {".ssm_conv1d.weight": ("reshape_last",), ".ssm_a": ("log_negate",),
 # is a permutation, so it changes nothing -- but *where* it runs depends on the axis: on a
 # quantized tensor a row is a whole quant block (the row axis is free) while a column is one
 # element of a block (the packed axis is not), and on the packed axis it runs in the leaf, on the
-# activation. (axis, head_dim, prefix rows); "2kd" = 2 * key_head_dim * num_key_heads.
-REORDER = {".attn_gate.weight": (0, 128, 0), ".ssm_alpha.weight": (0, 1, 0),
+# activation. (axis, head_dim, prefix rows); "2kd" = 2 * key_head_dim * num_key_heads, and "vhd"
+# is the value head dim, taken from the config -- it is not a constant of the architecture.
+REORDER = {".attn_gate.weight": (0, "vhd", 0), ".ssm_alpha.weight": (0, 1, 0),
            ".ssm_beta.weight": (0, 1, 0), ".ssm_a": (0, 1, 0),
-           ".ssm_dt.bias": (0, 1, 0), ".ssm_out.weight": (1, 128, 0),
-           ".attn_qkv.weight": (0, 128, "2kd"), ".ssm_conv1d.weight": (0, 128, "2kd")}
+           ".ssm_dt.bias": (0, 1, 0), ".ssm_out.weight": (1, "vhd", 0),
+           ".attn_qkv.weight": (0, "vhd", "2kd"), ".ssm_conv1d.weight": (0, "vhd", "2kd")}
+
+# llama.cpp fuses the gated-delta's two shared-input projections into one tensor: the file has
+# attn_qkv_gate = [qkv | gate] and ssm_beta_alpha = [beta | alpha], stacked along the rows. Each
+# slice lands under the name it was stacked from, and takes that name's ops.
+SPLIT = {".attn_qkv_gate.weight": [".attn_qkv.weight", ".attn_gate.weight"],
+         ".ssm_beta_alpha.weight": [".ssm_beta.weight", ".ssm_alpha.weight"]}
+
+
+def split_rows(suffix: str, config: dict) -> int:
+    """How many rows of a stacked tensor one landing takes, from the config's geometry."""
+    key = config["linear_key_head_dim"] * config["linear_num_key_heads"]
+    value = config["linear_value_head_dim"] * config["linear_num_value_heads"]
+    return {".attn_qkv.weight": 2 * key + value,          # q | k | v
+            ".attn_gate.weight": value,                   # the output gate
+            ".ssm_beta.weight": config["linear_num_value_heads"],
+            ".ssm_alpha.weight": config["linear_num_value_heads"]}[suffix]
 
 # MTP: llama.cpp stores the nextn block as blk.{n}.* -- the draft layer's own weights under the
 # main table's names -- plus blk.{n}.nextn.* for its fusion and head. The drafter's parameters are
