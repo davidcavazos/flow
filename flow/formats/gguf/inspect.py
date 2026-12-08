@@ -23,7 +23,9 @@ def inspect(path) -> ModelSpec:
     spec.config, source, gaps = config.build(spec.arch, metadata, tuple(spec.tensors))
     spec.gaps += gaps
     if spec.config:
-        map, stacked, map_source = names.build(spec.arch, metadata, tuple(spec.tensors), spec.config)
+        shapes = {name: ref.shape for name, ref in spec.tensors.items()}
+        map, stacked, map_source = names.build(spec.arch, metadata, tuple(spec.tensors),
+                                               spec.config, shapes)
         for name, ref in spec.tensors.items():
             ref.target, ref.ops = map.get(name, (name, ()))
             ref.slices = stacked.get(name, ())

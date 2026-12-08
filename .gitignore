@@ -1,5 +1,6 @@
 # Flow
 .scratch/
+tests/models/
 
 # Python
 build/

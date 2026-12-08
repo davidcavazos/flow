@@ -3,6 +3,8 @@ plus the expert block the file states and only an MoE checkpoint has."""
 
 from . import qwen35
 
+MODEL_TYPE = "qwen3_5_moe"
+
 NAME_MAP = qwen35.NAME_MAP
 ROOT_MAP = qwen35.ROOT_MAP
 PREFIX = qwen35.PREFIX
@@ -10,9 +12,13 @@ OPS = qwen35.OPS
 REORDER = qwen35.REORDER
 SPLIT = qwen35.SPLIT
 split_rows = qwen35.split_rows
-STREAMED = qwen35.STREAMED
 
-MODEL_TYPE = "qwen3_5_moe"
+# what the store may take instead of keeping resident, and which budget it answers to
+STREAMED = {"_exps.weight": "expert"}
+
+# the MTP block is the same nextn structure as the dense model, MoE or not
+MTP_SPECIAL = qwen35.MTP_SPECIAL
+MTP_SPLIT = qwen35.MTP_SPLIT
 
 # qwen35's gated-delta keys, plus the expert block
 KEYS = qwen35.KEYS | {"moe_intermediate_size": "expert_feed_forward_length",

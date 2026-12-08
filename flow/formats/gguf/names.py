@@ -22,14 +22,17 @@ from flow.spec import Slice
 from . import models
 
 
-def build(arch: str, metadata: dict, names: tuple, config: dict) -> tuple[dict, dict, str]:
+def build(arch: str, metadata: dict, names: tuple, config: dict,
+          shapes: dict | None = None) -> tuple[dict, dict, str]:
     """``({file name: (tree path, ops)})``, the stacked tensors and their slices, and who supplied
-    the map."""
+    the map. ``shapes`` is ``{file name: shape}`` -- only the shard-table split needs it, to cut a
+    flat table into the row shards the tree keeps it in."""
     module = models.get(arch)
     table, root = getattr(module, "NAME_MAP", {}), getattr(module, "ROOT_MAP", {})
     prefix, op_table = getattr(module, "PREFIX", ""), getattr(module, "OPS", {})
     reorder, split = getattr(module, "REORDER", {}), getattr(module, "SPLIT", {})
     rows_of = getattr(module, "split_rows", lambda _suffix, _config: 0)
+    shard_of = getattr(module, "shard_table", None)
     tmap = gguf_map(arch, metadata) if not table and not root else None
     aliased = {canon: key for key, (_t, canon) in tmap.mapping.items() if key != canon} \
         if tmap else {}
@@ -61,6 +64,12 @@ def build(arch: str, metadata: dict, names: tuple, config: dict) -> tuple[dict, 
     for name in names:
         suffix = "." + name.split(".", 2)[2] if name.startswith("blk.") else name
         if suffix not in split:
+            # a flat table the tree keeps sharded: its slices land, the tensor itself does not
+            if shard_of and (cuts := shard_of(name, (shapes or {}).get(name), metadata, config)):
+                stacked[name] = tuple(
+                    Slice(name=f"{name}#{j}", target=prefix + target, ops=(), rows=rows)
+                    for j, (target, rows) in enumerate(cuts))
+                continue
             out[name] = resolve(name)
             continue
         # a stacked tensor has no landing of its own: its slices do, and each carries the name of the

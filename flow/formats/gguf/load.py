@@ -32,8 +32,9 @@ def load(spec, options: dict | None = None) -> Model:
     options = options or {}
     _module, _config, model = tree.build(spec.model_type, spec.config, spec.arch)
 
-    # mlx-kquant's loader once per file, skipping the names the stores own
-    skip = sorted(spec.stream_kinds) if not options.get("no_stream") else []
+    # mlx-kquant's loader once per file, skipping only the names the stores own -- a kind whose
+    # budget covers its whole set stays resident and loads through the ordinary path
+    skip = sorted(stream.streaming(spec, options)) if not options.get("no_stream") else []
     arrays, codecs = {}, {}
     for path in spec.files:
         a, c, _meta, _shapes = kq.load_gguf(str(path), True, skip)

@@ -5,6 +5,7 @@ import mlx.core as mx
 import pytest
 
 from flow.runtime import ops
+from flow.formats.gguf import config as gguf_config
 from flow.formats.gguf import names
 from flow.formats.gguf.models import qwen4exp
 
@@ -30,8 +31,10 @@ def test_slices_land_under_their_own_names(stacked):
     assert qkv.name == "blk.0.attn_qkv.weight"
     assert qkv.target == "language_model.model.layers.0.linear_attn.in_proj_qkv.weight"
     assert gate.target.endswith("linear_attn.in_proj_z.weight")
-    # a slice takes the ops its own name carries: the converter's v-side tiling, from the config
-    assert qkv.ops[-1] == ("reorder", 0, 128, 2 * CONFIG["linear_key_head_dim"] * 2, 2, 2)
+    # a slice takes the ops its own name carries: the converter's v-side tiling, from the config.
+    # the v-head dim is the value head dim (llama.cpp reorders v heads by head_v_dim)
+    assert qkv.ops[-1] == ("reorder", 0, CONFIG["linear_value_head_dim"],
+                           2 * CONFIG["linear_key_head_dim"] * 2, 2, 2)
 
 
 def test_mtp_block_is_not_a_decoder_layer():
@@ -48,7 +51,7 @@ def test_mtp_block_is_not_a_decoder_layer():
                 "qwen4exp.rope.dimension_sections": [16, 24, 24],
                 "qwen4exp.rope.dimension_count": 64, "qwen4exp.attention.key_length": 128,
                 "qwen4exp.ple.eos_token_id": 0, "tokenizer.ggml.tokens": 151000}
-    config = qwen4exp.build_config(metadata, ())
+    config = gguf_config.build("qwen4exp", metadata, ())[0]
     assert config["num_hidden_layers"] == 40
     assert len(config["layer_types"]) == 40
     # a file with no MTP block: block_count is the whole decoder stack

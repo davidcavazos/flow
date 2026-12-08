@@ -7,9 +7,10 @@ Reference:
 https://github.com/iamwavecut/ninfer-all/blob/master/docs/maintainer/qwen4-exp-model.md
 """
 
-from . import qwen35
+from . import qwen35moe
 
 ARCH = "qwen4exp"
+MODEL_TYPE = "qwen4_moe"
 
 # keys the GGUF cannot state, at HF's own defaults (mlx-vlm's dataclass requires them)
 DEFAULTS = {"output_gate_type": "sigmoid", "split_ngram_parts": 128, "indexer_kv_heads": 1,
@@ -79,7 +80,7 @@ def fix_config(config: dict, metadata: dict, names: tuple) -> dict:
 
 # qwen35's names, plus PLE, the hyper-connections (which replace every layer norm here) and the
 # QSA indexer -- whose one fused Linear the checkpoint writes as two, q rows then k rows
-NAME_MAP = qwen35.NAME_MAP | {
+NAME_MAP = qwen35moe.NAME_MAP | {
     ".ple_key.weight": ".ple.key_proj.weight",
     ".ple_value.weight": ".ple.value_proj.weight",
     ".ple_norm_key.weight": ".ple.norm_key.weight",
@@ -101,13 +102,11 @@ NAME_MAP = qwen35.NAME_MAP | {
 }
 
 # the final hyper-connection mixer is the last op before the head -- there is no model.norm
-ROOT_MAP = qwen35.ROOT_MAP | {
+ROOT_MAP = qwen35moe.ROOT_MAP | {
     "output_hc_down.weight": "model.hyper_connection_mixer.input_mix_weight_down.weight",
     "output_hc_up.weight": "model.hyper_connection_mixer.input_mix_weight_up.weight",
     "output_hc_norm.weight": "model.hyper_connection_mixer.hc_norm.weight",
 }
-
-MODEL_TYPE = "qwen4_exp"
 
 PREFIX = "language_model."
 
@@ -117,15 +116,15 @@ OPS = {name: ("minus_one",) for name in [
     "output_hc_norm.weight", ".hc_attn_norm.weight", ".hc_ffn_norm.weight",
     ".attn_q_norm.weight", ".attn_k_norm.weight", ".indexer.q_norm.weight",
     ".indexer.k_norm.weight", ".ple_norm_key.weight", ".ple_norm_query.weight",
-    ".ple_norm_conv.weight"]} | qwen35.OPS | {
+    ".ple_norm_conv.weight"]} | qwen35moe.OPS | {
     # the n-gram conv, in mlx's layout -- a view
     ".ple_conv1d.weight": ("reshape_last",)}
 
 # the gated-delta projections are tiled the same way qwen35's are
-REORDER = qwen35.REORDER
+REORDER = qwen35moe.REORDER
 
 # the expert stacks and the n-gram table, the same two the store takes on qwen35
-STREAMED = qwen35.STREAMED
+STREAMED = qwen35moe.STREAMED | {"per_layer_token_embd.weight": "ngram"}
 
 # the indexer's one fused Linear, which the file writes as two tensors -- the rows are joined in
 # the order the module wants them, which is the converter's order, not the file's
@@ -158,6 +157,22 @@ SPLIT = {".attn_qkv_gate.weight": [".attn_qkv.weight", ".attn_gate.weight"],
          ".ssm_beta_alpha.weight": [".ssm_beta.weight", ".ssm_alpha.weight"],
          ".hc_attn_down_inject.weight": [".hc_attn_down.weight", ".hc_attn_inject.weight"],
          ".hc_ffn_down_inject.weight": [".hc_ffn_down.weight", ".hc_ffn_inject.weight"]}
+
+
+def shard_table(name, shape, metadata, config):
+    """The PLE n-gram table: the file writes it as one flat tensor (its shards concatenated in index
+    order), the tree splits it into ``split_ngram_parts`` row shards under the single PLE layer.
+    Cut it into those shards the way mlx-vlm's ShardedEmbedding does -- divmod, the first
+    ``remainder`` shards one row wider. ``None`` when this tensor is not the PLE table."""
+    if name != "per_layer_token_embd.weight" or shape is None:
+        return None
+    layers = metadata.get(f"{ARCH}.ple.layers") or []
+    if not layers:
+        return None
+    layer, parts = int(layers[0]), config["split_ngram_parts"]
+    base, rem = divmod(int(shape[0]), parts)
+    return [(f"model.layers.{layer}.ple.ple_embedding.ngram_embedding.shards.{j}.weight",
+             base + (1 if j < rem else 0)) for j in range(parts)]
 
 
 def split_rows(suffix: str, config: dict) -> int:

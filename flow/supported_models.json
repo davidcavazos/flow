@@ -1,0 +1,5 @@
+{
+  "qwen3_5": ["gguf", "mlx"],
+  "qwen3_5_moe": ["gguf", "mlx"],
+  "qwen4_moe": ["gguf", "mlx"]
+}

@@ -16,10 +16,13 @@ from flow.tokenizer import SPECIAL_TOKENS, Tokenizer
 
 def build_tokenizer(spec):
     path = spec.path
-    backend = Backend.from_file(str(path / "tokenizer.json"))
+    # a checkpoint whose native tokenizer is not a tokenizers.json (qwen4's is tiktoken) ships a
+    # standard one under tokenizer-compat/ instead of at the root; the two encode identically
+    tok_dir = path / "tokenizer-compat" if not (path / "tokenizer.json").exists() else path
+    backend = Backend.from_file(str(tok_dir / "tokenizer.json"))
     config = {}
-    config["chat_template"] = _chat_template(path)
-    tc = _read_json(path / "tokenizer_config.json")
+    config["chat_template"] = _chat_template(path, tok_dir)
+    tc = _read_json(path / "tokenizer_config.json") or _read_json(tok_dir / "tokenizer_config.json")
     for name in ("add_bos_token", "add_eos_token", "add_prefix_space"):
         if name in tc:
             config[name] = tc[name]
@@ -32,14 +35,15 @@ def build_tokenizer(spec):
             if tid is not None:
                 config[key] = tid
     return Tokenizer(backend, config, type=tc.get("tokenizer_class", "tokenizer.json"),
-                     source="the checkpoint's tokenizer.json")
+                     source=f"{tok_dir.name}/tokenizer.json")
 
 
-def _chat_template(path):
-    jinja = path / "chat_template.jinja"
-    if jinja.exists():
-        return jinja.read_text()
-    return _read_json(path / "tokenizer_config.json").get("chat_template")
+def _chat_template(path, tok_dir):
+    for jinja in (path / "chat_template.jinja", tok_dir / "chat_template.jinja"):
+        if jinja.exists():
+            return jinja.read_text()
+    return _read_json(path / "tokenizer_config.json").get("chat_template") \
+        or _read_json(tok_dir / "tokenizer_config.json").get("chat_template")
 
 
 def _read_json(path):

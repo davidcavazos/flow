@@ -71,8 +71,10 @@ def run_ops(value, ops, quantized=False):
             continue                        # the leaf runs it, on the activation
         if kind == "reshape_last" and value.ndim == 2:
             value = value.reshape(*value.shape, 1)      # mlx's conv layout, a view
-        elif kind == "reshape_row" and value.ndim == 1:
-            value = value.reshape(1, *value.shape)      # a 1-output Linear, stored flat
+        elif kind == "reshape_row":
+            # a 1-output Linear: older converters store it flat (N,), master stores (1, N)
+            if value.ndim == 1:
+                value = value.reshape(1, *value.shape)
         elif kind == "log_negate":
             value = mx.log(-value)                      # the gate, stored as -exp(A_log)
         elif kind == "minus_one":

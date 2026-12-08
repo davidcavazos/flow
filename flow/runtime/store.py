@@ -48,7 +48,7 @@ from mlx_kquant.codec_geometry import CODEC_GEOMETRY
 from mlx_vlm.moe_offload import PEREXPERT_RE, STACKED_FUSED_RE, STACKED_RE
 
 from flow.settings import Settings
-from .dtypes import ELEMENT_BYTES, bytes_per_row
+from .dtypes import ELEMENT_BYTES, MLX_DTYPE, bytes_per_row
 
 # macOS's own cache knobs, the fcntl commands from <sys/fcntl.h>
 F_RDAHEAD, F_NOCACHE = 45, 48
@@ -243,7 +243,7 @@ class Store:
             n = self.plan[group][0]
             arr, view = kq.arena_alloc([n] + list(spec["shape"]), spec["itemsize"])
             if spec["itemsize"] > 1:                # a native dtype: the arena is bytes until viewed
-                arr = arr.view(getattr(mx, spec["dtype"]))
+                arr = arr.view(MLX_DTYPE[spec["dtype"]])
             self.arenas[group] = (arr, view)
             if self.pin and view.nbytes:
                 self.pin_arena(view)

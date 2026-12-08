@@ -29,7 +29,9 @@ dependencies = [
 dev = [
     "pytest",
     "huggingface_hub",
-    "unsloth",
+    # test_supported_models: qwen4-moe custom tokenizer for baseline mlx-vlm load
+    "tiktoken",
+    "xgrammar",
 ]
 
 [project.scripts]
@@ -37,3 +39,6 @@ flow = "flow.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["flow*"]
+
+[tool.setuptools.package-data]
+flow = ["supported_models.json"]

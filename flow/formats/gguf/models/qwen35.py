@@ -6,6 +6,10 @@ the two disagree on. The config: what the file states about the gated-delta bloc
 top of the shape the generic path derives for any architecture.
 """
 
+# mlx-vlm's module is the wrapper (vision plus a nested text config), not the text config the
+# GGUF builder names
+MODEL_TYPE = "qwen3_5"
+
 # file suffix -> mlx-vlm module path, for the numbered per-layer tensors
 NAME_MAP = {
     ".attn_q.weight": ".self_attn.q_proj.weight",
@@ -45,10 +49,6 @@ NAME_MAP = {
 ROOT_MAP = {"token_embd.weight": "model.embed_tokens.weight",
             "output_norm.weight": "model.norm.weight",
             "output.weight": "lm_head.weight"}
-
-# mlx-vlm's module is the wrapper (vision plus a nested text config), not the text config the
-# GGUF builder names
-MODEL_TYPE = "qwen3_5"
 
 # the config keys only this architecture has, on top of the generic shape: the gated-delta block
 # and the attention interval. The suffixes are relative to the arch's metadata prefix.
@@ -131,6 +131,3 @@ MTP_SPECIAL = {
 # the fused input projection, dequantized and cut along the input -- one target here (a single fc),
 # two for qwen4exp's hyper-connection head
 MTP_SPLIT = {"nextn.eh_proj.weight": ("fc.weight",)}
-
-# what the store may take instead of keeping resident, and which budget it answers to
-STREAMED = {"_exps.weight": "expert", "per_layer_token_embd.weight": "ngram"}

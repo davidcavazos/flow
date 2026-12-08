@@ -1,6 +1,9 @@
 """``inspect(model) -> ModelSpec``: dispatch to the format's plugin, then verify the spec against
 mlx-vlm -- the module it would build and the tokenizer it would use. Nothing is loaded."""
 
+import json
+from pathlib import Path
+
 from mlx_vlm.utils import get_model_and_args
 
 from .formats import plugin_for
@@ -11,6 +14,9 @@ from .runtime import stream
 # what mlx-vlm raises when it cannot name a module for a config
 ERRORS = (ValueError, KeyError, ImportError, NotImplementedError, TypeError, AttributeError)
 
+# the architectures and formats tested end-to-end (tests/test_supported_models.py): HF model_type -> formats
+SUPPORTED_MODELS = json.loads((Path(__file__).parent / "supported_models.json").read_text())
+
 
 def inspect(model) -> ModelSpec:
     path = model_path(model)
@@ -19,8 +25,19 @@ def inspect(model) -> ModelSpec:
     sizes(spec)
     verify_tokenizer(spec, plugin)
     verify_module(spec)
-    spec.supported = not spec.gaps
+    mark_supported(spec)
     return spec
+
+
+def mark_supported(spec: ModelSpec) -> None:
+    """Listed in ``supported_models.json`` (and the format matches): supported. Loadable but not
+    listed: still allowed to load, with a note that the arch is untested."""
+    spec.supported = not spec.gaps
+    if spec.gaps:
+        return
+    if spec.format not in SUPPORTED_MODELS.get(spec.model_type, []):
+        spec.notes.append(f"{spec.model_type}/{spec.format} is not in supported_models.json "
+                          "-- loadable but untested")
 
 
 def sizes(spec: ModelSpec) -> ModelSpec:

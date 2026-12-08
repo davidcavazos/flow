@@ -24,10 +24,15 @@ def load(spec, options: dict | None = None) -> Model:
     module, _config, model = tree.build(spec.model_type, spec.config, spec.arch)
     sources = {file.name: mx.load(str(file)) for file in spec.files}
     flat = {name: array for file in sources.values() for name, array in file.items()}
-    streamed = set(spec.stream_kinds)
-    mlx_vlm.utils.load_model_weights(
-        model, spec.config, {n: a for n, a in flat.items() if n not in streamed},
-        str(spec.path), strict=False)
+    # only the names the stores own are left out; a kind whose budget covers its whole set stays
+    # resident and loads through the ordinary path
+    streamed = set(stream.streaming(spec, options))
+    resident = {n: a for n, a in flat.items() if n not in streamed}
+    # mlx-vlm's load sanitizes before installing -- the model's sanitize stacks the routed experts
+    # into their fused modules, offsets the zero-centred norms, and drops the MTP block; skipping it
+    # leaves the experts at init. The streamed experts are not here to be stacked: the store owns them
+    resident = mlx_vlm.utils.sanitize_weights(model, resident)
+    mlx_vlm.utils.load_model_weights(model, spec.config, resident, str(spec.path), strict=False)
     stores = stream.setup(model, spec, options)
     return _with_drafter(Model(spec=spec, model=model, tokenizer=Processor(spec.tokenizer),
                                stores=stores, keep=(sources,)), spec, options)
