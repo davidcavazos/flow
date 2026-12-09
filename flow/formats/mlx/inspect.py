@@ -1,18 +1,23 @@
-"""What an MLX checkpoint is: its ``config.json`` and the safetensors headers. Nothing loaded."""
+"""What an MLX checkpoint is: its ``config.json`` and the safetensors headers. Nothing loaded.
+
+The streaming plan is not decided here -- ``flow.inspect.sizes`` asks the spec (format-agnostic);
+this plugin only states the file's facts."""
 
 import json
 import struct
 from pathlib import Path
 
-from flow.runtime import partition
 from flow.spec import ModelSpec, TensorRef
 
 
-def safetensors_header(path) -> dict:
-    """The header JSON: ``{name: {dtype, shape, data_offsets}}`` -- the file's own index."""
+def safetensors_header(path) -> tuple[dict, int]:
+    """The header JSON -- ``{name: {dtype, shape, data_offsets}}``, the file's own index -- and
+    where the payload begins (8 bytes of length plus the header itself): ``data_offsets`` are
+    payload-relative, and the store reads absolute file offsets."""
     with open(path, "rb") as f:
         n = struct.unpack("<Q", f.read(8))[0]
-        return json.loads(f.read(n))
+        raw = f.read(n)
+    return json.loads(raw), 8 + n
 
 
 def inspect(path) -> ModelSpec:
@@ -27,23 +32,20 @@ def inspect(path) -> ModelSpec:
     spec.config = config
     spec.model_type = config.get("model_type", "")
     for f in files:
-        for name, entry in safetensors_header(f).items():
+        header, payload = safetensors_header(f)
+        for name, entry in header.items():
             if name == "__metadata__":
                 continue
             start, end = entry["data_offsets"]
-            spec.tensors[name] = TensorRef(name=name, file=str(f), offset=start,
+            spec.tensors[name] = TensorRef(name=name, file=str(f), offset=payload + start,
                                            nbytes=end - start, shape=tuple(entry["shape"]),
                                            dtype=entry["dtype"].lower(), target=name)
     spec.notes = ["config: the checkpoint's own config.json",
                   "name map: the checkpoint's own names"]
     spec.on_disk_bytes = sum(r.nbytes for r in spec.tensors.values())
-    # mlx-vlm's own partition: the routed experts are what can live on SSD instead of in memory.
     # The MTP block's tensors are marked here and stream nowhere -- the drafter owns them (flow.mtp)
     mtp_names = sorted(n for n in spec.tensors if n.startswith("mtp."))
     if mtp_names:
         spec.mtp = {"names": mtp_names,
                     "bytes": sum(spec.tensors[n].nbytes for n in mtp_names)}
-    spec.stream_kinds = {n: "expert" for n in
-                         {s for v in partition.plan(list(spec.tensors))["experts"].values()
-                          for _key, s, _mode in v}}
     return spec

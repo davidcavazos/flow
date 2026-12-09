@@ -9,6 +9,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+# a subprocess per case, and rarely touched: out of the fast default run (`pytest -m imports`)
+pytestmark = pytest.mark.imports
+
 # the marks install() leaves: the coordinator hooks and the memory-profile widening
 CHECK = ("from mlx_vlm import apc_coordinator\n"
          "import mlx_vlm.models.cache as mcache\n"

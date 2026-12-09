@@ -41,12 +41,16 @@ def mark_supported(spec: ModelSpec) -> None:
 
 
 def sizes(spec: ModelSpec) -> ModelSpec:
-    """The streamable set and what is left when it is not in memory -- the plugin names the first,
-    the budget decides the second, and every number a run quotes comes from here. The MTP block
-    streams nowhere: the drafter owns those tensors, so they count as resident."""
-    if spec.mtp.get("names"):
-        mtp = set(spec.mtp["names"])
-        spec.stream_kinds = {n: k for n, k in spec.stream_kinds.items() if n not in mtp}
+    """The streamable set and what is left when it is not in memory -- every number a run quotes
+    comes from here. The planner names the candidates (``spec.plan_streams``, format-agnostic, MTP
+    block excluded -- the drafter owns those tensors); the codec gate decides which the store can
+    serve; the budget decides the rest at load."""
+    candidates = spec.plan_streams()
+    spec.stream_kinds = {n: k for n, k in candidates.items() if spec.stream_eligible(spec.tensors[n])}
+    blocked = sorted({candidates[n] for n in candidates if n not in spec.stream_kinds})
+    if blocked:
+        spec.notes.append(f"{'/'.join(blocked)} tensors are resident: the checkpoint is not "
+                          f"quantized, and the store serves codec bytes only")
     spec.streamed = sorted(spec.stream_kinds)
     spec.streamable_bytes = sum(spec.tensors[n].nbytes for n in spec.streamed)
     spec.resident_bytes = spec.on_disk_bytes - spec.streamable_bytes

@@ -162,6 +162,26 @@ class ModelSpec:
         """Experts one call routes -- the floor a cache is clamped up to is two calls' worth."""
         return int(self.summary()["experts_per_token"] or 1)
 
+    def plan_streams(self) -> dict:
+        """What the model could stream: ``{tensor name: kind}``, decided format-agnostically
+        (:func:`flow.runtime.partition.detect`) off the canonical names and the config, and keyed
+        by the file's own names -- where the store looks up the bytes. The plan carries no
+        format-specific knowledge: the canonical -> format-specific mapping is ``TensorRef``."""
+        from .runtime import partition
+        return partition.detect(self)
+
+    def quantized(self) -> bool:
+        """The checkpoint carries quantized weights: a config quantization block (mlx packs its
+        codec there; a gguf states its codecs per tensor, so this is mlx's half of the gate)."""
+        return bool(self.config.get("quantization") or self.config.get("quantization_config"))
+
+    def stream_eligible(self, ref) -> bool:
+        """Whether one tensor's bytes can live in a store: a codec tensor (the store hands the
+        gather kernels the file's own bytes), or part of a quantized checkpoint -- mlx's packed
+        weights are u32 with the codec spelled in the config, not in the dtype."""
+        from mlx_kquant.codec_geometry import CODEC_GEOMETRY
+        return ref.dtype in CODEC_GEOMETRY or self.quantized()
+
     def plan(self, settings=None):
         """The run plan: what loading would cost, whether it fits, and the args to run with.
         Pure -- nothing is loaded; :meth:`flow.plan.ModelPlan.load` is where that happens."""

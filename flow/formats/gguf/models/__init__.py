@@ -25,10 +25,6 @@ fill any of these, all optional:
 ``SPLIT`` / ``split_rows(suffix, config)``
     The reverse: file suffix -> the suffixes stacked inside it, in stack order, and how many rows of
     the stack each one takes. A slice lands, and takes its ops, under its own suffix.
-``STREAMED``
-    The tensors the store may take instead of keeping them resident: ``{name suffix: budget}``, a
-    budget being ``"expert"`` (the expert stacks) or ``"ngram"`` (the n-gram table). An architecture with
-    neither has no table, and everything it has is resident.
 ``MODEL_TYPE``
     The mlx-vlm module to use when the config names a nested text config instead.
 ``CHECKPOINTS``

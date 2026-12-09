@@ -137,6 +137,58 @@ class StreamingEmbedding(KQuantEmbedding):
         return super().__call__(mx.array(self.store.slots_for(self.tname, rows), dtype=mx.int32))
 
 
+class StreamingAffineEmbedding(nn.Module):
+    """The n-gram leaf for an affine-quantized table (mlx's): the packed rows, their scales and
+    their biases are three store arenas, gathered by row and dequantized with mlx. The store serves
+    each shard its own rows, so the indices ShardedEmbedding hands the leaf are already local and
+    ``offset`` is where this shard sits in the whole table (zero when the store owns the shard).
+    """
+
+    def __init__(self, store, group, scales, biases, offset, group_size, bits):
+        super().__init__()
+        self.store, self.tname, self.offset = store, group, offset
+        self.sg, self.bg = scales, biases
+        self.group_size, self.bits = group_size, bits
+        self.weight, _ = store.arenas[group]
+        self._scales, _ = store.arenas[scales]
+        self._biases, _ = store.arenas[biases]
+
+    def __call__(self, x):
+        rows = [self.offset + int(i) for i in mx.array(x).reshape(-1).tolist()]
+        w = self.weight[mx.array(self.store.slots_for(self.tname, rows), dtype=mx.int32)]
+        s = self._scales[mx.array(self.store.slots_for(self.sg, rows), dtype=mx.int32)]
+        b = self._biases[mx.array(self.store.slots_for(self.bg, rows), dtype=mx.int32)]
+        return mx.dequantize(w, s, b, group_size=self.group_size, bits=self.bits)
+
+
+def install_ngram(model, swaps: dict, store) -> int:
+    """Swap the n-gram table's leaves -- ``{leaf path: swap}`` from :func:`flow.stream.shards_for`.
+    A codec table (a gguf) answers through mlx-kquant's gather, the file's wire bytes being the
+    kernel's own; an affine triple (mlx) gathers packed rows, scales and biases from the store and
+    dequantizes with mlx. Keyed on the module path like the rest of the swaps here."""
+    from mlx_kquant.codec_geometry import CODEC_GEOMETRY
+    from mlx.utils import tree_map_with_path
+
+    n = [0]
+
+    def replace(path, module):
+        swap = swaps.get(f"{path}.weight")
+        if swap is None or isinstance(module, (KQuantEmbedding, StreamingEmbedding)):
+            return module               # not this table's leaf, or already streaming
+        n[0] += 1
+        if swap["codec"] in CODEC_GEOMETRY:
+            shape = swap["shape"]
+            return StreamingEmbedding(shape[0], shape[1], swap["codec"], store,
+                                      swap["group"], swap["offset"])
+        quant = swap["quant"]
+        return StreamingAffineEmbedding(store, swap["group"], swap["scales"], swap["biases"],
+                                        swap["offset"], quant["group_size"], quant["bits"])
+
+    leaves = tree_map_with_path(replace, model.leaf_modules(), is_leaf=nn.Module.is_module)
+    model.update_modules(leaves)
+    return n[0]
+
+
 # ------------------------------------------------------------------ the swaps (keyed on module path)
 
 def install(model, swaps: dict, store=None) -> int:

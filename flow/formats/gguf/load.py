@@ -30,7 +30,7 @@ from . import models
 
 def load(spec, options: dict | None = None) -> Model:
     options = options or {}
-    _module, _config, model = tree.build(spec.model_type, spec.config, spec.arch)
+    _module, _config, model = tree.build(spec.model_type, mtp.target_config(spec, options), spec.arch)
 
     # mlx-kquant's loader once per file, skipping only the names the stores own -- a kind whose
     # budget covers its whole set stays resident and loads through the ordinary path

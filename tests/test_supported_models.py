@@ -1,5 +1,11 @@
 """Supported-model tests: tiny-random checkpoints, flow against a pure mlx-vlm baseline.
 
+These are marked ``models`` and stay out of the fast default run: ``pytest -m models`` runs just
+them, and ``pytest -m models -n 4`` spreads them across workers (each worker is its own process,
+so the open-file budget -- mlx-vlm memmaps ~130 PLE shards per model -- is per worker; see
+``tests/conftest.py``). The baseline caches logits and dtypes, never the model, so fds do not
+accumulate as the list grows.
+
 For each model in ``MODELS``:
 
 * the HF checkpoint is downloaded to ``tests/models/<name>/`` (cached, gitignored),
@@ -27,9 +33,11 @@ The pass/fail rule follows ``flow/supported_models.json`` (HF ``model_type`` -> 
 Failures and skips carry diagnostics -- the config diff against the HF config, the per-tensor weight
 diff, and the first layer where hidden states diverge -- so a red test says where to look.
 
-Note: expert/ngram *streaming* is not exercised here. The f32 test files carry no quantization
-codec, and flow only streams codec tensors, so the experts stay resident; the byte-range store path
-needs a quantized checkpoint, which cannot be compared bit-for-bit.
+Note: expert/ngram *streaming* is not exercised here beyond its plan. The f32 test files carry
+no quantization codec, and the store serves codec bytes, so the experts stay resident; the
+byte-range store path needs a quantized checkpoint, which cannot be compared bit-for-bit. What
+this suite does check, per ``test_stream_detection``: the planner detects what config.json says
+the model has -- experts and/or the n-gram table -- on both formats.
 """
 
 import json
@@ -46,7 +54,8 @@ from mlx.utils import tree_flatten
 import mlx_vlm
 
 from flow.engine import load as flow_load
-from flow.inspect import SUPPORTED_MODELS, inspect as flow_inspect, supported_key
+from flow.inspect import SUPPORTED_MODELS, inspect as flow_inspect
+from flow.runtime import mtp
 from flow.settings import Settings
 
 MODELS = ["tiny-random/qwen3.5", "tiny-random/qwen3.5-moe", "tiny-random/qwen4-moe"]
@@ -106,16 +115,31 @@ def gguf(hf_dir):
 
 @pytest.fixture(scope="module")
 def baseline(hf_dir):
-    """Load the checkpoint with pure mlx-vlm (once) and return (model, logits)."""
+    """Pure mlx-vlm baseline: the logits and the dtype policy are computed once and cached; the
+    model itself is not kept. A PLE model memmaps ~130 shards -- each an open file -- so caching
+    the model would exhaust the fd limit as the model list grows. ``get`` returns
+    ``(logits, dtype_policy, load_model)``; ``load_model()`` reloads on demand, and only
+    ``_diagnose`` (the failure path) needs the model."""
     computed = {}
 
     def get(repo_id: str):
         if repo_id not in computed:
             model, _proc = mlx_vlm.utils.load(str(hf_dir(repo_id)))
             model.eval()
-            computed[repo_id] = (model, _logits(model, IDS))
+            logits = _logits(model, IDS)
+            policy = {k: v.dtype for k, v in tree_flatten(model.parameters())}
+            # the model goes out of scope here: its memmapped shards are released
+            computed[repo_id] = (logits, policy,
+                                 lambda repo_id=repo_id: _load_baseline(hf_dir, repo_id))
         return computed[repo_id]
     return get
+
+
+def _load_baseline(hf_dir, repo_id):
+    """A fresh pure mlx-vlm baseline model -- the failure path's diagnose needs it."""
+    model, _proc = mlx_vlm.utils.load(str(hf_dir(repo_id)))
+    model.eval()
+    return model
 
 
 # --------------------------------------------------------------------------- helpers
@@ -141,13 +165,13 @@ def _set_param(root, path, value):
     setattr(mod, parts[-1], value)
 
 
-def _cast_to_policy(flow_model, base_model):
+def _cast_to_policy(flow_model, policy):
     """Cast flow's weights to the baseline's dtype, by name, so the comparison isolates flow's
-    pipeline from the GGUF-vs-HF precision difference."""
-    base = dict(tree_flatten(base_model.parameters()))
+    pipeline from the GGUF-vs-HF precision difference. ``policy`` is the baseline's
+    ``{name: dtype}`` -- the dtypes alone, so the baseline model need not be held."""
     for k, v in tree_flatten(flow_model.parameters()):
-        if k in base and v.dtype != base[k].dtype:
-            _set_param(flow_model, k, v.astype(base[k].dtype))
+        if k in policy and v.dtype != policy[k]:
+            _set_param(flow_model, k, v.astype(policy[k]))
 
 
 def _text_config(cfg: dict) -> dict:
@@ -240,17 +264,17 @@ def _diagnose(spec, hf_dir, base_model, flow_model) -> str:
 
 
 def _listed(spec, fmt: str) -> bool:
-    return fmt in SUPPORTED_MODELS.get(supported_key(spec), [])
+    return fmt in SUPPORTED_MODELS.get(spec.model_type, [])
 
 
-def _check(fmt, spec, base_model, base_logits, got_logits, hf_dir, flow_model):
+def _check(fmt, spec, load_model, base_logits, got_logits, hf_dir, flow_model):
     """Apply the supported_models.json rule; raise/skip with diagnostics on the informative cases."""
     match = np.array_equal(base_logits, got_logits)
     listed = _listed(spec, fmt)
     if listed and match:
         return
-    report = _diagnose(spec, hf_dir, base_model, flow_model)
-    key = supported_key(spec)
+    report = _diagnose(spec, hf_dir, load_model(), flow_model)
+    key = spec.model_type
     if listed and not match:
         pytest.fail(f"{key}/{fmt} is listed as supported but does not match.\n{report}")
     if not listed and match:
@@ -262,34 +286,37 @@ def _check(fmt, spec, base_model, base_logits, got_logits, hf_dir, flow_model):
 
 # --------------------------------------------------------------------------- tests
 
+@pytest.mark.models
 @pytest.mark.parametrize("repo_id", MODELS)
 def test_flow_mlx(repo_id, hf_dir, baseline):
     """flow's MLX path must reproduce the mlx-vlm baseline bit-for-bit."""
     src = hf_dir(repo_id)
-    base_model, base_logits = baseline(repo_id)
+    base_logits, _policy, load_model = baseline(repo_id)
     spec = flow_inspect(str(src))
     if spec.gaps:
         _unsupported_skip(spec, "mlx", f"inspect gaps: {'; '.join(spec.gaps)}")
     model = flow_load(spec)
     model.model.eval()
-    _check("mlx", spec, base_model, base_logits, _logits(model.model, IDS), src, model.model)
+    _check("mlx", spec, load_model, base_logits, _logits(model.model, IDS), src, model.model)
 
 
+@pytest.mark.models
 @pytest.mark.parametrize("repo_id", MODELS)
 def test_flow_gguf(repo_id, hf_dir, gguf, baseline):
     """flow's GGUF path must reproduce the baseline bit-for-bit (after dtype alignment)."""
     src = hf_dir(repo_id)
     main, _mmproj = gguf(repo_id)
-    base_model, base_logits = baseline(repo_id)
+    base_logits, policy, load_model = baseline(repo_id)
     spec = flow_inspect(str(main))
     if spec.gaps:
         _unsupported_skip(spec, "gguf", f"inspect gaps: {'; '.join(spec.gaps)}")
     model = flow_load(spec)
     model.model.eval()
-    _cast_to_policy(model.model, base_model)
-    _check("gguf", spec, base_model, base_logits, _logits(model.model, IDS), src, model.model)
+    _cast_to_policy(model.model, policy)
+    _check("gguf", spec, load_model, base_logits, _logits(model.model, IDS), src, model.model)
 
 
+@pytest.mark.models
 @pytest.mark.parametrize("repo_id", MODELS)
 def test_mtp_generation(repo_id, hf_dir, gguf):
     """The MTP drafter is speculative: mtp on and off must emit the same tokens."""
@@ -298,6 +325,8 @@ def test_mtp_generation(repo_id, hf_dir, gguf):
     spec = flow_inspect(str(main))
     if spec.gaps or not spec.mtp.get("names"):
         pytest.skip(f"{repo_id}: no MTP block or inspect gaps")
+    if mtp.splitter_for(spec) is None:
+        pytest.skip(f"{repo_id}: mlx-vlm has no MTP splitter for {spec.model_type!r}")
 
     def run(mtp):
         model = flow_load(spec, Settings(mtp=mtp))
@@ -311,7 +340,50 @@ def test_mtp_generation(repo_id, hf_dir, gguf):
     assert on == off, f"mtp on/off diverge:\n  off: {off!r}\n  on:  {on!r}"
 
 
+def _config_streams(cfg: dict) -> set:
+    """What config.json says the model has: experts iff ``num_experts`` > 1, an n-gram table iff
+    it declares PLE. Derived from the config, not an arch dictionary, so supporting a new
+    architecture needs no change here."""
+    t = _text_config(cfg)
+    want = set()
+    if (t.get("num_experts") or 0) > 1:
+        want.add("expert")
+    if "ple_layer_ids" in t or "ple_layer_ids" in cfg:
+        want.add("ngram")
+    return want
+
+
+@pytest.mark.models
+@pytest.mark.parametrize("repo_id", MODELS)
+def test_stream_detection(repo_id, hf_dir, gguf):
+    """The streaming plan must detect what config.json says the model has -- experts and/or the
+    n-gram table -- on both formats. Detection is codec-independent: a native-dtype checkpoint
+    still plans its streamable set; the codec gate keeps it resident at load."""
+    src = hf_dir(repo_id)
+    want = _config_streams(json.loads((Path(src) / "config.json").read_text()))
+    main, _mmproj = gguf(repo_id)
+    for path, fmt in ((src, "mlx"), (main, "gguf")):
+        spec = flow_inspect(str(path))
+        plan = spec.plan_streams()
+        got = {k for k in plan.values()}
+        if got != want:
+            missing = sorted(want - got)
+            extra = sorted(got - want)
+            pytest.fail(
+                f"{spec.model_type}/{fmt}: config says the model has {sorted(want)}, the "
+                f"streaming plan detected {sorted(got)}"
+                + (f" -- missing {missing}" if missing else "")
+                + (f" -- unexpected {extra}" if extra else "")
+                + "; check flow.runtime.partition's EXPERT_RE/NGRAM_RE against the file's "
+                  "tensor names")
+        # stream_kinds is the plan through the codec gate: never more than the plan, and the
+        # whole plan when the checkpoint is quantized
+        assert set(spec.stream_kinds) <= set(plan)
+        if spec.quantized():
+            assert set(spec.stream_kinds) == set(plan)
+
+
 def _unsupported_skip(spec, fmt, why):
     if _listed(spec, fmt):
-        pytest.fail(f"{supported_key(spec)}/{fmt} is listed as supported but cannot load: {why}")
-    pytest.skip(f"{supported_key(spec)}/{fmt} is not supported: {why}")
+        pytest.fail(f"{spec.model_type}/{fmt} is listed as supported but cannot load: {why}")
+    pytest.skip(f"{spec.model_type}/{fmt} is not supported: {why}")

@@ -48,6 +48,7 @@ from mlx_kquant.codec_geometry import CODEC_GEOMETRY
 from mlx_vlm.moe_offload import PEREXPERT_RE, STACKED_FUSED_RE, STACKED_RE
 
 from flow.settings import Settings
+from . import partition
 from .dtypes import ELEMENT_BYTES, MLX_DTYPE, bytes_per_row
 
 # macOS's own cache knobs, the fcntl commands from <sys/fcntl.h>
@@ -72,14 +73,21 @@ def itemsize(ref) -> int:
 def group_of(name: str) -> tuple:
     """``(group, item, layer, proj, kind)`` for one spec name, grouped the way mlx-vlm spells it: a
     name that names a single item reports the item; a name that names a whole group (a stack, a
-    fused stack) reports ``None`` and its items are its own slices. A name that is no expert
-    tensor's -- a lookup table -- is its own group, and its items are its rows."""
+    fused stack) reports ``None`` and its items are its own slices. A shard of the n-gram table is
+    its own group of rows, keyed so the shard's weight/scales/biases resolve together. A name that
+    is no expert tensor's -- a lookup table -- is its own group, and its items are its rows."""
     for regex in (PEREXPERT_RE, STACKED_FUSED_RE, STACKED_RE):
         m = regex.match(name)
         if m:
             group = f"layers.{int(m['layer'])}.{m['proj']}.{m['kind']}"
             j = m.groupdict().get("j")
             return group, (int(j) if j is not None else None), int(m["layer"]), m["proj"], m["kind"]
+    m = partition.NGRAM_SHARD_RE.match(name)
+    if m:
+        # one row shard's tensor: its rows are the group's items, and the layer key ties the
+        # shard's weight/scales/biases together so one lookup resolves all three
+        return (f"ngram.{m['container']}.{m['j']}.{m['kind']}", None,
+                f"ngram.{m['container']}.{m['j']}", None, m["kind"])
     return name, None, None, None, None
 
 
@@ -242,7 +250,9 @@ class Store:
         for group, spec in groups.items():
             n = self.plan[group][0]
             arr, view = kq.arena_alloc([n] + list(spec["shape"]), spec["itemsize"])
-            if spec["itemsize"] > 1:                # a native dtype: the arena is bytes until viewed
+            if spec["itemsize"] > 1 and spec["dtype"] in MLX_DTYPE:
+                # a native float dtype: the arena is bytes until viewed; an integer one (mlx's
+                # packed weights are u32) is already what the kernel wants
                 arr = arr.view(MLX_DTYPE[spec["dtype"]])
             self.arenas[group] = (arr, view)
             if self.pin and view.nbytes:
@@ -399,6 +409,12 @@ class Store:
     def row(self, group, item) -> mx.array:
         """One item's arena row -- what the kernels consume."""
         return self.arenas[group][0][self.hot[group][item]]
+
+    def global_scale(self, layer_id, j, projection):
+        """NVFP4's per-expert global scale, in mlx-vlm's ``(scale, divide)`` shape. flow's stores
+        serve none: a gguf codec keeps its scales inside the wire bytes, and mlx's affine has
+        none -- so there is nothing to return, and mlx-vlm's per-path resolution sees that."""
+        return (None, False)
 
     def codec(self, group) -> str:
         return self.groups[group]["codec"]

@@ -12,24 +12,15 @@ use. A negative budget asks for full residency outright. (mlx-vlm reads its own 
 residency; flow's zero is the floor, so the clamp happens here, before mlx-vlm sees the number.)
 
 One definition, used by the stores, the run guard, the server's ledger and ``flow inspect``, so the
-four cannot disagree. Which names may stream at all is decided here too (:func:`kinds`), against the
-architecture's table -- a format supplies the table, not the rule.
+four cannot disagree. Which names may stream at all is the spec's decision
+(:meth:`flow.spec.ModelSpec.plan_streams`, format-agnostic); what actually streams is decided here,
+against the budgets.
 """
 
 from mlx.utils import tree_flatten
-from mlx_kquant.codec_geometry import CODEC_GEOMETRY
 
 from flow.settings import Settings
 from . import experts, partition, store
-
-
-def kinds(spec, table: dict) -> dict:
-    """``{name: kind}`` for the tensors a model may stream: the architecture's table -- ``{name
-    suffix: kind}`` -- matched against the file's own names. Only a codec tensor can live in a store:
-    the store hands the gather kernels the file's own bytes."""
-    return {n: next(k for s, k in table.items() if n.endswith(s))
-            for n, r in spec.tensors.items()
-            if any(n.endswith(suffix) for suffix in table) and r.dtype in CODEC_GEOMETRY}
 
 
 def sizes(spec) -> dict:
@@ -125,34 +116,76 @@ def setup(model, spec, settings: dict, leaves=None) -> dict:
 
 def ngram(model, spec, names: list, budget: int, settings: dict, leaves) -> object:
     """The n-gram table's arena: the store reads it a row at a time and the leaves it installs answer
-    through mlx-kquant's kernels. The tree keeps the table split into shards so a lookup touches only
-    the shards its indices fall in, so each leaf is told where its slice of the rows starts before the
-    store is built."""
+    through the kernels their codec wants -- mlx-kquant's gather for a gguf codec, mlx's dequantize
+    for an affine triple. The tree keeps the table split into shards so a lookup touches only the
+    shards its indices fall in."""
     engine = store.build(spec, names, "ngram", budget, settings)
-    leaves.install(model, shards_for(model, spec, names), engine)
+    leaves.install_ngram(model, shards_for(model, spec, names), engine)
     engine.wire()
     return engine
 
 
 def shards_for(model, spec, names: list) -> dict:
-    """One tensor, many leaves: each shard leaf owns a slice of the whole tensor's rows, so it is told
-    where its slice starts and the store keeps the whole tensor's byte ranges. The shards are found
-    by shape -- ``<container>.shards.<j>.weight``, :mod:`flow.plan`'s rule -- because the file's
-    name for the table is not the tree's path to it."""
+    """What each tree leaf of the n-gram table streams: ``{leaf path: swap}``, the swap carrying the
+    store group(s) the leaf answers through, its rows' dtype and shape, and the row offset it adds.
+    Two shapes of file, one rule:
+
+    * a **flat table** (gguf: one tensor, the store's group is its whole rows) -- every shard leaf
+      owns a slice of the rows and is told where its slice starts;
+    * **per-shard tensors** (mlx: ``<container>.shards.<j>.{weight,scales,biases}``) -- each shard
+      is its own group, so the leaf's offset is zero and the scales/biases groups ride beside it
+      when the codec keeps them outside the wire.
+
+    The shards are found by shape -- ``<container>.shards.<j>.weight``, :mod:`flow.plan`'s rule --
+    because the file's name for the table is not always the tree's path to it."""
     containers = partition.shards([p for p, _ in tree_flatten(model.leaf_modules())])
     assert containers, "the n-gram table streams, but the tree has no sharded embedding for it"
     params = dict(tree_flatten(model.parameters()))
-    out: dict = {}
+    per_shard: dict = {}
+    flat: list = []
     for name in names:
         ref = spec.tensors[name]
-        group = store.group_of(ref.target)[0]      # the key the store's arenas answer under
+        m = partition.NGRAM_SHARD_RE.match(ref.target)
+        if m:
+            per_shard.setdefault(m["container"], {}).setdefault(int(m["j"]), {})[m["kind"]] = (
+                store.group_of(ref.target)[0], ref)
+        else:
+            flat.append((store.group_of(ref.target)[0], ref))
+    out: dict = {}
+    for container, shards in per_shard.items():
+        assert container in containers, f"{container}: the tree has no sharded embedding for it"
+        leaves_of = containers[container]           # the leaves, in shard order
+        for j, kinds in sorted(shards.items()):
+            group, ref = kinds["weight"]
+            out[leaves_of[j]] = {
+                "group": group, "codec": ref.dtype, "shape": tuple(ref.shape), "offset": 0,
+                "scales": kinds.get("scales", (None, None))[0],
+                "biases": kinds.get("biases", (None, None))[0],
+                "quant": _shard_quant(spec, ref.target)}
+    for group, ref in flat:
         for tensors in containers.values():
             run = 0
             for tensor in tensors:
                 shape = tuple(params[tensor].shape)
-                out[tensor] = (group, ref.dtype, shape, run)
+                out[tensor] = {"group": group, "codec": ref.dtype, "shape": shape, "offset": run,
+                               "scales": None, "biases": None, "quant": None}
                 run += shape[0]
             # the tree's shards may cover a prefix of the file's table: the file pads it past
             # what any head indexes, and the padding sits at the tail
             assert run <= ref.shape[0], (run, ref.shape[0])
     return out
+
+
+def _shard_quant(spec, target: str) -> dict:
+    """The shard's quantization, as the config spells it -- the per-path entry (under every spelling
+    that names the shard, the way mlx-vlm resolves them), else the checkpoint's default."""
+    quant = spec.config.get("quantization") or spec.config.get("quantization_config") or {}
+    module = target[: -len(".weight")] if target.endswith(".weight") else target
+    spellings = [module]
+    if "model." in module:
+        spellings.append(module[module.index("model."):])
+    for key in dict.fromkeys(spellings):
+        hit = quant.get(key)
+        if hit:
+            return {"group_size": int(hit["group_size"]), "bits": int(hit["bits"])}
+    return {"group_size": int(quant.get("group_size", 64)), "bits": int(quant.get("bits", 4))}

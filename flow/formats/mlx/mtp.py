@@ -9,10 +9,10 @@ from flow.runtime import mtp
 
 
 def load(spec, settings, arrays=None, codecs=None):
-    """``(drafter, kind, keep)`` -- the splitter loads and builds in one pass."""
-    from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
-
-    splitter = get_mtp_splitter(source_config=spec.config)
+    """``(drafter, kind, keep)`` -- the splitter loads and builds in one pass. Resolution goes
+    through :func:`flow.runtime.mtp.splitter_for`, which knows a production model_type's aliases;
+    the raw registry lookup would not find qwen4_moe."""
+    splitter = mtp.splitter_for(spec)
     if splitter is None:
         return None
     return splitter.load(spec.path, source_config=spec.config), mtp.kind_for(spec), None

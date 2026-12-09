@@ -123,9 +123,6 @@ OPS = {name: ("minus_one",) for name in [
 # the gated-delta projections are tiled the same way qwen35's are
 REORDER = qwen35moe.REORDER
 
-# the expert stacks and the n-gram table, the same two the store takes on qwen35
-STREAMED = qwen35moe.STREAMED | {"per_layer_token_embd.weight": "ngram"}
-
 # the indexer's one fused Linear, which the file writes as two tensors -- the rows are joined in
 # the order the module wants them, which is the converter's order, not the file's
 FUSED = {".self_attn.indexer.index_qk_proj.weight":

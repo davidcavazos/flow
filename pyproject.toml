@@ -28,6 +28,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest",
+    "pytest-xdist",
     "huggingface_hub",
     # test_supported_models: qwen4-moe custom tokenizer for baseline mlx-vlm load
     "tiktoken",
@@ -42,3 +43,18 @@ include = ["flow*"]
 
 [tool.setuptools.package-data]
 flow = ["supported_models.json"]
+
+[tool.pytest.ini_options]
+# The default run is the fast unit tests. The slow suites stay out of it and run on demand:
+#   pytest -m all        everything
+#   pytest -m models     tiny-random supported-model tests (download/convert/load; add -n 4 to
+#                        spread across workers -- each is its own process, so the open-file budget
+#                        is per worker; see tests/conftest.py)
+#   pytest -m imports    the import-order matrix (a subprocess per case)
+# Every test is marked `all` by tests/conftest.py, so `-m all` is the whole suite.
+markers = [
+    "all: every test -- `pytest -m all` runs the whole suite",
+    "models: tiny-random supported-model tests (slow; hold many open files)",
+    "imports: the import-order matrix (slow; a subprocess per case)",
+]
+addopts = "-m 'not models and not imports'"

@@ -20,18 +20,68 @@ from flow.spec import ModelSpec
 
 KIND = "mtp"
 
+# mlx-vlm registers some MTP families under an architecture's experimental name, while the
+# production checkpoints use the wrapper name -- qwen4_moe re-exports qwen4_exp, and the splitter
+# and drafter are registered under qwen4_exp. These are the names mlx-vlm's MTP registry knows a
+# production model_type by; they are tried in order, once at load, when resolving MTP.
+MODEL_TYPE_ALIASES = {"qwen4_moe": ("qwen4_exp",)}
+
 
 def splitter_for(spec: ModelSpec):
     """mlx-vlm's MTP splitter for this spec's config, or None -- its own answer to "does this
     architecture have an MTP head"."""
     from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
 
-    return get_mtp_splitter(source_config=spec.config or {})
+    config = spec.config or {}
+    # mlx-vlm's own resolution first: the config's model_type, root or nested text
+    splitter = get_mtp_splitter(source_config=config)
+    if splitter is not None:
+        return splitter
+    # a production wrapper name is not a registry key -- retry under the architecture's aliases
+    for alias in MODEL_TYPE_ALIASES.get(spec.model_type, ()):
+        splitter = get_mtp_splitter(base_model_type=alias, source_config=config)
+        if splitter is not None:
+            return splitter
+    return None
+
+
+def target_config(spec: ModelSpec, options: dict):
+    """The config to build the target model from. Normally the spec's own, but when a drafter will
+    run and mlx-vlm only knows the architecture under an alias, the config declares the alias too:
+    the drafter's compatibility check reads the built model's ``model_type`` and rejects the wrapper
+    name. The spec keeps its canonical config -- only the target build sees the alias, and a run
+    with MTP off builds exactly what it always did."""
+    config = spec.config
+    alias = next(iter(MODEL_TYPE_ALIASES.get(spec.model_type, ())), None)
+    if alias is None or mode(options) == "off":
+        return config
+
+    def retype(value):
+        # qwen4_moe -> qwen4_exp, qwen4_moe_text -> qwen4_exp_text; anything else is left alone
+        return alias + value[len(spec.model_type):] \
+            if isinstance(value, str) and value.startswith(spec.model_type) else value
+
+    config = dict(config)
+    config["model_type"] = retype(config.get("model_type"))
+    text = config.get("text_config")
+    if isinstance(text, dict):
+        config["text_config"] = {**text, "model_type": retype(text.get("model_type"))}
+    return config
 
 
 def available(spec: ModelSpec) -> bool:
     """The file carries an MTP block and mlx-vlm knows how to draft with it."""
     return bool(spec.mtp.get("names")) and splitter_for(spec) is not None
+
+
+def retargets(spec: ModelSpec, options: dict) -> bool:
+    """Whether the target model must be built declaring an alias: a drafter will run (MTP on, or
+    auto with an MTP block mlx-vlm can draft) and mlx-vlm only knows the architecture under an
+    alias. The MLX loader uses this to route such a run through flow's tree build -- which applies
+    :func:`target_config` -- instead of mlx-vlm's own loader, which reads the on-disk config and
+    cannot take the alias."""
+    return (mode(options) != "off" and spec.model_type in MODEL_TYPE_ALIASES
+            and available(spec))
 
 
 def build(spec: ModelSpec):

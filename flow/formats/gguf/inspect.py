@@ -1,8 +1,10 @@
-"""What a GGUF is, from its headers alone: the config, the tensors and their byte ranges."""
+"""What a GGUF is, from its headers alone: the config, the tensors and their byte ranges.
+
+The streaming plan is not decided here -- ``flow.inspect.sizes`` asks the spec (format-agnostic);
+this plugin only states the file's facts."""
 
 from pathlib import Path
 
-from flow.runtime import stream
 from flow.spec import ModelSpec, TensorRef
 from . import config, header, models, names
 
@@ -38,7 +40,6 @@ def inspect(path) -> ModelSpec:
     module = models.get(spec.arch)
     spec.model_type = getattr(module, "MODEL_TYPE", "") or spec.config.get("model_type", "")
     spec.on_disk_bytes = sum(r.nbytes for r in spec.tensors.values())
-    spec.stream_kinds = stream.kinds(spec, getattr(module, "STREAMED", {}))
     # the MTP block is the layers after the decoder stack: an architecture that declares MTP names
     # them here, and they stream nowhere -- the drafter owns them (flow.mtp)
     if spec.config and (hasattr(module, "MTP_SPECIAL") or hasattr(module, "MTP_SPLIT")):

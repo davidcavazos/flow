@@ -4,9 +4,10 @@ mlx-vlm's path is ``plan()`` -> an on-disk repack -> ``ExpertStore`` -> ``patch_
 the one part flow cannot afford (a model big enough to need streaming would need a second copy on
 disk), so this module keeps the other three and feeds them the file the model came from: mlx-vlm's
 ``plan()`` partitions the names, flow's store (:mod:`flow.store`) serves the byte ranges it names,
-and mlx-vlm's ``patch_model`` swaps the switch layers -- through its own ``OffloadedSwitchGLU``, with
-one addition: a GGUF's codecs are mlx-kquant's, not mlx's, so :meth:`Switch._proj` routes those to
-mlx-kquant's kernel and leaves everything mlx knows to mlx.
+and mlx-vlm's ``patch_model`` swaps the switch layers. A GGUF's codecs are mlx-kquant's, so those
+experts answer through flow's own leaves (:mod:`flow.leaves`); the patch path -- ``Switch``, below --
+is mlx's affine experts, chunked to the arena because flow's store is arena-bounded and mlx-vlm's
+``OffloadedSwitchGLU`` resolves a whole call's experts at once.
 
 The two files mlx-vlm reads from the offload directory (``config.json``, ``offload_index.json``) are
 handed to it by :func:`patch`, which is what the shim there is for: the partition and the per-path
@@ -16,7 +17,8 @@ quantization are built here, from the spec.
 import io
 import json
 
-import mlx_kquant as kq
+import numpy as np
+import mlx.core as mx
 from mlx.utils import tree_flatten
 from mlx_kquant.codec_geometry import CODEC_GEOMETRY
 from mlx_vlm import moe_offload
@@ -26,17 +28,34 @@ from . import partition as streaming_plan
 
 
 class Switch(OffloadedSwitchGLU):
-    """mlx-vlm's offloaded switch layer, with the ggml codecs routed to mlx-kquant.
+    """mlx-vlm's offloaded switch layer, with the call chunked to the arena.
 
-    mlx's quantized matmul knows mlx's modes; a GGUF codec is mlx-kquant's, and the codec arrives in
-    the quant triple's mode slot (mlx-kquant's own convention). Anything else is mlx-vlm's path."""
+    mlx-vlm resolves a whole call's experts at once; flow's store is arena-bounded, and an
+    unchunked prefill routes to more experts than the arena holds -- so the call is resolved in
+    fits the arena can hold, each fit's rows evaluated before the next fit's reads overwrite the
+    arena. The rule is ``StreamingSwitch.in_fits``'s; the kernels and the stacking are mlx-vlm's."""
 
-    def _proj(self, xr, w, scales, biases, quant):
-        _gs, _bits, mode = quant
-        if mode not in CODEC_GEOMETRY:
-            return super()._proj(xr, w, scales, biases, quant)
-        y = kq.quantized_matmul(xr, w, scales, mode, transpose=True)
-        return y if biases is None else y + biases.astype(y.dtype)
+    def __call__(self, x, indices) -> mx.array:
+        lead, D = x.shape[:-1], x.shape[-1]
+        K = indices.shape[-1]
+        xf = x.reshape(-1, D)
+        idx = np.asarray(indices).reshape(-1, K)
+        N = xf.shape[0]
+        out = mx.zeros((N, K, D), dtype=x.dtype)
+        uniq = np.unique(idx)
+        groups = self.store.by_layer.get(self.layer_id, {})
+        arena = min((self.store.slots[g] for g in groups.values()), default=16)
+        for start in range(0, len(uniq), arena):
+            group = uniq[start:start + arena]
+            selected = self.store.get_many(self.layer_id, group)
+            tok, slot = np.where(np.isin(idx, group))
+            local = mx.array(np.searchsorted(group, idx[tok, slot]), dtype=mx.uint32)
+            d = self._apply_selected(xf[mx.array(tok)][:, None, :], group, local, selected)
+            # the next fit's reads overwrite the arena, so this fit's rows have to be off the
+            # buffer before they happen -- mlx would otherwise run every fit against the last's
+            mx.eval(d)
+            out = out.at[mx.array(tok), mx.array(slot)].add(d)
+        return out.reshape(*lead, K, D)
 
 
 def quantization(codecs: dict, config: dict | None = None) -> dict:

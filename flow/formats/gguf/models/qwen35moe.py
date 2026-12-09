@@ -13,9 +13,6 @@ REORDER = qwen35.REORDER
 SPLIT = qwen35.SPLIT
 split_rows = qwen35.split_rows
 
-# what the store may take instead of keeping resident, and which budget it answers to
-STREAMED = {"_exps.weight": "expert"}
-
 # the MTP block is the same nextn structure as the dense model, MoE or not
 MTP_SPECIAL = qwen35.MTP_SPECIAL
 MTP_SPLIT = qwen35.MTP_SPLIT
