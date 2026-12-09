@@ -45,11 +45,11 @@ include = ["flow*"]
 flow = ["supported_models.json"]
 
 [tool.pytest.ini_options]
-# The default run is the fast unit tests. The slow suites stay out of it and run on demand:
+# The default run is the fast unit tests, in parallel (`-n auto` -- each worker is its own
+# process, so the open-file budget is per worker; see tests/conftest.py). The slow suites stay
+# out of it and run on demand:
 #   pytest -m all        everything
-#   pytest -m models     tiny-random supported-model tests (download/convert/load; add -n 4 to
-#                        spread across workers -- each is its own process, so the open-file budget
-#                        is per worker; see tests/conftest.py)
+#   pytest -m models     tiny-random supported-model tests (download/convert/load)
 #   pytest -m imports    the import-order matrix (a subprocess per case)
 # Every test is marked `all` by tests/conftest.py, so `-m all` is the whole suite.
 markers = [
@@ -57,4 +57,4 @@ markers = [
     "models: tiny-random supported-model tests (slow; hold many open files)",
     "imports: the import-order matrix (slow; a subprocess per case)",
 ]
-addopts = "-m 'not models and not imports'"
+addopts = "-m 'not models and not imports' -n auto"

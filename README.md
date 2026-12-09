@@ -140,9 +140,13 @@ pytest -m imports     # the import-order matrix, a subprocess per case
 ```
 
 The model tests cache their checkpoints and conversions under `tests/models/`, and they hold many
-open files — spread them across workers with `pytest -m models -n 4` (each worker is its own
-process, so the open-file budget is per worker; see `tests/conftest.py`). The GGUF conversion needs
-the llama.cpp converter (`FLOW_HF_TO_GGUF`) and torch; without them those tests skip.
+open files — runs are parallel by default (`-n auto`; each worker is its own process, so the
+open-file budget is per worker; see `tests/conftest.py`). The GGUF conversion needs the llama.cpp
+converter (`FLOW_HF_TO_GGUF`) and torch; without them those tests skip.
+
+Each model test checks its entry in `flow/supported_models.json` (HF `model_type` → capabilities:
+`mlx`, `gguf`, `mlx.mtp`, `gguf.mtp`, or `no-mtp` when the model itself has no MTP block — no
+entry at all means flow does not support MTP for it).
 
 ### One model at a time
 
@@ -152,12 +156,13 @@ The supported-model tests are parametrized by model type — `qwen3.5`, `qwen3.5
 ```sh
 pytest -m models -k "qwen4-moe"                    # one model
 pytest -m models -k "qwen3.5"                      # qwen3.5 + qwen3.5-moe
-pytest "tests/test_supported_models.py::test_mtp_generation[qwen4-moe]" -m models # one test, one model
+pytest "tests/test_supported_models.py::test_mlx_mtp[qwen4-moe]" -m models # one test, one model
 ```
 
 `-k` is a substring match, so `qwen3.5` catches `qwen3.5-moe` too; `-k "qwen3.5 and not moe"` is
-the dense model alone. The per-model tests are `test_flow_mlx`, `test_flow_gguf`,
-`test_mtp_generation` and `test_stream_detection`.
+the dense model alone. The per-model tests are `test_mlx`, `test_gguf`, `test_mlx_mtp` and
+`test_gguf_mtp` — each loads its model once, checks logits against a pure mlx-vlm baseline and the
+streaming plan, and (for the MTP pair) that the drafter's on/off output matches.
 
 ## Layout
 

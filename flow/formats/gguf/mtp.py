@@ -55,17 +55,19 @@ def fill(drafter, spec, arrays, codecs) -> tuple:
     assert not perms, "the MTP block carries no packed-axis reorder"
 
     # the fused input projection (llama.cpp: mm(eh_proj, [enorm(e); hnorm(h)])) -- small, so
-    # dequantize and cut along the input into the drafter's Linear(s): two for the
-    # hyper-connection head (fc_embedding | fc_hidden), one for the single-fc architecture
+    # densify and cut along the input into the drafter's Linear(s): two for the
+    # hyper-connection head (fc_embedding | fc_hidden), one for the single-fc architecture.
+    # Only a quantized file carries a codec; an unquantized one (bf16/f32) is already dense
     for name, targets in ((prefix + k, v) for k, v in mtp_split.items()):
         wire = arrays.get(name)
-        if wire is None or codecs.get(name) is None:
+        if wire is None:
             continue
-        dense = kq.dequantize(wire, arrays.get(name[: -len(".weight")] + ".scales"),
-                              codecs[name], dtype=mx.bfloat16)
-        width = dense.shape[1] // len(targets)
+        if codecs.get(name) is not None:
+            wire = kq.dequantize(wire, arrays.get(name[: -len(".weight")] + ".scales"),
+                                 codecs[name], dtype=mx.bfloat16)
+        width = wire.shape[1] // len(targets)
         for i, target in enumerate(targets):
-            weights[target] = dense[:, i * width:(i + 1) * width]
+            weights[target] = wire[:, i * width:(i + 1) * width]
 
     install_kquant_modules(drafter, per_tensor)          # the 2-D Linears
     n_sw = leaves.install_switches(drafter, per_tensor)  # the 3-D expert stacks

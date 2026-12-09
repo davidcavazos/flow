@@ -1,43 +1,36 @@
 """Supported-model tests: tiny-random checkpoints, flow against a pure mlx-vlm baseline.
 
-These are marked ``models`` and stay out of the fast default run: ``pytest -m models`` runs just
-them, and ``pytest -m models -n 4`` spreads them across workers (each worker is its own process,
-so the open-file budget -- mlx-vlm memmaps ~130 PLE shards per model -- is per worker; see
-``tests/conftest.py``). The baseline caches logits and dtypes, never the model, so fds do not
-accumulate as the list grows.
+Marked ``models``, out of the fast default run. Each test loads its model once and runs the shared
+checks against an accumulated ``errors`` list, so a run reports everything wrong with a model, not
+just the first thing. The baseline caches logits and dtypes, never the model, so open files do not
+accumulate as the list grows (mlx-vlm memmaps ~130 PLE shards per load; see ``tests/conftest.py``).
 
-For each model in ``MODELS``:
+Four tests per model, each checking its entry in ``flow/supported_models.json``
+(HF ``model_type`` -> capability list):
 
-* the HF checkpoint is downloaded to ``tests/models/<name>/`` (cached, gitignored),
-* it is converted to unquantized f32 GGUF -- vision included as a separate ``mmproj-`` file, for
-  when flow supports vision -- and the MTP block rides along in the main file (cached),
-* a pure mlx-vlm baseline is loaded and its logits computed once.
+* ``test_mlx`` / ``test_gguf`` -- load the model once, then ``verify_model``: logits must be
+  **bit-identical** to the mlx-vlm baseline (GGUF after a dtype cast, see ``_cast_to_policy``),
+  and the streaming plan must detect what config.json says the model has (experts and/or n-gram).
+* ``test_mlx_mtp`` / ``test_gguf_mtp`` -- load with MTP on (a separate load: the drafter is built
+  at load), then ``verify_mtp``: a drafter exists and flow's MTP output equals pure mlx-vlm's MTP
+  output on the same checkpoint (the ``mtp_baseline`` fixture). The guarantee is fidelity to
+  mlx-vlm's speculative loop, not on/off equivalence: mlx-vlm's own verify path drifts from plain
+  decode at bf16/quantized precision -- an upstream property flow cannot promise and must not
+  paper over -- so the baseline is the reference. The MTP load also gets the ``verify_model``
+  checks. A checkpoint with no MTP block checks the ``"no-mtp"`` entry instead: no entry at all
+  means flow does not support MTP for the model, ``"no-mtp"`` means the model itself has none.
 
-Then, per model, flow is checked against that baseline:
+The supported_models.json rule (``_verdict``): listed and clean -> pass; listed with errors -> fail;
+unlisted with errors -> skip, errors surfaced (a correctly unsupported model is informative, not
+red); unlisted and clean -> fail (the file is stale, add the entry).
 
-* ``flow-MLX`` must be **bit-identical** (it loads the checkpoint the way mlx-vlm does),
-* ``flow-GGUF`` must be **bit-identical** after its weights are cast to the baseline's dtype --
-  the GGUF stores zero-centred norms at f32 where mlx-vlm rounds ``(1+w)`` to bf16, and the cast
-  equalizes precision so the only thing left to compare is flow's own pipeline. A real bug (a wrong
-  name map, a mis-sliced expert, a bad config) shows up as a large logit difference, not rounding.
+Failures carry diagnostics -- the config diff against the HF config, the per-tensor weight diff,
+and the first layer where hidden states diverge -- so a red test says where to look.
 
-A model with MTP also gets a generation test: the MTP drafter is speculative, so ``mtp on`` and
-``mtp off`` must produce the same tokens.
-
-The pass/fail rule follows ``flow/supported_models.json`` (HF ``model_type`` -> formats):
-
-* listed and matching -> pass; listed and mismatching -> fail (the claim is wrong),
-* unlisted and matching -> fail (it should be added); unlisted and mismatching -> skip, with the
-  reason surfaced so a known-unsupported arch is informative rather than silent.
-
-Failures and skips carry diagnostics -- the config diff against the HF config, the per-tensor weight
-diff, and the first layer where hidden states diverge -- so a red test says where to look.
-
-Note: expert/ngram *streaming* is not exercised here beyond its plan. The f32 test files carry
-no quantization codec, and the store serves codec bytes, so the experts stay resident; the
-byte-range store path needs a quantized checkpoint, which cannot be compared bit-for-bit. What
-this suite does check, per ``test_stream_detection``: the planner detects what config.json says
-the model has -- experts and/or the n-gram table -- on both formats.
+Note: expert/ngram *streaming* is not exercised beyond its plan -- the bf16 test files carry no
+quantization codec, so the store keeps the experts resident. The GGUF conversions carry the
+checkpoint's own dtype, so the GGUF and MLX files hold bit-identical weights and both formats are
+comparable against the same baseline.
 """
 
 import json
@@ -88,13 +81,30 @@ def hf_dir():
     return get
 
 
+# the checkpoint's stored dtype -> the llama.cpp converter's --outtype
+_DTYPE_TO_OUTTYPE = {"bfloat16": "bf16", "float16": "f16", "float32": "f32"}
+
+
+def _checkpoint_outtype(src) -> str:
+    """The GGUF outtype matching the checkpoint's own dtype (root or text config)."""
+    cfg = json.loads((Path(src) / "config.json").read_text())
+    for section in (cfg, cfg.get("text_config") or {}):
+        dtype = section.get("dtype") or section.get("torch_dtype")
+        if dtype:
+            return _DTYPE_TO_OUTTYPE.get(str(dtype).removeprefix("torch."), "f32")
+    return "f32"
+
+
 @pytest.fixture(scope="module")
 def gguf(hf_dir):
-    """Convert (once) to f32 GGUF + mmproj, return (main, mmproj) paths."""
+    """Convert (once) to GGUF in the checkpoint's own dtype + mmproj, return (main, mmproj) paths.
+    The dtype matches the checkpoint so the GGUF and MLX files carry bit-identical weights -- the
+    MTP baseline comparison is only exact between same-dtype models."""
     def get(model: str):
         src = hf_dir(model)
-        main = MODELS_DIR / f"{model}-f32.gguf"
-        mmproj = MODELS_DIR / f"mmproj-{model}-f32.gguf"
+        outtype = _checkpoint_outtype(src)
+        main = MODELS_DIR / f"{model}-{outtype}.gguf"
+        mmproj = MODELS_DIR / f"mmproj-{model}-{outtype}.gguf"
         if main.exists() and mmproj.exists():
             return main, mmproj
         if not CONVERTER.exists():
@@ -104,7 +114,7 @@ def gguf(hf_dir):
             pytest.skip("torch is unavailable, so the GGUF converter cannot run "
                         "(install torch, or set FLOW_HF_TO_GGUF to a python with it)")
         for out, extra in ((main, []), (mmproj, ["--mmproj"])):
-            cmd = [sys.executable, str(CONVERTER), str(src), "--outtype", "f32",
+            cmd = [sys.executable, str(CONVERTER), str(src), "--outtype", outtype,
                    "--outfile", str(out), *extra]
             r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode != 0:
@@ -142,6 +152,52 @@ def _load_baseline(hf_dir, model):
     return net
 
 
+def _mtp_baseline_text(hf_dir, model: str) -> str:
+    """Pure mlx-vlm's MTP-on generation for a model: the reference flow's MTP path must
+    reproduce. The target is mlx-vlm's own load and the drafter is mlx-vlm's own splitter; the
+    one thing shared with flow is the architecture alias (``mtp.MODEL_TYPE_ALIASES``), because
+    mlx-vlm cannot resolve qwen4_moe's MTP head under its wrapper name at all -- its drafter's
+    compatibility check wants the alias the target declares. The generation settings mirror flow's
+    plan (``generate_args``: KV quantization and the rest) so the comparison isolates flow's
+    pipeline from the run configuration; the test controls length and temperature."""
+    from mlx_vlm.generate import stream_generate
+
+    from flow.plan import generate_args
+
+    src = hf_dir(model)
+    spec = flow_inspect(str(src))
+    splitter = mtp.splitter_for(spec)
+    if splitter is None:
+        raise RuntimeError(f"{model}: no MTP splitter to build the baseline drafter")
+    net, proc = mlx_vlm.utils.load(str(src))
+    net.eval()
+    alias = next(iter(mtp.MODEL_TYPE_ALIASES.get(spec.model_type, ())), None)
+    if alias is not None:
+        # flow retypes the config at build time (runtime.mtp.target_config); the baseline applies
+        # the same retype to the loaded model so the drafter's compatibility check passes
+        getattr(net, "language_model", net).args.model_type = alias
+    drafter = splitter.load(src, source_config=spec.config)
+    drafts = int(Settings().mtp_drafts or 0)
+    block = {} if drafts <= 0 else {"draft_block_size": drafts + 1}
+    args = {k: v for k, v in generate_args(spec, Settings()).items()
+            if k not in ("max_tokens", "temperature")}
+    return "".join(c.text for c in stream_generate(
+        net, proc, PROMPT, draft_model=drafter, draft_kind=mtp.kind_for(spec),
+        max_tokens=GEN_TOKENS, temperature=0, verbose=False, **block, **args))
+
+
+@pytest.fixture(scope="module")
+def mtp_baseline(hf_dir):
+    """Pure mlx-vlm's MTP output per model, computed once and cached (see ``_mtp_baseline_text``)."""
+    computed = {}
+
+    def get(model: str) -> str:
+        if model not in computed:
+            computed[model] = _mtp_baseline_text(hf_dir, model)
+        return computed[model]
+    return get
+
+
 # --------------------------------------------------------------------------- helpers
 
 def _no_torch():
@@ -167,8 +223,9 @@ def _set_param(root, path, value):
 
 def _cast_to_policy(flow_model, policy):
     """Cast flow's weights to the baseline's dtype, by name, so the comparison isolates flow's
-    pipeline from the GGUF-vs-HF precision difference. ``policy`` is the baseline's
-    ``{name: dtype}`` -- the dtypes alone, so the baseline model need not be held."""
+    pipeline from the GGUF-vs-HF precision difference. A no-op on the MLX path, whose dtypes
+    already match. ``policy`` is the baseline's ``{name: dtype}`` -- the dtypes alone, so the
+    baseline model need not be held."""
     for k, v in tree_flatten(flow_model.parameters()):
         if k in policy and v.dtype != policy[k]:
             _set_param(flow_model, k, v.astype(policy[k]))
@@ -263,83 +320,6 @@ def _diagnose(spec, hf_dir, base_model, flow_model) -> str:
     ])
 
 
-def _listed(spec, fmt: str) -> bool:
-    return fmt in SUPPORTED_MODELS.get(spec.model_type, [])
-
-
-def _check(fmt, spec, load_model, base_logits, got_logits, hf_dir, flow_model):
-    """Apply the supported_models.json rule; raise/skip with diagnostics on the informative cases."""
-    match = np.array_equal(base_logits, got_logits)
-    listed = _listed(spec, fmt)
-    if listed and match:
-        return
-    report = _diagnose(spec, hf_dir, load_model(), flow_model)
-    key = spec.model_type
-    if listed and not match:
-        pytest.fail(f"{key}/{fmt} is listed as supported but does not match.\n{report}")
-    if not listed and match:
-        pytest.fail(f"{key}/{fmt} matches the baseline but is not in "
-                    f"supported_models.json -- add it.\n{report}")
-    # unlisted and mismatching: correctly unsupported; surface why, don't fail
-    pytest.skip(f"{key}/{fmt} is not supported.\n{report}")
-
-
-# --------------------------------------------------------------------------- tests
-
-@pytest.mark.models
-@pytest.mark.parametrize("model", MODELS)
-def test_flow_mlx(model, hf_dir, baseline):
-    """flow's MLX path must reproduce the mlx-vlm baseline bit-for-bit."""
-    src = hf_dir(model)
-    base_logits, _policy, load_model = baseline(model)
-    spec = flow_inspect(str(src))
-    if spec.gaps:
-        _unsupported_skip(spec, "mlx", f"inspect gaps: {'; '.join(spec.gaps)}")
-    model = flow_load(spec)
-    model.model.eval()
-    _check("mlx", spec, load_model, base_logits, _logits(model.model, IDS), src, model.model)
-
-
-@pytest.mark.models
-@pytest.mark.parametrize("model", MODELS)
-def test_flow_gguf(model, hf_dir, gguf, baseline):
-    """flow's GGUF path must reproduce the baseline bit-for-bit (after dtype alignment)."""
-    src = hf_dir(model)
-    main, _mmproj = gguf(model)
-    base_logits, policy, load_model = baseline(model)
-    spec = flow_inspect(str(main))
-    if spec.gaps:
-        _unsupported_skip(spec, "gguf", f"inspect gaps: {'; '.join(spec.gaps)}")
-    model = flow_load(spec)
-    model.model.eval()
-    _cast_to_policy(model.model, policy)
-    _check("gguf", spec, load_model, base_logits, _logits(model.model, IDS), src, model.model)
-
-
-@pytest.mark.models
-@pytest.mark.parametrize("model", MODELS)
-def test_mtp_generation(model, hf_dir, gguf):
-    """The MTP drafter is speculative: mtp on and off must emit the same tokens."""
-    src = hf_dir(model)
-    main, _mmproj = gguf(model)
-    spec = flow_inspect(str(main))
-    if spec.gaps or not spec.mtp.get("names"):
-        pytest.skip(f"{model}: no MTP block or inspect gaps")
-    if mtp.splitter_for(spec) is None:
-        pytest.skip(f"{model}: mlx-vlm has no MTP splitter for {spec.model_type!r}")
-
-    def run(mtp):
-        model = flow_load(spec, Settings(mtp=mtp))
-        model.model.eval()
-        if mtp == "on":
-            assert model.drafter is not None, "mtp=on built no drafter"
-        answer, _metrics = model.generate(PROMPT, max_tokens=GEN_TOKENS, temperature=0)
-        return answer
-
-    off, on = run("off"), run("on")
-    assert on == off, f"mtp on/off diverge:\n  off: {off!r}\n  on:  {on!r}"
-
-
 def _config_streams(cfg: dict) -> set:
     """What config.json says the model has: experts iff ``num_experts`` > 1, an n-gram table iff
     it declares PLE. Derived from the config, not an arch dictionary, so supporting a new
@@ -353,37 +333,162 @@ def _config_streams(cfg: dict) -> set:
     return want
 
 
+def _listed(spec, fmt: str) -> bool:
+    return fmt in SUPPORTED_MODELS.get(spec.model_type, [])
+
+
+def _verdict(spec, fmt: str, errors: list):
+    """Apply the supported_models.json rule to the accumulated errors: pass when clean and listed,
+    fail on a listed model's errors or a stale file, skip a correctly unsupported model."""
+    if _listed(spec, fmt):
+        if errors:
+            pytest.fail(f"{spec.model_type}/{fmt} is listed as supported but failed:\n"
+                        + "\n".join(errors))
+        return
+    if errors:
+        pytest.skip(f"{spec.model_type}/{fmt} is not supported and does not load:\n"
+                    + "\n".join(errors))
+    pytest.fail(f"{spec.model_type}/{fmt} passes but is missing from supported_models.json "
+                "-- add the entry")
+
+
+# --------------------------------------------------------------------------- shared checks
+
+def verify_model(spec, fmt, model, baseline, src, errors):
+    """The main-path checks on a loaded flow model: (a) logits bit-identical to the mlx-vlm
+    baseline, (b) the streaming plan detects what config.json says the model has. Appends to
+    ``errors``, never raises. ``baseline`` is the fixture's ``(logits, policy, load_model)``;
+    ``src`` is the HF checkpoint directory, for the failure diagnostics."""
+    base_logits, policy, load_model = baseline
+    _cast_to_policy(model, policy)
+    got = _logits(model, IDS)
+    if not np.array_equal(base_logits, got):
+        errors.append(f"{spec.model_type}/{fmt}: logits differ from the mlx-vlm baseline\n"
+                      + _diagnose(spec, src, load_model(), model))
+
+    want = _config_streams(json.loads((Path(src) / "config.json").read_text()))
+    plan = spec.plan_streams()
+    got_kinds = {k for k in plan.values()}
+    if got_kinds != want:
+        missing, extra = sorted(want - got_kinds), sorted(got_kinds - want)
+        errors.append(f"{spec.model_type}/{fmt}: config says the model has {sorted(want)}, the "
+                      f"streaming plan detected {sorted(got_kinds)}"
+                      + (f" -- missing {missing}" if missing else "")
+                      + (f" -- unexpected {extra}" if extra else "")
+                      + "; check flow.runtime.partition's EXPERT_RE/NGRAM_RE against the file's "
+                        "tensor names")
+    # stream_kinds is the plan through the codec gate: never more than the plan, and the whole
+    # plan when the checkpoint is quantized
+    kinds = set(spec.stream_kinds)
+    if not kinds <= set(plan):
+        errors.append(f"{spec.model_type}/{fmt}: stream_kinds {sorted(kinds)} exceeds the plan "
+                      f"{sorted(got_kinds)}")
+    if spec.quantized() and kinds != set(plan):
+        errors.append(f"{spec.model_type}/{fmt}: quantized, but stream_kinds {sorted(kinds)} "
+                      f"is not the full plan {sorted(got_kinds)}")
+
+
+def verify_mtp(spec, model, baseline_text, errors):
+    """The MTP checks on a model loaded with ``mtp=on``: a drafter was built, and flow's MTP
+    output equals pure mlx-vlm's MTP output on the same checkpoint. Not on/off equivalence:
+    mlx-vlm's own verify loop drifts from plain decode at bf16/quantized precision (upstream),
+    so reproducing its baseline is the guarantee flow can make. Appends to ``errors``."""
+    if model.drafter is None:
+        errors.append(f"{spec.model_type}: mtp=on built no drafter")
+        return
+    on, _ = model.generate(PROMPT, max_tokens=GEN_TOKENS, temperature=0)
+    if on != baseline_text:
+        errors.append(f"{spec.model_type}: mtp output differs from the mlx-vlm baseline:\n"
+                      f"  baseline: {baseline_text!r}\n  flow:     {on!r}")
+
+
+def _mtp_load(spec, fmt, errors):
+    """Load with MTP on, or record why it cannot load. Returns None when the load is impossible;
+    a file with no MTP block is not an error here -- the verdict decides what it means."""
+    if spec.gaps:
+        errors.append(f"inspect gaps: {'; '.join(spec.gaps)}")
+        return None
+    if not spec.mtp.get("names"):
+        return None
+    if mtp.splitter_for(spec) is None:
+        errors.append(f"{fmt}: mlx-vlm has no MTP splitter for {spec.model_type!r}")
+        return None
+    try:
+        return flow_load(spec, Settings(mtp="on"))
+    except Exception as e:
+        errors.append(f"{fmt}: mtp=on load failed: {type(e).__name__}: {e}")
+        return None
+
+
+# --------------------------------------------------------------------------- tests
+
 @pytest.mark.models
 @pytest.mark.parametrize("model", MODELS)
-def test_stream_detection(model, hf_dir, gguf):
-    """The streaming plan must detect what config.json says the model has -- experts and/or the
-    n-gram table -- on both formats. Detection is codec-independent: a native-dtype checkpoint
-    still plans its streamable set; the codec gate keeps it resident at load."""
+def test_mlx(model, hf_dir, baseline):
+    """flow's MLX path: one load, then logits vs the baseline and stream detection."""
+    errors = []
     src = hf_dir(model)
-    want = _config_streams(json.loads((Path(src) / "config.json").read_text()))
+    spec = flow_inspect(str(src))
+    if not spec.gaps:
+        m = flow_load(spec)
+        m.model.eval()
+        verify_model(spec, "mlx", m.model, baseline(model), src, errors)
+    _verdict(spec, "mlx", errors)
+
+
+@pytest.mark.models
+@pytest.mark.parametrize("model", MODELS)
+def test_gguf(model, hf_dir, gguf, baseline):
+    """flow's GGUF path: one load, then logits vs the baseline and stream detection."""
+    errors = []
+    src = hf_dir(model)
     main, _mmproj = gguf(model)
-    for path, fmt in ((src, "mlx"), (main, "gguf")):
-        spec = flow_inspect(str(path))
-        plan = spec.plan_streams()
-        got = {k for k in plan.values()}
-        if got != want:
-            missing = sorted(want - got)
-            extra = sorted(got - want)
-            pytest.fail(
-                f"{spec.model_type}/{fmt}: config says the model has {sorted(want)}, the "
-                f"streaming plan detected {sorted(got)}"
-                + (f" -- missing {missing}" if missing else "")
-                + (f" -- unexpected {extra}" if extra else "")
-                + "; check flow.runtime.partition's EXPERT_RE/NGRAM_RE against the file's "
-                  "tensor names")
-        # stream_kinds is the plan through the codec gate: never more than the plan, and the
-        # whole plan when the checkpoint is quantized
-        assert set(spec.stream_kinds) <= set(plan)
-        if spec.quantized():
-            assert set(spec.stream_kinds) == set(plan)
+    spec = flow_inspect(str(main))
+    if not spec.gaps:
+        m = flow_load(spec)
+        m.model.eval()
+        verify_model(spec, "gguf", m.model, baseline(model), src, errors)
+    _verdict(spec, "gguf", errors)
 
 
-def _unsupported_skip(spec, fmt, why):
-    if _listed(spec, fmt):
-        pytest.fail(f"{spec.model_type}/{fmt} is listed as supported but cannot load: {why}")
-    pytest.skip(f"{spec.model_type}/{fmt} is not supported: {why}")
+@pytest.mark.models
+@pytest.mark.parametrize("model", MODELS)
+def test_mlx_mtp(model, hf_dir, baseline, mtp_baseline):
+    """flow's MLX path with MTP: a separate MTP load, the baseline comparison, and the
+    verify_model checks on it. A file with no MTP block checks the ``no-mtp`` entry."""
+    errors = []
+    src = hf_dir(model)
+    spec = flow_inspect(str(src))
+    fmt = "mlx.mtp" if spec.mtp.get("names") else "no-mtp"
+    m = _mtp_load(spec, fmt, errors)
+    if m is not None:
+        base = baseline(model)
+        # normalize the file's precision to the baseline's before any comparison: the GGUF file
+        # stores norms f32 (a converter artifact) and both the generation and the logits checks are
+        # against the bf16 mlx-vlm model. verify_model casts again -- a no-op here.
+        _cast_to_policy(m.model, base[1])
+        verify_mtp(spec, m, mtp_baseline(model), errors)
+        verify_model(spec, fmt, m.model, base, src, errors)
+    _verdict(spec, fmt, errors)
+
+
+@pytest.mark.models
+@pytest.mark.parametrize("model", MODELS)
+def test_gguf_mtp(model, hf_dir, gguf, baseline, mtp_baseline):
+    """flow's GGUF path with MTP: a separate MTP load, the baseline comparison, and the
+    verify_model checks on it. A file with no MTP block checks the ``no-mtp`` entry."""
+    errors = []
+    src = hf_dir(model)
+    main, _mmproj = gguf(model)
+    spec = flow_inspect(str(main))
+    fmt = "gguf.mtp" if spec.mtp.get("names") else "no-mtp"
+    m = _mtp_load(spec, fmt, errors)
+    if m is not None:
+        base = baseline(model)
+        # normalize the file's precision to the baseline's before any comparison: the GGUF file
+        # stores norms f32 (a converter artifact) and both the generation and the logits checks are
+        # against the bf16 mlx-vlm model. verify_model casts again -- a no-op here.
+        _cast_to_policy(m.model, base[1])
+        verify_mtp(spec, m, mtp_baseline(model), errors)
+        verify_model(spec, fmt, m.model, base, src, errors)
+    _verdict(spec, fmt, errors)
