@@ -58,7 +58,9 @@ from flow.inspect import SUPPORTED_MODELS, inspect as flow_inspect
 from flow.runtime import mtp
 from flow.settings import Settings
 
-MODELS = ["tiny-random/qwen3.5", "tiny-random/qwen3.5-moe", "tiny-random/qwen4-moe"]
+# tiny-random checkpoints, named by model type; the tiny-random/ org prefix is added at download
+MODELS = ["qwen3.5", "qwen3.5-moe", "qwen4-moe"]
+HF_ORG = "tiny-random"
 
 MODELS_DIR = Path(__file__).parent / "models"
 CONVERTER = Path(os.environ.get("FLOW_HF_TO_GGUF",
@@ -75,14 +77,13 @@ GEN_TOKENS = 16
 @pytest.fixture(scope="module")
 def hf_dir():
     """Download (once) and return the HF checkpoint directory for a repo id."""
-    def get(repo_id: str) -> Path:
+    def get(model: str) -> Path:
         from huggingface_hub import snapshot_download
-        name = repo_id.split("/")[-1]
-        local = MODELS_DIR / name
+        local = MODELS_DIR / model
         if (local / "config.json").exists():
             return local
         local.mkdir(parents=True, exist_ok=True)
-        snapshot_download(repo_id=repo_id, local_dir=str(local))
+        snapshot_download(repo_id=f"{HF_ORG}/{model}", local_dir=str(local))
         return local
     return get
 
@@ -90,11 +91,10 @@ def hf_dir():
 @pytest.fixture(scope="module")
 def gguf(hf_dir):
     """Convert (once) to f32 GGUF + mmproj, return (main, mmproj) paths."""
-    def get(repo_id: str):
-        src = hf_dir(repo_id)
-        name = repo_id.split("/")[-1]
-        main = MODELS_DIR / f"{name}-f32.gguf"
-        mmproj = MODELS_DIR / f"mmproj-{name}-f32.gguf"
+    def get(model: str):
+        src = hf_dir(model)
+        main = MODELS_DIR / f"{model}-f32.gguf"
+        mmproj = MODELS_DIR / f"mmproj-{model}-f32.gguf"
         if main.exists() and mmproj.exists():
             return main, mmproj
         if not CONVERTER.exists():
@@ -122,24 +122,24 @@ def baseline(hf_dir):
     ``_diagnose`` (the failure path) needs the model."""
     computed = {}
 
-    def get(repo_id: str):
-        if repo_id not in computed:
-            model, _proc = mlx_vlm.utils.load(str(hf_dir(repo_id)))
-            model.eval()
-            logits = _logits(model, IDS)
-            policy = {k: v.dtype for k, v in tree_flatten(model.parameters())}
+    def get(model: str):
+        if model not in computed:
+            net, _proc = mlx_vlm.utils.load(str(hf_dir(model)))
+            net.eval()
+            logits = _logits(net, IDS)
+            policy = {k: v.dtype for k, v in tree_flatten(net.parameters())}
             # the model goes out of scope here: its memmapped shards are released
-            computed[repo_id] = (logits, policy,
-                                 lambda repo_id=repo_id: _load_baseline(hf_dir, repo_id))
-        return computed[repo_id]
+            computed[model] = (logits, policy,
+                               lambda model=model: _load_baseline(hf_dir, model))
+        return computed[model]
     return get
 
 
-def _load_baseline(hf_dir, repo_id):
+def _load_baseline(hf_dir, model):
     """A fresh pure mlx-vlm baseline model -- the failure path's diagnose needs it."""
-    model, _proc = mlx_vlm.utils.load(str(hf_dir(repo_id)))
-    model.eval()
-    return model
+    net, _proc = mlx_vlm.utils.load(str(hf_dir(model)))
+    net.eval()
+    return net
 
 
 # --------------------------------------------------------------------------- helpers
@@ -287,11 +287,11 @@ def _check(fmt, spec, load_model, base_logits, got_logits, hf_dir, flow_model):
 # --------------------------------------------------------------------------- tests
 
 @pytest.mark.models
-@pytest.mark.parametrize("repo_id", MODELS)
-def test_flow_mlx(repo_id, hf_dir, baseline):
+@pytest.mark.parametrize("model", MODELS)
+def test_flow_mlx(model, hf_dir, baseline):
     """flow's MLX path must reproduce the mlx-vlm baseline bit-for-bit."""
-    src = hf_dir(repo_id)
-    base_logits, _policy, load_model = baseline(repo_id)
+    src = hf_dir(model)
+    base_logits, _policy, load_model = baseline(model)
     spec = flow_inspect(str(src))
     if spec.gaps:
         _unsupported_skip(spec, "mlx", f"inspect gaps: {'; '.join(spec.gaps)}")
@@ -301,12 +301,12 @@ def test_flow_mlx(repo_id, hf_dir, baseline):
 
 
 @pytest.mark.models
-@pytest.mark.parametrize("repo_id", MODELS)
-def test_flow_gguf(repo_id, hf_dir, gguf, baseline):
+@pytest.mark.parametrize("model", MODELS)
+def test_flow_gguf(model, hf_dir, gguf, baseline):
     """flow's GGUF path must reproduce the baseline bit-for-bit (after dtype alignment)."""
-    src = hf_dir(repo_id)
-    main, _mmproj = gguf(repo_id)
-    base_logits, policy, load_model = baseline(repo_id)
+    src = hf_dir(model)
+    main, _mmproj = gguf(model)
+    base_logits, policy, load_model = baseline(model)
     spec = flow_inspect(str(main))
     if spec.gaps:
         _unsupported_skip(spec, "gguf", f"inspect gaps: {'; '.join(spec.gaps)}")
@@ -317,16 +317,16 @@ def test_flow_gguf(repo_id, hf_dir, gguf, baseline):
 
 
 @pytest.mark.models
-@pytest.mark.parametrize("repo_id", MODELS)
-def test_mtp_generation(repo_id, hf_dir, gguf):
+@pytest.mark.parametrize("model", MODELS)
+def test_mtp_generation(model, hf_dir, gguf):
     """The MTP drafter is speculative: mtp on and off must emit the same tokens."""
-    src = hf_dir(repo_id)
-    main, _mmproj = gguf(repo_id)
+    src = hf_dir(model)
+    main, _mmproj = gguf(model)
     spec = flow_inspect(str(main))
     if spec.gaps or not spec.mtp.get("names"):
-        pytest.skip(f"{repo_id}: no MTP block or inspect gaps")
+        pytest.skip(f"{model}: no MTP block or inspect gaps")
     if mtp.splitter_for(spec) is None:
-        pytest.skip(f"{repo_id}: mlx-vlm has no MTP splitter for {spec.model_type!r}")
+        pytest.skip(f"{model}: mlx-vlm has no MTP splitter for {spec.model_type!r}")
 
     def run(mtp):
         model = flow_load(spec, Settings(mtp=mtp))
@@ -354,14 +354,14 @@ def _config_streams(cfg: dict) -> set:
 
 
 @pytest.mark.models
-@pytest.mark.parametrize("repo_id", MODELS)
-def test_stream_detection(repo_id, hf_dir, gguf):
+@pytest.mark.parametrize("model", MODELS)
+def test_stream_detection(model, hf_dir, gguf):
     """The streaming plan must detect what config.json says the model has -- experts and/or the
     n-gram table -- on both formats. Detection is codec-independent: a native-dtype checkpoint
     still plans its streamable set; the codec gate keeps it resident at load."""
-    src = hf_dir(repo_id)
+    src = hf_dir(model)
     want = _config_streams(json.loads((Path(src) / "config.json").read_text()))
-    main, _mmproj = gguf(repo_id)
+    main, _mmproj = gguf(model)
     for path, fmt in ((src, "mlx"), (main, "gguf")):
         spec = flow_inspect(str(path))
         plan = spec.plan_streams()

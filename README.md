@@ -123,6 +123,42 @@ The engine reports through one mechanism, gated by a level: `none`, `error`, `wa
 - `info` — what is happening: loads, requests, the decode count, the prefill bar
 - `debug` — the detail: prefix-cache hits, checkpoint writes, the raw messages and answers
 
+## Tests
+
+The default run is the fast unit tests — no downloads, no model loading:
+
+```sh
+pytest                # the fast suite (the default)
+pytest -m all         # everything, slow suites included
+```
+
+The slow suites are marked and kept out of the default run:
+
+```sh
+pytest -m models      # tiny-random supported-model tests: download, convert to GGUF, load
+pytest -m imports     # the import-order matrix, a subprocess per case
+```
+
+The model tests cache their checkpoints and conversions under `tests/models/`, and they hold many
+open files — spread them across workers with `pytest -m models -n 4` (each worker is its own
+process, so the open-file budget is per worker; see `tests/conftest.py`). The GGUF conversion needs
+the llama.cpp converter (`FLOW_HF_TO_GGUF`) and torch; without them those tests skip.
+
+### One model at a time
+
+The supported-model tests are parametrized by model type — `qwen3.5`, `qwen3.5-moe`, `qwen4-moe`
+(the `tiny-random/` org prefix is added at download) — so `-k` picks them out:
+
+```sh
+pytest -m models -k "qwen4-moe"                    # one model
+pytest -m models -k "qwen3.5"                      # qwen3.5 + qwen3.5-moe
+pytest "tests/test_supported_models.py::test_mtp_generation[qwen4-moe]" -m models # one test, one model
+```
+
+`-k` is a substring match, so `qwen3.5` catches `qwen3.5-moe` too; `-k "qwen3.5 and not moe"` is
+the dense model alone. The per-model tests are `test_flow_mlx`, `test_flow_gguf`,
+`test_mtp_generation` and `test_stream_detection`.
+
 ## Layout
 
 The pipeline is five plain functions, and the tree follows it:
