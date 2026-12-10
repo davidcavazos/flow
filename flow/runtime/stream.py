@@ -72,12 +72,35 @@ def caches(spec, settings: dict) -> dict:
     return {kind: budgets_[kind] for kind in streaming_.values()}
 
 
+def max_context(spec, settings: dict) -> int:
+    """The largest context that fits: what the memory limit leaves for KV after the resident set
+    and the caches, capped by the model's own limit. Floored to a multiple of 64 -- the KV block
+    boundary -- so the cache never ends mid-block."""
+    dtype = spec.kv_dtype(settings.get("kv_bits"))
+    per_token = spec.kv_bytes_per_token(dtype, dtype)
+    base = spec.resident_bytes + sum(caches(spec, settings).values()) + spec.kv_state_bytes()
+    model_max = spec.max_context()
+    limit = settings.get("memory_limit_gb")
+    if limit:
+        room = max(int((limit * 1e9 - base) / per_token), 0) // 64 * 64
+        return min(room, model_max) if model_max else room
+    return int(model_max or 0)
+
+
+def context_size(spec, settings: dict) -> int:
+    """The context this run uses: what was asked for, clamped to max_context; an unset ask takes
+    the most that fits."""
+    asked = settings.get("context_size")
+    mx = max_context(spec, settings)
+    return min(int(asked), mx) if asked else mx
+
+
 def cost(spec, settings: dict) -> dict:
     """What loading this model would add: weights, the store's arenas, the KV at this model's
     context size and cache width. All of it config-derived -- nothing has to load to answer."""
     arenas = sum(caches(spec, settings).values())
     dtype = spec.kv_dtype(settings.get("kv_bits"))
-    kv = spec.kv_bytes_per_token(dtype, dtype) * int(settings.get("ctx_size", 0)) \
+    kv = spec.kv_bytes_per_token(dtype, dtype) * context_size(spec, settings) \
         + spec.kv_state_bytes()
     return {"weights": spec.resident_bytes, "arenas": arenas, "kv": kv,
             "total": spec.resident_bytes + arenas + kv}

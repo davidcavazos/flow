@@ -23,7 +23,7 @@ HELP = {
     "expert_cache_gb": "the resident expert set, in GB",
     "ngram_cache_gb": "the n-gram table's cache, in GB",
     "min_slots": "smallest routable expert set, in slots",
-    "ctx_size": "context size (kv cache), tokens",
+    "context_size": "context size (kv cache), tokens; None = as much as the budget allows",
     "max_tokens": "tokens to generate",
     "batch_size": "tokens per prefill chunk, and between checkpoints",
     "seed": "rng seed",
@@ -62,7 +62,7 @@ class Settings:
     ngram_cache_gb: float = 0.0
     min_slots: int = 16
     # generation
-    ctx_size: int = 1024
+    context_size: Optional[int] = None
     max_tokens: int = 65768
     batch_size: int = 2048
     seed: Optional[int] = 0

@@ -40,7 +40,11 @@ class Metrics:
     stopped: bool = False                 # KeyboardInterrupt: what streamed is the answer
     cancelled: bool = False               # the caller's cancel flag stopped the run
     finish_reason: str = ""               # mlx-vlm's last one: "stop", "length", "cancelled"
-    stores: dict = field(default_factory=dict)   # {kind: {hits, misses, ...}}
+    stores: dict = field(default_factory=dict)   # {kind: {hits, misses, ...}} -- the whole run
+    # the stores' counters split by phase: prefill ended at the first token, decode is what
+    # followed. They behave differently, and the split is what localizes a bottleneck.
+    prefill_stores: dict = field(default_factory=dict)
+    decode_stores: dict = field(default_factory=dict)
 
     @property
     def prefill_tokens_per_second(self) -> float:
@@ -51,10 +55,51 @@ class Metrics:
         return ((self.tokens - 1) / self.decode_seconds
                 if self.tokens > 1 and self.decode_seconds else 0.0)
 
+    def explain(self) -> str:
+        """What the run cost, the way ``flow run`` prints it afterwards: prefill and decode each on
+        their own line -- throughput, then the stores that served them, since the two phases lean
+        on the caches differently and that is what localizes a bottleneck."""
+        from .util import human_seconds
+        out = [f"prefill: {self.prefill_tokens_per_second:.1f} tok/s, "
+               f"{self.prompt_tokens} tok in {human_seconds(self.prefill_seconds)}"]
+        out += self._store_lines(self.prefill_stores, self.prompt_tokens)
+        out.append(f"decode:  {self.decode_tokens_per_second:.1f} tok/s, "
+                   f"{self.tokens - 1} tok in {human_seconds(self.decode_seconds)}")
+        out += self._store_lines(self.decode_stores, self.tokens - 1)
+        return "\n".join(out)
+
+    def _store_lines(self, stores: dict, tokens: int) -> list:
+        """One line per cache that served this phase: hit rate, and the traffic per token and
+        total. A cache the phase never touched is left out."""
+        from .util import human_bytes, human_count
+        lines = []
+        for kind in sorted(stores or {}):
+            s = stores[kind]
+            calls = s["hits"] + s["misses"]
+            if not calls and not s["bytes_read"]:
+                continue
+            hits = 100 * s["hits"] // calls if calls else 0
+            per_tok = s["bytes_read"] / tokens if tokens else 0
+            reads = s["resolves"] / tokens if tokens else 0
+            lines.append(f"         {kind:<7} {hits}% hits "
+                         f"({human_count(s['hits'])}/{human_count(calls)}), "
+                         f"{human_bytes(per_tok)}/tok, {reads:.1f} reads/tok")
+        return lines
+
     def to_dict(self) -> dict:
         return {**self.__dict__,
                 "prefill_tokens_per_second": self.prefill_tokens_per_second,
                 "decode_tokens_per_second": self.decode_tokens_per_second}
+
+
+def _store_counters(stores: dict) -> dict:
+    """The stores' raw counters, snapshotted -- the per-phase split diffs two of these."""
+    out = {}
+    for kind, store in sorted(stores.items()):
+        s = dict(store.stats()) if hasattr(store, "stats") else {}
+        out[kind] = {k: int(s.get(k) or 0)
+                     for k in ("hits", "misses", "resolves", "bytes_read", "evictions")}
+    return out
 
 
 @dataclass
@@ -68,6 +113,7 @@ class Model:
     args: dict = field(default_factory=dict)
     model: object = None
     tokenizer: object = None
+    apc: object = None                        # the prefix-cache manager, when checkpoints are on
     stores: dict = field(default_factory=dict)
     keep: object = None                  # what the weights' views look at: the loader's dicts
     drafter: object = None               # the MTP drafter, when the plan resolved to one
@@ -89,10 +135,12 @@ class Model:
         from mlx_vlm.generate import stream_generate
         from mlx_vlm.utils import StoppingCriteria
 
-        from . import log
+        from . import log, progress
         from .runtime import checkpoints, stream
 
         args = {**self.args, **overrides}
+        if self.apc is not None:
+            args.setdefault("apc_manager", self.apc)
         # the prefill bar is reporting: it shows at info level and above, like the rest
         args["verbose"] = log.enabled("info")
         tok, net = self.tokenizer, self.model
@@ -130,12 +178,16 @@ class Model:
 
         ids = tok(prompt).input_ids
         n_prompt = len(ids) if isinstance(ids, list) or getattr(ids, "ndim", 1) < 2 else len(ids[0])
+        progress.note_request(n_prompt)
         start, first, out, stopped = time.perf_counter(), None, [], False
         cached, reason = 0, ""
+        prefill_snap = {}
         batch = int(args.get("prefill_step_size") or 2048)
         try:
             for chunk in stream_generate(net, tok, prompt, **args):
-                first = first or time.perf_counter()
+                if first is None:                 # the first token ends prefill: snapshot the stores
+                    first = time.perf_counter()
+                    prefill_snap = _store_counters(self.stores)
                 out.append(chunk.text)
                 cached = max(cached, int(getattr(chunk, "cached_tokens", 0) or 0))
                 if on_token:
@@ -148,6 +200,7 @@ class Model:
         finally:
             if cancel is not None:
                 backend.stopping_criteria = criteria
+        final_snap = _store_counters(self.stores)
         elapsed = time.perf_counter() - start
         prefill_s = (first or start) - start
         n = len(out)
@@ -160,7 +213,10 @@ class Model:
             cached_tokens=cached,
             stopped=stopped, cancelled=cancelled, finish_reason=reason,
             stores={kind: stream.stats(store)
-                    for kind, store in sorted(self.stores.items())} if self.stores else {})
+                    for kind, store in sorted(self.stores.items())} if self.stores else {},
+            prefill_stores=prefill_snap,
+            decode_stores={kind: {k: final_snap[kind][k] - prefill_snap.get(kind, {}).get(k, 0)
+                                  for k in final_snap[kind]} for kind in final_snap})
         return "".join(out), metrics
 
     def chat(self, messages: list,
@@ -196,4 +252,6 @@ def load(spec: ModelSpec, settings: Optional[Settings] = None) -> Model:
     model = PLUGINS[spec.format].load(spec, values)
     model.settings = settings
     model.args = generate_args(spec, settings)
+    from .runtime import checkpoints
+    model.apc = checkpoints.manager_for(values, model, spec.path.stem)
     return model

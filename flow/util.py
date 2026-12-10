@@ -54,9 +54,20 @@ def human_bytes(n) -> str:
         if unit == "B" and n < 1000:
             return f"{int(n)} B"
         if n < 1000:
-            return f"{n:.2f} {unit}" if n < 10 else f"{n:.1f} {unit}"
+            # round at the target precision first, so 9.999 GB reads as 10.0 GB, not 10.00 GB
+            v = round(n, 2 if n < 10 else 1)
+            return f"{v:.2f} {unit}" if v < 10 else f"{v:.1f} {unit}"
         n = n / 1000.0
     return f"{n:.1f} PB"
+
+
+def human_count(n) -> str:
+    """A count in the unit it deserves: 652080 -> 652k, 1048576 -> 1.0M."""
+    for suffix, div in (("B", 1e9), ("M", 1e6), ("k", 1e3)):
+        if n >= div:
+            v = n / div
+            return f"{v:.1f}{suffix}" if v < 10 else f"{v:.0f}{suffix}"
+    return str(int(n))
 
 
 def human_seconds(s) -> str:
@@ -198,12 +209,19 @@ def tick(label: str, color: str = GRAY) -> None:
     _T0 = now
 
 
-def memline() -> str:
-    """The memory ledger in one line: mlx's device memory, the process's physical footprint and its
-    peak RSS, and the limit the run is under."""
+def memory_dict() -> dict:
+    """The memory ledger as data: mlx's device memory, the process's physical footprint and peak
+    RSS."""
     import mlx.core as mx
-    foot = physical_footprint_bytes()
-    return (f"memory:  active {human_bytes(mx.get_active_memory())} | "
-            f"peak {human_bytes(mx.get_peak_memory())} MLX | "
+    return {"active": mx.get_active_memory(), "peak_mlx": mx.get_peak_memory(),
+            "footprint": physical_footprint_bytes(), "peak_rss": peak_rss_bytes()}
+
+
+def memline() -> str:
+    """The memory ledger in one line."""
+    m = memory_dict()
+    foot = m["footprint"]
+    return (f"memory:  active {human_bytes(m['active'])} | "
+            f"peak {human_bytes(m['peak_mlx'])} MLX | "
             f"footprint {human_bytes(foot) if foot is not None else '?'} | "
-            f"peak RSS {human_bytes(peak_rss_bytes())}")
+            f"peak RSS {human_bytes(m['peak_rss'])}")

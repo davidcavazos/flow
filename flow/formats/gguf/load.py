@@ -60,9 +60,9 @@ def load(spec, options: dict | None = None) -> Model:
 
     # mlx-kquant's installer keys on mlx-lm's classes and will not see mlx-vlm's tree, so the leaf
     # swaps key on the module path -- and they run after it, on the leaves it built
-    n_kq = install_kquant_modules(model, {(p if p.endswith(".weight") else f"{p}.weight"): c
-                                          for p, c in per_tensor.items()})
-    n_perm = leaves.install_reordered(model, perms)
+    install_kquant_modules(model, {(p if p.endswith(".weight") else f"{p}.weight"): c
+                                   for p, c in per_tensor.items()})
+    leaves.install_reordered(model, perms)
 
     # the vision tower, from the mmproj file beside the model when there is one
     if spec.vision.get("path"):
@@ -85,9 +85,6 @@ def load(spec, options: dict | None = None) -> Model:
     if missed:
         log.warning(log.line("warn", f"{spec.path.stem} -- {len(missed)} weights matched no "
                                      f"module ({', '.join(sorted(missed)[:4])})"))
-    which = f"streaming {', '.join(sorted(stores))}" if stores else "nothing streamed"
-    log.info(log.line("loaded", f"{len(weights)} tensors, {n_kq} kquant modules "
-                                f"({n_perm} permuted), {which}"))
     # the weights are graph nodes on the loader's views, so the dicts that hold those views outlive
     # the loader: dropped here, the views die and the modules read the file's raw bytes instead
     return Model(spec=spec, model=model, tokenizer=Processor(spec.tokenizer), stores=stores,

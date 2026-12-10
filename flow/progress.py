@@ -2,7 +2,8 @@
 
 Prefill has known bounds -- the prompt -- so it gets a bar; mlx-vlm owns the prefill loop and
 drives its own tqdm, so the bar is that tqdm with flow's format, installed here, and it writes to
-stderr itself. Decode has no bounds, so ``decode()`` reports the numbers through the log, at info.
+stderr itself. Decode has no bounds, so ``decode()`` reports the numbers: a line rewritten in place
+on a terminal, one line per update through a pipe.
 
 One generation runs at a time, so the run state the bar reads (the context size, what the prefix
 cache already had) is a module global rather than an argument.
@@ -14,21 +15,52 @@ import time
 from tqdm.std import tqdm as _tqdm
 
 from . import log
-from .util import ctx, human_seconds, parts, say, tok_s
+from .util import GRAY, RESET, brief, ctx, human_seconds, parts, say, tok_s
 
-# the run the bar belongs to: name, context size, tokens the prefix cache already had
-run = {"name": "", "ctx": 0, "prefix": 0}
+# the run the bar belongs to: name, context size, what the request brought and what the cache
+# served, and the tokens the prefix cache already had
+run = {"name": "", "ctx": 0, "prefix": 0, "request": 0, "cached": 0, "lookup": None,
+       "announced": False}
+
+# the decode line is rewritten in place on a terminal: width of what is currently shown, so the
+# next update can pad over the tail of a longer one. Zero means no decode line is on screen.
+_shown = 0
 
 
-def start(name: str, ctx_size: int, batch_size: int) -> None:
+def start(name: str, context_size: int, batch_size: int) -> None:
     """Say what is running, and what it will fill. Prefill updates in chunks of ``batch_size``."""
+    global _shown
+    _shown = 0
     install()
-    run.update(name=name, ctx=int(ctx_size or 0), prefix=0, batch=int(batch_size or 0))
+    run.update(name=name, ctx=int(context_size or 0), prefix=0, request=0, cached=0,
+               lookup=None, announced=False, batch=int(batch_size or 0))
 
 
 def note_prefix(tokens: int) -> None:
     """What the prefix cache found, so context usage counts it as used."""
     run["prefix"] = int(tokens)
+
+
+def note_request(tokens: int) -> None:
+    """What the request brought, in tokens."""
+    run["request"] = int(tokens)
+
+
+def note_lookup(tokens: int, seconds: float) -> None:
+    """What the cache lookup found, and what it cost."""
+    run["cached"], run["lookup"] = int(tokens), seconds
+
+
+def announce_prefill(total) -> None:
+    """The line before the bar: what the request brought, what the cache served, what is left."""
+    if run["announced"] or not log.enabled("info"):
+        return
+    run["announced"] = True
+    fields = f"{run['request']} tokens, {run['cached']} cached"
+    if run["lookup"] is not None:
+        fields += f" ({brief(run['lookup'])} lookup)"
+    fields += f", {total or run['request'] - run['cached']} to prefill"
+    say(f"{GRAY}prefill: {fields}{RESET}")
 
 
 def install() -> None:
@@ -44,6 +76,7 @@ class Bar(_tqdm):
     """mlx-vlm's prefill bar: progress, average tok/s, total time, ETA, context usage."""
 
     def __init__(self, *args, **kw):
+        announce_prefill(kw.get("total"))
         kw.update(
             desc="prefill",
             bar_format="{l_bar}{bar}| {eta} | {avg}",
@@ -60,6 +93,8 @@ class Bar(_tqdm):
         """A pipe cannot take a redraw, so there every update gets its own line."""
         if getattr(self.fp, "isatty", lambda: True)():
             return super().display(msg, pos)
+        if msg is None and not self.n:
+            return                                  # the opening frame is noise through a pipe
         line = self.__str__() if msg is None else msg
         if line != getattr(self, "shown", None):      # tqdm repaints; a pipe wants one line each
             self.shown = line
@@ -77,33 +112,54 @@ class Bar(_tqdm):
         return d
 
 
-def decode(tokens: int, seconds: float, reason: str = "") -> None:
-    """The running decode count, as an info line -- gated by the level, like everything else."""
+def decode(tokens: int, seconds: float, reason: str = "", final: bool = False) -> None:
+    """The running decode count. On a terminal it rewrites one line in place, so the per-second
+    updates do not clutter the screen; through a pipe, and the final line, each is its own line."""
     if not log.enabled("info"):
         return
     rate = (tokens - 1) / seconds if seconds and tokens > 1 else 0
     fields = parts(f"{tokens} tok", tok_s(rate), human_seconds(seconds),
                    "ctx " + ctx(run["prefix"] + tokens, run["ctx"]), reason)
-    log.info(log.line("dec", f"{run['name']} -- {fields}"))
+    text = log.line("dec", f"{run['name']} -- {fields}")
+    global _shown
+    fp = sys.stderr
+    if not getattr(fp, "isatty", lambda: False)():     # a pipe gets one line per update
+        log.info(text)
+        return
+    fp.write("\r" + text + " " * max(0, _shown - len(text)))
+    fp.flush()
+    _shown = len(text)
+    if final:                                          # end the line for whatever comes next
+        fp.write("\n")
+        fp.flush()
+        _shown = 0
 
 
 class Counter:
-    """The running decode count, as ``dec`` events: every ``batch_size`` tokens, and once at the
-    end with the run's finish reason. ``on_text``, if given, sees every chunk first -- the CLI
-    prints it, the server queues it. The engine itself reports nothing; this is the caller's view
-    of the same cadence the old in-engine reporting had."""
+    """The running decode count, as ``dec`` events: about one line per second while decoding, and
+    once at the end with the run's finish reason. ``on_text``, if given, sees every chunk first --
+    the CLI prints it, the server queues it. ``report=False`` stays silent (the CLI shows the
+    answer live and reports at the end)."""
 
-    def __init__(self, batch: int, on_text=None):
-        self.batch, self.n, self.start = int(batch or 0), 0, time.perf_counter()
-        self.on_text = on_text
+    every_seconds = 1.0
+
+    def __init__(self, on_text=None, report: bool = True):
+        self.n, self.start, self.last = 0, None, None
+        self.on_text, self.report = on_text, report
 
     def feed(self, text: str, last: bool = False) -> None:
         if self.on_text:
             self.on_text(text, last)
         self.n += 1
-        if self.batch and self.n % self.batch == 0:
-            decode(self.n, time.perf_counter() - self.start)
+        now = time.perf_counter()
+        if self.start is None:          # the clock starts at the first decoded token, not prefill
+            self.start = self.last = now
+        elif self.report and now - self.last >= self.every_seconds:
+            self.last = now
+            decode(self.n, now - self.start)
 
     def finish(self, metrics) -> None:
+        if not self.report:
+            return
         reason = "stopped" if metrics.stopped else metrics.finish_reason or "end"
-        decode(metrics.tokens, metrics.prefill_seconds + metrics.decode_seconds, reason)
+        decode(metrics.tokens, metrics.decode_seconds, reason, final=True)

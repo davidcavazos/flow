@@ -12,10 +12,11 @@ read the same clamps, so the four cannot disagree); this module applies them and
 from dataclasses import dataclass, field
 from typing import Optional
 
+from . import log
 from .runtime import stream
 from .settings import Settings
 from .spec import ModelSpec
-from .util import human_bytes
+from .util import human_bytes, human_count
 
 
 class PlanError(RuntimeError):
@@ -35,7 +36,8 @@ class ModelPlan:
     fits: bool
     cost: dict                                   # {"weights", "arenas", "kv", "total"}, bytes
     budgets: dict = field(default_factory=dict)  # {kind: bytes} -- the clamped store budgets
-    ctx_size: int = 0
+    context_size: int = 0                        # the context this run uses, resolved
+    max_context: int = 0                         # the largest context the budget allows
     args: dict = field(default_factory=dict)     # the pre-made mlx-vlm generate kwargs
     reason: str = ""                             # why it does not fit, when it does not
 
@@ -48,31 +50,31 @@ class ModelPlan:
         return engine.load(self.spec, self.settings)
 
     def explain(self) -> str:
-        """The ledger, the way ``flow run`` prints it before a run: what the model costs, what the
-        KV cache costs per token, and what the budget has left for context."""
-        # the exact lines ``flow run`` has always printed -- the spacing is the contract
+        """What a run would do under these settings: the context it uses, the memory it costs,
+        and the args it runs with. The settings-agnostic half is ``spec.explain()``."""
         spec, settings, cost = self.spec, self.settings, self.cost
-        out = [f"model: {human_bytes(cost['total'])}",
-               f"- resident   {human_bytes(spec.resident_bytes)}"]
-        for kind, cache_bytes in self._caches().items():
-            if cache_bytes > 0:
-                out.append(f"- {kind:10} {human_bytes(cache_bytes)}")
         dtype = spec.kv_dtype(settings.kv_bits)
         per_token = spec.kv_bytes_per_token(dtype, dtype)
-        out.append(f"kv: {human_bytes(per_token)} per token at {dtype}/{dtype}")
-        max_context = spec.max_context()
-        out.append(f"- max context: {max_context} at {human_bytes(max_context * per_token)}")
+        out = [f"plan:    max_context {human_count(self.max_context)} ({self.max_context}), "
+               f"context_size {self.context_size}",
+               f"         kv {dtype}/{dtype} at {human_bytes(per_token)}/token"]
+        parts = [f"{human_bytes(cost['weights'])} resident"]
+        for kind, cache_bytes in self._caches().items():
+            if cache_bytes > 0:
+                parts.append(f"{human_bytes(cache_bytes)} {kind}")
         if settings.memory_limit_gb:
             limit = settings.memory_limit_gb * 1e9
-            # what the budget left over could still buy, in context tokens, in chunks of 64
-            ctx_fit = int((limit - cost["total"]) / per_token / 64) * 64 * per_token
-            out.append(f"budget: {human_bytes(cost['total'] + max(ctx_fit, 0))} "
-                       f"of {human_bytes(limit)} limit")
-            out.append(f"- model  {human_bytes(cost['total'])} minimum")
-            out.append(f"- kv     {human_bytes(max(ctx_fit, 0))} "
-                       f"({max(ctx_fit // per_token, 0)} tokens)")
-            if ctx_fit <= 0:
-                out.append(f"OVER BUDGET: {human_bytes(-ctx_fit)}")
+            out.append(f"         load {human_bytes(cost['total'])} of "
+                       f"{human_bytes(limit)} ({100 * cost['total'] // int(limit)}%)")
+        else:
+            out.append(f"         load {human_bytes(cost['total'])} (no limit)")
+        out.append("         " + " + ".join(parts))
+        values = settings.to_dict()
+        knobs = ", ".join(f"{k} {int(v) if isinstance(v, float) and v.is_integer() else v}"
+                          for k in ("temperature", "top_p", "top_k", "min_p", "seed",
+                                    "max_tokens", "batch_size", "kv_bits")
+                          if (v := values.get(k)) is not None)
+        out.append(f"args:    {knobs}")
         if self.reason:
             out.append(self.reason)
         return "\n".join(out)
@@ -84,7 +86,8 @@ class ModelPlan:
 
     def to_dict(self) -> dict:
         return {"fits": self.fits, "cost": dict(self.cost), "budgets": dict(self.budgets),
-                "ctx_size": self.ctx_size, "args": dict(self.args), "reason": self.reason,
+                "context_size": self.context_size, "max_context": self.max_context,
+                "args": dict(self.args), "reason": self.reason,
                 "settings": self.settings.to_dict(),
                 "model": str(self.spec.path)}
 
@@ -108,15 +111,20 @@ def build(spec: ModelSpec, settings: Optional[Settings] = None) -> ModelPlan:
         return ModelPlan(spec=spec, settings=settings, fits=False,
                          cost={"weights": 0, "arenas": 0, "kv": 0, "total": 0},
                          reason="not supported: " + "; ".join(spec.gaps or ["no reason given"]))
+    mx = stream.max_context(spec, values)
+    ctx = stream.context_size(spec, values)
+    if settings.context_size and settings.context_size > mx:
+        log.warning(f"context_size {settings.context_size} exceeds max_context {mx}, "
+                    f"clamped to {ctx}")
     cost = stream.cost(spec, values)
     budgets = stream.budgets(spec, values)
     limit = settings.memory_limit_gb * 1e9 if settings.memory_limit_gb else None
-    fits = limit is None or cost["total"] <= limit
+    fits = limit is None or (ctx > 0 and cost["total"] <= limit)
     reason = "" if fits else (
         f"does not fit: {human_bytes(cost['total'])} against a "
         f"{human_bytes(limit)} limit ({_breakdown(cost)})")
     return ModelPlan(spec=spec, settings=settings, fits=fits, cost=cost, budgets=budgets,
-                     ctx_size=int(values.get("ctx_size") or 0),
+                     context_size=ctx, max_context=mx,
                      args=generate_args(spec, settings), reason=reason)
 
 
@@ -133,7 +141,7 @@ def generate_args(spec: ModelSpec, settings: Settings) -> dict:
     # opinion at all -- the key stays, with a None value, the way the old path passed it
     args = {k: (None if k.endswith("_bits") and v == 16 else v) for k, v in args.items()}
     args["max_tokens"] = int(settings.max_tokens)
-    args["max_kv_size"] = int(settings.ctx_size)
+    args["max_kv_size"] = stream.context_size(spec, values)
     args["prefill_step_size"] = int(settings.batch_size)
     # mlx quantizes the KV cache in groups along the head, so a head dimension that is no
     # multiple of the group size cannot be quantized -- the cache stays at its own width

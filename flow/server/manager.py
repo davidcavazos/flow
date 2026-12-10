@@ -14,7 +14,6 @@ import mlx.core as mx
 from flow import log
 from flow.engine import Model
 from flow.inspect import inspect
-from flow.runtime import checkpoints
 from flow.settings import Settings
 from flow.spec import ModelSpec
 from flow.util import human_bytes
@@ -88,7 +87,7 @@ class Manager:
                                   f"free {hsize(self.free())}"))
         model._lru = time.monotonic()
         self.loaded[name] = model
-        self.checkpoints[name] = checkpoints.manager_for(entry.settings.to_dict(), model, name)
+        self.checkpoints[name] = model.apc          # the manager engine.load made
         return model
 
     def evict(self, name: str, for_: str) -> None:

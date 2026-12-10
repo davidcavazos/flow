@@ -81,6 +81,7 @@ def install_lookups() -> None:
         start = time.perf_counter()
         hit = original(self, token_ids, **kw)
         took = time.perf_counter() - start
+        progress.note_lookup(int(hit["prefix_len"]) if hit else 0, took)
         name = getattr(self.manager, "flow_name", "?")
         if not hit:
             log.debug(log.line("cache", f"{name} -- miss, {brief(took)}"))

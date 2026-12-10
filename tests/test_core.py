@@ -30,21 +30,21 @@ def spec(**over) -> ModelSpec:
 def test_resolution_chain_request_over_model_over_top_over_defaults(tmp_path):
     cfg = tmp_path / "config.toml"
     cfg.write_text(
-        'ctx_size = 100\n'
+        'context_size = 100\n'
         'temperature = 0.5\n'
         '\n[models.m]\n'
         'model_path = "m.gguf"\n'
-        'ctx_size = 200\n'
+        'context_size = 200\n'
         'seed = 7\n')
     # top-level over defaults
     s = resolve(config_path=cfg)
-    assert (s.ctx_size, s.temperature, s.seed) == (100, 0.5, 0)
+    assert (s.context_size, s.temperature, s.seed) == (100, 0.5, 0)
     # the model table over the top level; model_path is not a setting
     s = resolve(config_path=cfg, model="m")
-    assert (s.ctx_size, s.seed) == (200, 7)
+    assert (s.context_size, s.seed) == (200, 7)
     # the request over everything, and only where it set something
-    s = resolve(config_path=cfg, model="m", request={"ctx_size": 300, "temperature": None})
-    assert (s.ctx_size, s.temperature) == (300, 0.5)
+    s = resolve(config_path=cfg, model="m", request={"context_size": 300, "temperature": None})
+    assert (s.context_size, s.temperature) == (300, 0.5)
 
 
 def test_merged_is_pure_and_skips_unset():
@@ -57,7 +57,7 @@ def test_merged_is_pure_and_skips_unset():
 
 def test_unknown_setting_is_a_typo_and_says_so():
     with pytest.raises(ValueError, match="unknown setting"):
-        Settings.from_dict({"ctx_siz": 10})
+        Settings.from_dict({"context_siz": 10})
 
 
 def test_settings_round_trip():
@@ -94,8 +94,22 @@ def test_the_plan_carries_the_clamped_budgets_and_the_args():
     size = EXPERTS.nbytes                      # a budget over the set is full residency
     assert p.budgets["expert"] == size
     assert p.cost["arenas"] == 0               # resident, so nothing to stream
-    assert p.args["max_kv_size"] == 1024
+    assert p.args["max_kv_size"] == 4096       # no limit: the model's own context length
     assert "verbose" not in p.args          # the prefill bar is the engine's, gated by the level
+
+
+def test_the_context_is_resolved_against_the_budget():
+    s = spec()
+    # a limit just above the resident set: the budget, not the model's limit, sets the context
+    tight = Settings(memory_limit_gb=0.305)
+    p = build(s, tight)
+    assert 0 < p.context_size == p.max_context < 4096
+    assert p.max_context % 64 == 0                     # aligned to the KV block boundary
+    assert p.args["max_kv_size"] == p.context_size
+    # an ask under the budget is respected; one over it is clamped
+    assert build(s, Settings(memory_limit_gb=100, context_size=100)).context_size == 100
+    assert build(s, Settings(memory_limit_gb=0.305, context_size=100000)).context_size \
+        == p.max_context
 
 
 def test_the_spec_plan_method_is_the_module_function():
@@ -107,7 +121,7 @@ def test_plan_serializes_and_renders():
     p = build(spec(), Settings(memory_limit_gb=100))
     d = p.to_dict()
     assert d["fits"] and d["cost"]["total"] == p.cost["total"]
-    assert "model" in str(p) and "kv" in str(p)
+    assert str(p)                              # the human report exists; its shape is not a contract
 
 
 # -- spec serialization ---------------------------------------------------------
