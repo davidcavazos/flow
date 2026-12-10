@@ -43,6 +43,11 @@ def inspect(path) -> ModelSpec:
     spec.notes = ["config: the checkpoint's own config.json",
                   "name map: the checkpoint's own names"]
     spec.on_disk_bytes = sum(r.nbytes for r in spec.tensors.values())
+    # the vision tower's tensors, when the checkpoint carries them (a text-only one has none)
+    vision_names = sorted(n for n in spec.tensors if n.startswith(("model.visual.", "visual.")))
+    if vision_names:
+        spec.vision = {"names": vision_names,
+                       "bytes": sum(spec.tensors[n].nbytes for n in vision_names)}
     # The MTP block's tensors are marked here and stream nowhere -- the drafter owns them (flow.mtp)
     mtp_names = sorted(n for n in spec.tensors if n.startswith("mtp."))
     if mtp_names:

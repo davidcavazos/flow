@@ -141,12 +141,12 @@ pytest -m imports     # the import-order matrix, a subprocess per case
 
 The model tests cache their checkpoints and conversions under `tests/models/`, and they hold many
 open files — runs are parallel by default (`-n auto`; each worker is its own process, so the
-open-file budget is per worker; see `tests/conftest.py`). The GGUF conversion needs the llama.cpp
-converter (`FLOW_HF_TO_GGUF`) and torch; without them those tests skip.
+open-file budget is per worker; see `tests/conftest.py`). The GGUF conversion downloads the llama.cpp
+converter into `tests/models/` on first use and needs torch; without torch those tests skip.
 
 Each model test checks its entry in `flow/supported_models.json` (HF `model_type` → capabilities:
-`mlx`, `gguf`, `mlx.mtp`, `gguf.mtp`, or `no-mtp` when the model itself has no MTP block — no
-entry at all means flow does not support MTP for it).
+`mlx`, `gguf`, `mlx.mtp`, `gguf.mtp`, `mlx.vision`, `gguf.vision`, or the `no-mtp` / `no-vision`
+entry when the model itself lacks that block — no entry at all means flow does not support it).
 
 ### One model at a time
 

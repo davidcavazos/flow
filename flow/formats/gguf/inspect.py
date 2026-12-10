@@ -6,7 +6,7 @@ this plugin only states the file's facts."""
 from pathlib import Path
 
 from flow.spec import ModelSpec, TensorRef
-from . import config, header, models, names
+from . import config, header, models, names, vision
 
 
 def inspect(path) -> ModelSpec:
@@ -40,6 +40,16 @@ def inspect(path) -> ModelSpec:
     module = models.get(spec.arch)
     spec.model_type = getattr(module, "MODEL_TYPE", "") or spec.config.get("model_type", "")
     spec.on_disk_bytes = sum(r.nbytes for r in spec.tensors.values())
+    # the vision tower, when an mmproj file ships beside the model: its config joins the spec's so
+    # the tree builds the tower to the file's shape, and its tensors are the tower's weights
+    mmproj = vision.find(path)
+    if mmproj is not None:
+        found = vision.facts(mmproj)
+        if found is not None:
+            vision_config, spec.vision = found
+            if spec.config:
+                spec.config["vision_config"] = vision_config
+            spec.on_disk_bytes += spec.vision["bytes"]
     # the MTP block is the layers after the decoder stack: an architecture that declares MTP names
     # them here, and they stream nowhere -- the drafter owns them (flow.mtp)
     if spec.config and (hasattr(module, "MTP_SPECIAL") or hasattr(module, "MTP_SPLIT")):

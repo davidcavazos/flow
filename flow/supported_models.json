@@ -1,5 +1,5 @@
 {
-  "qwen3_5": ["gguf", "gguf.mtp", "mlx", "mlx.mtp"],
-  "qwen3_5_moe": ["gguf", "gguf.mtp", "mlx", "mlx.mtp"],
-  "qwen4_moe": ["gguf", "gguf.mtp", "mlx", "mlx.mtp"]
+  "qwen3_5": ["gguf", "gguf.mtp", "gguf.vision", "mlx", "mlx.mtp", "mlx.vision"],
+  "qwen3_5_moe": ["gguf", "gguf.mtp", "gguf.vision", "mlx", "mlx.mtp", "mlx.vision"],
+  "qwen4_moe": ["gguf", "gguf.mtp", "gguf.vision", "mlx", "mlx.mtp", "mlx.vision"]
 }

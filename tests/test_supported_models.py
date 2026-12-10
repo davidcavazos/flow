@@ -5,7 +5,7 @@ checks against an accumulated ``errors`` list, so a run reports everything wrong
 just the first thing. The baseline caches logits and dtypes, never the model, so open files do not
 accumulate as the list grows (mlx-vlm memmaps ~130 PLE shards per load; see ``tests/conftest.py``).
 
-Four tests per model, each checking its entry in ``flow/supported_models.json``
+Six tests per model, each checking its entry in ``flow/supported_models.json``
 (HF ``model_type`` -> capability list):
 
 * ``test_mlx`` / ``test_gguf`` -- load the model once, then ``verify_model``: logits must be
@@ -19,6 +19,10 @@ Four tests per model, each checking its entry in ``flow/supported_models.json``
   paper over -- so the baseline is the reference. The MTP load also gets the ``verify_model``
   checks. A checkpoint with no MTP block checks the ``"no-mtp"`` entry instead: no entry at all
   means flow does not support MTP for the model, ``"no-mtp"`` means the model itself has none.
+* ``test_mlx_vision`` / ``test_gguf_vision`` -- the vision tower's features on a fixed image must be
+  **bit-identical** to the mlx-vlm baseline's (the ``vision_baseline`` fixture), which is what
+  carrying the tower means: a GGUF gets its tower from the mmproj file beside it. A checkpoint with
+  no vision tower checks the ``"no-vision"`` entry instead.
 
 The supported_models.json rule (``_verdict``): listed and clean -> pass; listed with errors -> fail;
 unlisted with errors -> skip, errors surfaced (a correctly unsupported model is informative, not
@@ -34,7 +38,6 @@ comparable against the same baseline.
 """
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -56,8 +59,54 @@ MODELS = ["qwen3.5", "qwen3.5-moe", "qwen4-moe"]
 HF_ORG = "tiny-random"
 
 MODELS_DIR = Path(__file__).parent / "models"
-CONVERTER = Path(os.environ.get("FLOW_HF_TO_GGUF",
-                                Path.home() / "src/llama.cpp/convert_hf_to_gguf.py"))
+
+# the llama.cpp converter, downloaded once into tests/models: the script and the two flat packages
+# it imports (conversion/ and gguf-py/gguf/). master's converter is split across them, and the repo's
+# gguf-py is newer than any released gguf, so all three come from the same place.
+CONVERTER_DIR = MODELS_DIR / "llama.cpp"
+CONVERTER = CONVERTER_DIR / "convert_hf_to_gguf.py"
+_LLAMA_CPP_API = "https://api.github.com/repos/ggml-org/llama.cpp/contents/"
+_LLAMA_CPP_RAW = "https://raw.githubusercontent.com/ggml-org/llama.cpp/master/"
+
+
+def _converter() -> Path:
+    """The converter script, downloaded on first use. Skips the test when it cannot be fetched."""
+    if not _converter_present():
+        try:
+            _download_converter()
+        except Exception as e:
+            pytest.skip(f"GGUF converter download failed: {type(e).__name__}: {e}")
+        if not _converter_present():
+            pytest.skip("GGUF converter download incomplete")
+    return CONVERTER
+
+
+def _converter_present() -> bool:
+    return (CONVERTER.exists()
+            and (CONVERTER_DIR / "conversion" / "__init__.py").exists()
+            and (CONVERTER_DIR / "gguf-py" / "gguf" / "__init__.py").exists())
+
+
+def _download_converter() -> None:
+    import urllib.request
+
+    def fetch(url: str, dest: Path) -> None:
+        with urllib.request.urlopen(url) as r:
+            dest.write_bytes(r.read())
+
+    def listing(repo_path: str) -> list:
+        with urllib.request.urlopen(_LLAMA_CPP_API + repo_path) as r:
+            return [e["name"] for e in json.load(r)
+                    if e["type"] == "file" and e["name"].endswith(".py")]
+
+    CONVERTER_DIR.mkdir(parents=True, exist_ok=True)
+    fetch(_LLAMA_CPP_RAW + "convert_hf_to_gguf.py", CONVERTER)
+    for repo_path, dest in (("conversion", CONVERTER_DIR / "conversion"),
+                            ("gguf-py/gguf", CONVERTER_DIR / "gguf-py" / "gguf")):
+        dest.mkdir(parents=True, exist_ok=True)
+        for name in listing(repo_path):
+            fetch(f"{_LLAMA_CPP_RAW}{repo_path}/{name}", dest / name)
+
 
 # a fixed prompt prefix, as token ids: short, deterministic, and valid for every vocab here
 IDS = [7, 8, 9, 10, 11, 12, 13, 14]
@@ -107,16 +156,13 @@ def gguf(hf_dir):
         mmproj = MODELS_DIR / f"mmproj-{model}-{outtype}.gguf"
         if main.exists() and mmproj.exists():
             return main, mmproj
-        if not CONVERTER.exists():
-            pytest.skip(f"GGUF converter not found at {CONVERTER} "
-                        "(set FLOW_HF_TO_GGUF to your convert_hf_to_gguf.py)")
         if _no_torch():
-            pytest.skip("torch is unavailable, so the GGUF converter cannot run "
-                        "(install torch, or set FLOW_HF_TO_GGUF to a python with it)")
+            pytest.skip("torch is unavailable, so the GGUF converter cannot run (install torch)")
+        converter = _converter()
         for out, extra in ((main, []), (mmproj, ["--mmproj"])):
-            cmd = [sys.executable, str(CONVERTER), str(src), "--outtype", outtype,
+            cmd = [sys.executable, str(converter), str(src), "--outtype", outtype,
                    "--outfile", str(out), *extra]
-            r = subprocess.run(cmd, capture_output=True, text=True)
+            r = subprocess.run(cmd, capture_output=True, text=True, cwd=CONVERTER_DIR)
             if r.returncode != 0:
                 pytest.skip(f"conversion to {out.name} failed: {r.stderr.strip()[-400:]}")
         return main, mmproj
@@ -198,6 +244,19 @@ def mtp_baseline(hf_dir):
     return get
 
 
+@pytest.fixture(scope="module")
+def vision_baseline(hf_dir):
+    """The mlx-vlm baseline's vision-tower features for a fixed image, computed once and cached
+    (see ``_compute_vision_baseline``). ``get`` returns ``(inputs, features, dtype_policy)``."""
+    computed = {}
+
+    def get(model: str):
+        if model not in computed:
+            computed[model] = _compute_vision_baseline(hf_dir, model)
+        return computed[model]
+    return get
+
+
 # --------------------------------------------------------------------------- helpers
 
 def _no_torch():
@@ -211,6 +270,30 @@ def _no_torch():
 def _logits(model, ids):
     out = model(mx.array([ids]))
     return np.array(out.logits.astype(mx.float32), dtype=np.float64)
+
+
+def _compute_vision_baseline(hf_dir, model: str):
+    """Load the baseline once, build the vision inputs with its processor from a fixed random image,
+    and return ``(inputs, features, dtype_policy)``. The model is not kept."""
+    from PIL import Image
+    from mlx_vlm.utils import prepare_inputs
+
+    rng = np.random.default_rng(0)
+    image = Image.fromarray(rng.integers(0, 256, (256, 256, 3), dtype=np.uint8))
+    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": PROMPT}]}]
+    net, proc = mlx_vlm.utils.load(str(hf_dir(model)))
+    net.eval()
+    prompt = proc.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+    inputs = prepare_inputs(proc, prompts=prompt, images=[image])
+    features = _vision_features(net, inputs)
+    policy = {k: v.dtype for k, v in tree_flatten(net.parameters())}
+    return inputs, features, policy
+
+
+def _vision_features(model, inputs):
+    """The vision tower's hidden states for the prepared image inputs."""
+    out, _ = model.vision_tower(inputs["pixel_values"], inputs["image_grid_thw"])
+    return np.array(out.astype(mx.float32), dtype=np.float64)
 
 
 def _set_param(root, path, value):
@@ -256,11 +339,9 @@ def _config_diff(spec, hf_dir) -> str:
 
 
 def _weight_diff(base_model, flow_model, limit=8) -> str:
-    """Per-tensor weight differences over the text model, dtype-aware, worst first -- plus name
-    coverage. The vision tower is skipped: a GGUF carries no vision weights, so flow's are
-    placeholders, and the text logits never touch them."""
-    base = {k: v for k, v in tree_flatten(base_model.parameters())
-            if "vision_tower" not in k}
+    """Per-tensor weight differences over the whole model, dtype-aware, worst first -- plus name
+    coverage. The vision tower is included: a GGUF carries it in the mmproj file beside the model."""
+    base = dict(tree_flatten(base_model.parameters()))
     flow = dict(tree_flatten(flow_model.parameters()))
     missing = [k for k in base if k not in flow]
     diffs = []
@@ -402,6 +483,20 @@ def verify_mtp(spec, model, baseline_text, errors):
                       f"  baseline: {baseline_text!r}\n  flow:     {on!r}")
 
 
+def verify_vision(spec, fmt, model, baseline, errors):
+    """The vision check on a loaded flow model: the vision tower's features on a fixed image must be
+    **bit-identical** to the mlx-vlm baseline's (after the dtype cast). This is what carrying the
+    tower means -- its weights and forward are the baseline's. Appends to ``errors``."""
+    inputs, base_features, policy = baseline
+    _cast_to_policy(model, policy)
+    got = _vision_features(model, inputs)
+    if not np.array_equal(base_features, got):
+        diff = float(np.abs(base_features - got).max()) if base_features.shape == got.shape \
+            else float("inf")
+        errors.append(f"{spec.model_type}/{fmt}: vision features differ from the mlx-vlm baseline "
+                      f"(maxdiff {diff:.3e}, shape {got.shape} vs {base_features.shape})")
+
+
 def _mtp_load(spec, fmt, errors):
     """Load with MTP on, or record why it cannot load. Returns None when the load is impossible;
     a file with no MTP block is not an error here -- the verdict decides what it means."""
@@ -491,4 +586,42 @@ def test_gguf_mtp(model, hf_dir, gguf, baseline, mtp_baseline):
         _cast_to_policy(m.model, base[1])
         verify_mtp(spec, m, mtp_baseline(model), errors)
         verify_model(spec, fmt, m.model, base, src, errors)
+    _verdict(spec, fmt, errors)
+
+
+@pytest.mark.models
+@pytest.mark.parametrize("model", MODELS)
+def test_mlx_vision(model, hf_dir, vision_baseline):
+    """flow's MLX path with vision: the vision tower's features must be bit-identical to the
+    baseline's on a fixed image. A file with no vision tower checks the ``no-vision`` entry."""
+    errors = []
+    src = hf_dir(model)
+    spec = flow_inspect(str(src))
+    fmt = "mlx.vision" if spec.vision.get("names") else "no-vision"
+    if spec.gaps:
+        errors.append(f"inspect gaps: {'; '.join(spec.gaps)}")
+    elif spec.vision.get("names"):
+        m = flow_load(spec)
+        m.model.eval()
+        verify_vision(spec, fmt, m.model, vision_baseline(model), errors)
+    _verdict(spec, fmt, errors)
+
+
+@pytest.mark.models
+@pytest.mark.parametrize("model", MODELS)
+def test_gguf_vision(model, hf_dir, gguf, vision_baseline):
+    """flow's GGUF path with vision: the vision tower -- loaded from the mmproj file beside the
+    model -- must produce features bit-identical to the baseline's. A file with no vision tower
+    checks the ``no-vision`` entry."""
+    errors = []
+    src = hf_dir(model)
+    main, _mmproj = gguf(model)
+    spec = flow_inspect(str(main))
+    fmt = "gguf.vision" if spec.vision.get("names") else "no-vision"
+    if spec.gaps:
+        errors.append(f"inspect gaps: {'; '.join(spec.gaps)}")
+    elif spec.vision.get("names"):
+        m = flow_load(spec)
+        m.model.eval()
+        verify_vision(spec, fmt, m.model, vision_baseline(model), errors)
     _verdict(spec, fmt, errors)

@@ -25,7 +25,7 @@ from flow.util import human_bytes
 from flow.engine import Model
 from flow.tokenizer import Processor
 
-from . import models
+from . import models, vision
 
 
 def load(spec, options: dict | None = None) -> Model:
@@ -64,6 +64,9 @@ def load(spec, options: dict | None = None) -> Model:
                                           for p, c in per_tensor.items()})
     n_perm = leaves.install_reordered(model, perms)
 
+    # the vision tower, from the mmproj file beside the model when there is one
+    if spec.vision.get("path"):
+        weights.update(vision.load(spec.vision["path"]))
     model.load_weights(list(weights.items()), strict=False)
     model.eval()
     stores = stream.setup(model, spec, options, leaves)

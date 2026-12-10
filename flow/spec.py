@@ -85,6 +85,7 @@ class ModelSpec:
     gaps: list = field(default_factory=list)  # what would stop `flow run` today
     notes: list = field(default_factory=list)  # anything flow patched or guessed
     mtp: dict = field(default_factory=dict)   # {"names": [...], "bytes": N} -- the file's MTP block
+    vision: dict = field(default_factory=dict)  # {"names": [...], "bytes": N, "path": mmproj} -- the file's vision tower
 
     # -- pure queries -------------------------------------------------------------
 
@@ -215,7 +216,7 @@ class ModelSpec:
                 "streamable_bytes": self.streamable_bytes, "streamed": list(self.streamed),
                 "stream_kinds": dict(self.stream_kinds),
                 "supported": self.supported, "gaps": list(self.gaps), "notes": list(self.notes),
-                "summary": self.summary()}
+                "vision": dict(self.vision), "summary": self.summary()}
 
     @classmethod
     def from_dict(cls, data: dict) -> "ModelSpec":
@@ -258,6 +259,9 @@ class ModelSpec:
                line("on disk", f"{human_bytes(self.on_disk_bytes)} -- resident "
                                f"{human_bytes(self.resident_bytes)}, streamable "
                                f"{human_bytes(self.streamable_bytes)}")]
+        if self.vision:
+            out.append(line("vision", f"{len(self.vision.get('names', []))} tensors, "
+                           f"{human_bytes(self.vision.get('bytes', 0))}"))
         out += self._kv_lines(line, human_bytes)
         out += self._cache_lines(line, human_bytes, stream, Settings())
         out += [line(*note.partition(": ")[::2]) if ": " in note else line(note, "")
