@@ -62,16 +62,20 @@ class Metrics:
         from .util import human_seconds
         out = [f"prefill: {self.prefill_tokens_per_second:.1f} tok/s, "
                f"{self.prompt_tokens} tok in {human_seconds(self.prefill_seconds)}"]
-        out += self._store_lines(self.prefill_stores, self.prompt_tokens)
+        out += self._store_lines(self.prefill_stores, self.prompt_tokens, self.prefill_seconds)
         out.append(f"decode:  {self.decode_tokens_per_second:.1f} tok/s, "
                    f"{self.tokens - 1} tok in {human_seconds(self.decode_seconds)}")
-        out += self._store_lines(self.decode_stores, self.tokens - 1)
+        out += self._store_lines(self.decode_stores, self.tokens - 1, self.decode_seconds)
         return "\n".join(out)
 
-    def _store_lines(self, stores: dict, tokens: int) -> list:
-        """One line per cache that served this phase: hit rate, and the traffic per token and
-        total. A cache the phase never touched is left out."""
-        from .util import human_bytes, human_count
+    def _store_lines(self, stores: dict, tokens: int, phase_seconds: float) -> list:
+        """One line per cache that served this phase: hit rate, the traffic per token and total,
+        and the two stalls that stop the model -- the wall time in SSD reads and in the D2H sync
+        that drains the GPU queue for a layer's routing ids. The stalls are what localize a
+        bottleneck: reads dominate when the cache is too small, host when the per-layer sync
+        floor is the limit, and neither when the phase is compute-bound. A cache the phase never
+        touched is left out."""
+        from .util import human_bytes, human_count, human_seconds
         lines = []
         for kind in sorted(stores or {}):
             s = stores[kind]
@@ -81,9 +85,16 @@ class Metrics:
             hits = 100 * s["hits"] // calls if calls else 0
             per_tok = s["bytes_read"] / tokens if tokens else 0
             reads = s["resolves"] / tokens if tokens else 0
-            lines.append(f"         {kind:<7} {hits}% hits "
-                         f"({human_count(s['hits'])}/{human_count(calls)}), "
-                         f"{human_bytes(per_tok)}/tok, {reads:.1f} reads/tok")
+            line = (f"         {kind:<7} {hits}% hits "
+                    f"({human_count(s['hits'])}/{human_count(calls)}), "
+                    f"{human_bytes(per_tok)}/tok, {reads:.1f} reads/tok")
+            read_s, host_s = s.get("read_seconds", 0.0), s.get("host_seconds", 0.0)
+            if read_s or host_s:
+                line += (f", stalls {human_seconds(read_s)} reads + {human_seconds(host_s)} host"
+                         f" ({100 * (read_s + host_s) / phase_seconds:.0f}% of phase)"
+                         if phase_seconds else
+                         f", stalls {human_seconds(read_s)} reads + {human_seconds(host_s)} host")
+            lines.append(line)
         return lines
 
     def to_dict(self) -> dict:
@@ -99,6 +110,8 @@ def _store_counters(stores: dict) -> dict:
         s = dict(store.stats()) if hasattr(store, "stats") else {}
         out[kind] = {k: int(s.get(k) or 0)
                      for k in ("hits", "misses", "resolves", "bytes_read", "evictions")}
+        out[kind].update({k: float(s.get(k) or 0.0)
+                          for k in ("read_seconds", "host_seconds")})
     return out
 
 

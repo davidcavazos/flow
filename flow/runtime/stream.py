@@ -107,13 +107,16 @@ def cost(spec, settings: dict) -> dict:
 
 
 def stats(store) -> dict:
-    """One store's counters, spelled the same whatever kind it is: hits, misses, what it kept."""
+    """One store's counters, spelled the same whatever kind it is: hits, misses, what it kept,
+    and the two stalls -- wall time in SSD reads and in the D2H sync for routing ids."""
     s = dict(store.stats()) if hasattr(store, "stats") else {}
     return {"hits": s.get("hits", 0), "misses": s.get("misses", 0),
             "hit_percent": 100.0 * (s.get("hit_rate") or 0.0),
             "evictions": s.get("evictions", 0), "resolves": getattr(store, "resolves", 0),
             "bytes_read": getattr(store, "bytes_read", 0),
-            "resident_bytes": s.get("resident_bytes", 0)}
+            "resident_bytes": s.get("resident_bytes", 0),
+            "read_seconds": float(s.get("read_seconds") or 0.0),
+            "host_seconds": float(s.get("host_seconds") or 0.0)}
 
 
 def setup(model, spec, settings: dict, leaves=None) -> dict:

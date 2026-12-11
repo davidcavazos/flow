@@ -39,6 +39,7 @@ import ctypes
 import fcntl
 import math
 import os
+import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -247,6 +248,12 @@ class Store:
                        if not budgets[g] and groups[g]["row_item"]}
         self.arenas, self.hot, self.free = {}, {}, {}
         self.hit = self.miss = self.bytes_read = self.resolves = self.evictions = 0
+        # wall time in the two phases that stop the model: the SSD reads, and the D2H sync that
+        # drains the GPU queue to bring a layer's routing ids to the host. Both are stalls --
+        # nothing computes while they run -- and the split between them is what localizes a
+        # streaming bottleneck (reads: the cache is too small or the disk is slow; host: the
+        # per-layer sync floor, which no budget touches).
+        self.read_seconds = self.host_seconds = 0.0
         for group, spec in groups.items():
             n = self.plan[group][0]
             arr, view = kq.arena_alloc([n] + list(spec["shape"]), spec["itemsize"])
@@ -286,7 +293,9 @@ class Store:
         """This call's ids on the host -- the first caller's drain answers for the layer."""
         if self.ids_memo is not None and self.ids_memo[0] is indices:
             return self.ids_memo[1]
+        t0 = time.perf_counter()
         ids = mx.array(indices).reshape(-1).tolist()
+        self.host_seconds += time.perf_counter() - t0
         self.ids_memo = (indices, ids)
         return ids
 
@@ -340,14 +349,18 @@ class Store:
         of large sequential reads instead of thousands of small ones."""
         if not jobs:
             return
-        if self.coalesce:
-            self._read_coalesced(jobs)
-            return
-        if self.pool is None or len(jobs) == 1:
-            for job in jobs:
-                self.read(*job)
-            return
-        list(self.pool.map(lambda job: self.read(*job), jobs))
+        t0 = time.perf_counter()
+        try:
+            if self.coalesce:
+                self._read_coalesced(jobs)
+                return
+            if self.pool is None or len(jobs) == 1:
+                for job in jobs:
+                    self.read(*job)
+                return
+            list(self.pool.map(lambda job: self.read(*job), jobs))
+        finally:
+            self.read_seconds += time.perf_counter() - t0
 
     # one preadv carries at most this many segments on macOS
     IOV_MAX = 1024
@@ -480,6 +493,7 @@ class Store:
                 "num_layers": len(self.by_layer),
                 "hits": self.hit, "misses": self.miss, "evictions": self.evictions,
                 "hit_rate": (self.hit / total) if total else None,
-                "resolves": self.resolves, "bytes_read": self.bytes_read}
+                "resolves": self.resolves, "bytes_read": self.bytes_read,
+                "read_seconds": self.read_seconds, "host_seconds": self.host_seconds}
 
 

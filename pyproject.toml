@@ -23,6 +23,7 @@ dependencies = [
     "gguf",
     "jinja2",
     "tokenizers",
+    "psutil",
 ]
 
 [project.optional-dependencies]
