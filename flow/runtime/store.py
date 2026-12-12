@@ -199,7 +199,8 @@ def build(spec, names: list, kind: str, budget: int, settings: dict) -> "Store":
     return Store(groups, {g: budget for g in groups}, spec.top_k(),
                  min_slots=int(settings.get("min_slots", Settings().min_slots)),
                  threads=int(settings.get("threads", Settings().threads)),
-                 nocache=bool(settings.get("store_nocache")),
+                 cache=bool(settings.get("store_cache", Settings().store_cache)),
+                 readahead=bool(settings.get("store_readahead", Settings().store_readahead)),
                  coalesce=bool(settings.get("coalesce_reads")))
 
 
@@ -212,9 +213,9 @@ class Store:
     """
 
     def __init__(self, groups: dict, budgets: dict, top_k: int, min_slots: int = 16,
-                 stream_rows: int = 8192, threads: int = 8, nocache: bool = False,
-                 layer_resolve: bool = True, pin: bool = True, residency: bool = True,
-                 coalesce: bool = False):
+                 stream_rows: int = 8192, threads: int = 8, cache: bool = True,
+                 readahead: bool = False, layer_resolve: bool = True, pin: bool = True,
+                 residency: bool = True, coalesce: bool = False):
         self.groups, self.budgets, self.top_k = groups, budgets, int(top_k)
         self.coalesce = bool(coalesce)
         assert groups, "a store with no groups has nothing to stream"
@@ -224,14 +225,15 @@ class Store:
             files |= items.files if isinstance(items, Rows) else {t[0] for t in items.values()}
         self.fds = {f: os.open(f, os.O_RDONLY) for f in files}
         self.min_slots = floor_slots(self.top_k, min_slots)
-        self.nocache, self.threads, self.layer_resolve = nocache, max(1, int(threads)), layer_resolve
+        self.threads, self.layer_resolve = max(1, int(threads)), layer_resolve
         self.pin, self.residency = bool(pin), bool(residency)
         self.row_items = {g for g in groups if groups[g]["row_item"]}
         self.ids_memo = None            # (array, ids): mlx-vlm hands the same array to a layer
-        if nocache:
-            for fd in self.fds.values():        # the arena is the cache, not the page cache
-                fcntl.fcntl(fd, F_NOCACHE, 1)
-                fcntl.fcntl(fd, F_RDAHEAD, 0)
+        # File-cache policy for the streamed reads. The mlock'd, residency-set arena is the
+        # primary cache; these two fcntl flags tune the OS page cache (UBC) and readahead.
+        for fd in self.fds.values():
+            fcntl.fcntl(fd, F_NOCACHE, 0 if cache else 1)
+            fcntl.fcntl(fd, F_RDAHEAD, 1 if readahead else 0)
         self.pool = ThreadPoolExecutor(max_workers=self.threads) if self.threads > 1 else None
         # a layer's projections route the same experts, so one resolve fills the layer's arenas
         self.layer = {g: [g] + [o for o in groups if o != g and groups[o]["layer"] == groups[g]["layer"]]

@@ -42,7 +42,8 @@ HELP = {
     "checkpoints_system_prompt": "keep the shared system-prompt checkpoint on disk",
     "threads": "store read lanes",
     "coalesce_reads": "merge contiguous expert misses into one read",
-    "store_nocache": "bypass the page cache for streamed reads",
+    "store_cache": "let the OS page cache serve streamed reads; the arena stays the primary cache",
+    "store_readahead": "enable kernel readahead for streamed reads",
     "logging_level": "how much the engine reports: none | error | warning | info | debug",
     "enable_thinking": "ask the template for a thinking block",
     "thinking_mode": "enabled | disabled | adaptive",
@@ -85,7 +86,8 @@ class Settings:
     # store read knobs
     threads: int = 8
     coalesce_reads: bool = True
-    store_nocache: bool = False
+    store_cache: bool = True        # OS page cache (UBC) as a second tier under the arena
+    store_readahead: bool = False   # kernel readahead for streamed reads
     # reporting
     logging_level: str = "info"
     # thinking: the chat template reads these; None is the model's own default
