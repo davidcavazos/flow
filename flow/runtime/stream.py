@@ -182,7 +182,7 @@ def expert_cache_max(spec, settings: dict, resident: Optional[int] = None) -> in
     if p is None:
         cap = set_size if asked is None else min(int(float(asked) * 1e9), set_size)
     else:
-        ceiling = max(p - block_bytes(settings) - 1e9, 0)
+        ceiling = max(p - block_bytes(settings), 0)
         cap = min(ceiling, set_size) if asked is None \
             else min(int(float(asked) * 1e9), ceiling, set_size)
         if asked is not None and int(float(asked) * 1e9) > ceiling and ceiling not in _capped:

@@ -245,6 +245,10 @@ class Store:
         for g, spec in groups.items():
             self.by_layer.setdefault(spec["layer"], {})[(spec["proj"], spec["kind"])] = g
         self.arenas, self.hot, self.free = {}, {}, {}
+        # prefill staging: small ping-pong buffers the wide-batch path reads experts into and the
+        # gather kernel reads from, so a fit's read overlaps the previous fit's compute. Shared by
+        # shape/codec/slot count -- layers run in sequence, so one buffer pair serves them all.
+        self._staging = {}
         self.consumers = []            # leaves that cache an arena and must be refreshed on resize
         self.hit = self.miss = self.bytes_read = self.resolves = self.evictions = 0
         self.shrinks = self.shrink_bytes = 0
@@ -483,6 +487,85 @@ class Store:
         got = os.preadv(self.fds[f], [view[slot * nbytes:(slot + 1) * nbytes]], offset)
         assert got == nbytes, (group, item, got, nbytes)
         self.bytes_read += got
+
+    # ---------------------------------------------------------------- prefill staging
+
+    def staging(self, group, parity):
+        """One fit's worth of this group's wire bytes, in a ping-pong buffer chosen by ``parity``.
+        Groups that share shape, codec and slot count share the buffer -- layers run in sequence and
+        each fit is waited on before the next leaf, so reuse never overlaps. Pinned and in the
+        residency set like the arenas, or the gather pays a map per access."""
+        spec = self.groups[group]
+        n = self.slots[group]
+        key = (tuple(spec["shape"]), spec["itemsize"], spec["codec"], n, parity)
+        buf = self._staging.get(key)
+        if buf is None:
+            arr, view = kq.arena_alloc([n] + list(spec["shape"]), spec["itemsize"])
+            if spec["itemsize"] > 1 and spec["dtype"] in MLX_DTYPE:
+                arr = arr.view(MLX_DTYPE[spec["dtype"]])
+            if self.pin and view.nbytes:
+                self.pin_arena(view)
+            if self.residency and view.nbytes:
+                kq.residency_insert(arr)
+                kq.residency_commit()
+            buf = (arr, view)
+            self._staging[key] = buf
+        return buf
+
+    def read_staging(self, group, experts, parity):
+        """Read ``experts`` off the file into the group's staging buffer, expert ``k`` landing at
+        slot ``k`` -- the layout the gather's ``rhs_indices`` then address. Contiguous runs merge the
+        way :meth:`read_many`'s do. Returns futures (one per read unit) for the caller to overlap
+        with compute and wait on later, or ``None`` when there is nothing to read."""
+        _, view = self.staging(group, parity)
+        nbytes = self.groups[group]["per_item"]
+        by_file = {}
+        for pos, e in enumerate(experts):
+            f, offset, _ = self.groups[group]["items"][e]
+            by_file.setdefault(f, []).append((offset, view[pos * nbytes:(pos + 1) * nbytes]))
+        units = []
+        for f, lst in by_file.items():
+            lst.sort(key=lambda x: x[0])
+            start = off = None
+            bufs = []
+            for offset, buf in lst:
+                nb = len(buf)
+                if off is not None and offset == off:
+                    off += nb
+                    bufs.append(buf)
+                else:
+                    if bufs:
+                        units.append((f, start, bufs))
+                    start, off, bufs = offset, offset + nb, [buf]
+            if bufs:
+                units.append((f, start, bufs))
+        chunks = []
+        for f, start, bufs in units:
+            o, i = start, 0
+            while i < len(bufs):
+                chunk = bufs[i:i + self.IOV_MAX]
+                chunks.append((f, o, chunk))
+                o += sum(len(b) for b in chunk)
+                i += self.IOV_MAX
+        if not chunks:
+            return None
+        if self.pool is None:
+            t0 = time.perf_counter()
+            for f, o, bufs in chunks:
+                self._pread(f, o, bufs)
+            self.read_seconds += time.perf_counter() - t0
+            return None
+        return [self.pool.submit(self._pread, f, o, bufs) for f, o, bufs in chunks]
+
+    def staging_wait(self, futs) -> None:
+        """Block until a :meth:`read_staging`'s reads land -- the stall the pipeline could not hide,
+        which is what ``read_seconds`` should charge for the overlapped reads."""
+        if not futs:
+            return
+        t0 = time.perf_counter()
+        for f in futs:
+            f.result()
+        self.read_seconds += time.perf_counter() - t0
 
     def row(self, group, item) -> mx.array:
         """One item's arena row -- what the kernels consume."""

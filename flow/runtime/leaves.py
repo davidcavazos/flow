@@ -88,8 +88,11 @@ class StreamingSwitch(KQuantSwitchLinear):
 
     def in_fits(self, x, indices, x_rows):
         """The call routes to more experts than the arena holds (an unchunked prefill does), so run
-        it in fits: at most an arena's worth at a time, reading each one as its group comes up. The
-        bytes read are the same; only the batching changes, and the rows stay in the asked order."""
+        it in fits: at most an arena's worth at a time. Each fit's experts are read into a staging
+        buffer while the previous fit's gather runs, so the SSD read hides behind compute; the gather
+        reads the staging, not the LRU arena (a wide call hits the arena ~never anyway). The bytes
+        read are the same; only where they land and when they are read change, and the rows stay in
+        the asked order."""
         ids = self.store.host_ids(indices)
         shape = mx.array(indices).shape
         xflat = x.reshape(-1, x.shape[-1])
@@ -111,14 +114,22 @@ class StreamingSwitch(KQuantSwitchLinear):
         if cur:
             fits.append((seen, cur))
         out = []
-        for experts, pairs in fits:
-            slots = dict(zip(experts, self.store.slots_for(self.tname, experts)))
+        # pipeline the fits: issue fit i+1's read into the other staging buffer, run fit i's gather
+        # (reading this buffer), then wait for the read -- the read hides behind the gather. The two
+        # buffers ping-pong, so a read never touches the buffer the running gather reads.
+        pending = self.store.read_staging(self.tname, fits[0][0], 0)
+        for i, (experts, pairs) in enumerate(fits):
+            if i == 0:
+                self.store.staging_wait(pending)          # the first read has no gather to hide behind
+            nxt = (self.store.read_staging(self.tname, fits[i + 1][0], (i + 1) % 2)
+                   if i + 1 < len(fits) else None)
+            weight, _ = self.store.staging(self.tname, i % 2)
+            pos = {e: k for k, e in enumerate(experts)}   # expert -> its slot in the staging buffer
             fit = GATHER(mx.take(xflat, mx.array([pair_row[p] for p in pairs]), axis=0)[:, None, :],
-                         mx.array([slots[int(ids[p])] for p in pairs], dtype=mx.uint32),
-                         self.weight, self.scales, self.get("bias"), self.kquant_type)
-            # the next fit's reads overwrite the arena, so this fit's rows have to be off the buffer
-            # before they happen -- mlx would otherwise run every fit against the last's
-            mx.eval(fit)
+                         mx.array([pos[int(ids[p])] for p in pairs], dtype=mx.uint32),
+                         weight, self.scales, self.get("bias"), self.kquant_type)
+            mx.eval(fit)                                  # gather i done -> its staging buffer is free
+            self.store.staging_wait(nxt)                  # read i+1 had the gather to overlap
             out.append(fit)
         y = out[0] if len(out) == 1 else mx.concatenate(out)
         return y.reshape((len(ids), 1, y.shape[-1]) if paired else tuple(shape) + (y.shape[-1],))
