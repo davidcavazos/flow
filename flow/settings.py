@@ -27,7 +27,7 @@ HELP = {
     "min_slots": "smallest routable expert set, in slots",
     "context_size": "context size (kv cache), tokens; None = as much as the budget allows",
     "max_tokens": "tokens to generate",
-    "batch_size": "tokens per prefill chunk; None = as large as the budget allows",
+    "prefill_batch_size": "tokens per prefill chunk; None = as large as the budget allows",
     "seed": "rng seed",
     "temperature": "sampling temperature (0 = greedy)",
     "top_p": "nucleus sampling",
@@ -70,7 +70,7 @@ class Settings:
     # generation
     context_size: Optional[int] = None
     max_tokens: int = 65768
-    batch_size: Optional[int] = None
+    prefill_batch_size: Optional[int] = None
     seed: Optional[int] = 0
     temperature: Optional[float] = None
     top_p: Optional[float] = None

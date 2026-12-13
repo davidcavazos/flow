@@ -93,10 +93,13 @@ class ModelPlan:
         else:
             out.append("        no experts -- dense model")
 
+        # prefill_batch_size is derived when unset, so the plan shows the resolved chunk the run
+        # will use, not just what was asked for
+        resolved = {**values, "prefill_batch_size": stream.prefill_batch(spec, values)}
         knobs = ", ".join(f"{k} {int(v) if isinstance(v, float) and v.is_integer() else v}"
                           for k in ("temperature", "top_p", "top_k", "min_p", "seed",
-                                    "max_tokens", "batch_size", "kv_bits")
-                          if (v := values.get(k)) is not None)
+                                    "max_tokens", "prefill_batch_size", "kv_bits")
+                          if (v := resolved.get(k)) is not None)
         out.append(f"args:   {knobs}")
         if self.reason:
             out.append(self.reason)

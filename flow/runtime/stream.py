@@ -215,12 +215,12 @@ def budget_at(params: dict, ctx: int) -> int:
 
 
 def prefill_batch(spec, settings: dict) -> int:
-    """The prefill chunk size. ``batch_size`` set -> that; None -> the largest chunk whose transient
+    """The prefill chunk size. ``prefill_batch_size`` set -> that; None -> the largest chunk whose transient
     activations fit the headroom the budget reserves for them; no limit -> 2048. The activations a
     chunk allocates are the one cost the budget cannot pin down (they depend on what mlx allocates
     per step), so the headroom and the per-token estimate are rough -- best effort, and
-    :mod:`--batch-size` overrides it."""
-    asked = settings.get("batch_size")
+    :mod:`--prefill-batch-size` overrides it."""
+    asked = settings.get("prefill_batch_size")
     if asked:
         return int(asked)
     limit = settings.get("memory_limit_gb")

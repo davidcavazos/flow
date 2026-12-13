@@ -153,7 +153,7 @@ class Counting:
     eos_token_id = "M"
 
 
-SETTINGS = {"checkpoints": 5, "batch_size": 512}
+SETTINGS = {"checkpoints": 5, "prefill_batch_size": 512}
 
 
 def rendered(messages) -> str:
