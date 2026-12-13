@@ -50,39 +50,57 @@ class ModelPlan:
         return engine.load(self.spec, self.settings)
 
     def explain(self) -> str:
-        """What a run would do under these settings: the context it uses, the memory it costs,
-        and the args it runs with. The settings-agnostic half is ``spec.explain()``."""
-        spec, settings, cost = self.spec, self.settings, self.cost
+        """What a run would do under these settings: the context, the memory it costs -- the main
+        weights, vision, MTP, the n-gram cache, and the expert/context pool with the block it
+        shrinks by -- and the args it runs with. The settings-agnostic half is ``spec.explain()``."""
+        spec, settings = self.spec, self.settings
+        values = settings.to_dict()
         dtype = spec.kv_dtype(settings.kv_bits)
         per_token = spec.kv_bytes_per_token(dtype, dtype)
-        out = [f"plan:    max_context {human_count(self.max_context)} ({self.max_context}), "
-               f"context_size {self.context_size}",
-               f"         kv {dtype}/{dtype} at {human_bytes(per_token)}/token"]
-        parts = [f"{human_bytes(cost['weights'])} resident"]
-        for kind, cache_bytes in self._caches().items():
-            if cache_bytes > 0:
-                parts.append(f"{human_bytes(cache_bytes)} {kind}")
-        if settings.memory_limit_gb:
-            limit = settings.memory_limit_gb * 1e9
-            out.append(f"         load {human_bytes(cost['total'])} of "
-                       f"{human_bytes(limit)} ({100 * cost['total'] // int(limit)}%)")
+
+        # the fixed overhead, broken out: the main weights, then what rides beside them -- vision
+        # and MTP counted only when the settings load them
+        vision_all, mtp_all = spec.vision.get("bytes", 0), spec.mtp.get("bytes", 0)
+        resident = max(spec.resident_bytes - vision_all - mtp_all, 0)
+        vision = vision_all if stream.vision_loaded(spec, values) else 0
+        mtp = mtp_all if stream.mtp_loaded(spec, values) else 0
+        ngram = stream.ngram_budget(spec, values)
+
+        out = [f"plan:   max_context {human_count(self.max_context)} ({self.max_context}), "
+               f"{human_bytes(per_token)}/tok [{dtype}/{dtype}]",
+               f"        {human_bytes(resident)} resident, "
+               f"{f'{human_bytes(vision)} vision' if vision else 'vision off'}, "
+               f"{f'{human_bytes(mtp)} mtp' if mtp else 'mtp off'}, "
+               f"{f'{human_bytes(ngram)} ngram' if ngram else 'no ngram'}"]
+
+        # the expert/context pool: what the expert cache and the KV share, and the block it shrinks by
+        pool, block = stream.pool(spec, values), stream.block_bytes(values)
+        if pool is None:
+            out.append("        no pool -- no memory limit")
         else:
-            out.append(f"         load {human_bytes(cost['total'])} (no limit)")
-        out.append("         " + " + ".join(parts))
-        values = settings.to_dict()
+            tokens = block // per_token if per_token else 0
+            out.append(f"        {human_bytes(pool)} experts/context pool, "
+                       f"{human_bytes(block)} blocks ({human_count(tokens)} tokens)")
+
+        # the expert cache: the most and the least it holds, as the context grows
+        set_size = stream.sizes(spec).get("expert", 0)
+        if set_size:
+            e_max = stream.expert_cache_max(spec, values)
+            e_min = stream.expert_budget(spec, values, self.max_context)
+            per_expert = set_size / (spec.summary()["experts"] or 1)
+            out.append(f"        experts {human_bytes(e_max)} ({int(e_max // per_expert)}) to "
+                       f"{human_bytes(e_min)} ({int(e_min // per_expert)}) as context grows")
+        else:
+            out.append("        no experts -- dense model")
+
         knobs = ", ".join(f"{k} {int(v) if isinstance(v, float) and v.is_integer() else v}"
                           for k in ("temperature", "top_p", "top_k", "min_p", "seed",
                                     "max_tokens", "batch_size", "kv_bits")
                           if (v := values.get(k)) is not None)
-        out.append(f"args:    {knobs}")
+        out.append(f"args:   {knobs}")
         if self.reason:
             out.append(self.reason)
         return "\n".join(out)
-
-    def _caches(self) -> dict:
-        """What the stores cost under this plan's clamps -- nothing for a kind that ends up
-        resident, because the resident set already counts it."""
-        return stream.caches(self.spec, self.settings.to_dict())
 
     def to_dict(self) -> dict:
         return {"fits": self.fits, "cost": dict(self.cost), "budgets": dict(self.budgets),
@@ -142,7 +160,7 @@ def generate_args(spec: ModelSpec, settings: Settings) -> dict:
     args = {k: (None if k.endswith("_bits") and v == 16 else v) for k, v in args.items()}
     args["max_tokens"] = int(settings.max_tokens)
     args["max_kv_size"] = stream.context_size(spec, values)
-    args["prefill_step_size"] = int(settings.batch_size)
+    args["prefill_step_size"] = stream.prefill_batch(spec, values)
     # mlx quantizes the KV cache in groups along the head, so a head dimension that is no
     # multiple of the group size cannot be quantized -- the cache stays at its own width
     if spec.kv_shape()[1] % int(values.get("kv_group_size") or 64):

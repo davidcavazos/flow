@@ -132,6 +132,23 @@ class Model:
     drafter: object = None               # the MTP drafter, when the plan resolved to one
     drafter_kind: str = "mtp"
     drafter_keep: object = None          # what the drafter's weights look at
+    pool_params: object = None           # the expert/context pool's fixed numbers, computed lazily
+
+    def _shrink_expert_cache(self, ctx: int) -> None:
+        """Keep the expert cache inside the pool as the context grows: when the KV at ``ctx`` has
+        grown past what the cache leaves room for, drop the cache a pool block (freeing it, then
+        allocating fresh and empty -- it warms as the run goes on). Shrinks only: a shorter context
+        does not grow it back. The pool numbers are fixed for the run, so per token this is
+        arithmetic; the resize itself is the store's."""
+        from .runtime import stream
+        store = self.stores.get("expert")
+        if store is None or self.settings is None:
+            return
+        if self.pool_params is None:
+            self.pool_params = stream.pool_params(self.spec, self.settings.to_dict())
+        target = stream.budget_at(self.pool_params, ctx)
+        if target < store.budget:
+            store.resize(target)
 
     def generate(self, prompt: str,
                  on_token: Optional[Callable] = None,
@@ -192,6 +209,9 @@ class Model:
         ids = tok(prompt).input_ids
         n_prompt = len(ids) if isinstance(ids, list) or getattr(ids, "ndim", 1) < 2 else len(ids[0])
         progress.note_request(n_prompt)
+        # fit the prompt before prefill starts: the exact token count is known, so one resize here
+        # keeps the whole prefill inside the pool
+        self._shrink_expert_cache(n_prompt)
         start, first, out, stopped = time.perf_counter(), None, [], False
         cached, reason = 0, ""
         prefill_snap = {}
@@ -202,6 +222,9 @@ class Model:
                     first = time.perf_counter()
                     prefill_snap = _store_counters(self.stores)
                 out.append(chunk.text)
+                # decode grows the KV one token at a time: drop the expert cache a block as soon as
+                # the context outgrows the room it leaves
+                self._shrink_expert_cache(n_prompt + len(out))
                 cached = max(cached, int(getattr(chunk, "cached_tokens", 0) or 0))
                 if on_token:
                     on_token(chunk.text, bool(getattr(chunk, "finish_reason", None)))

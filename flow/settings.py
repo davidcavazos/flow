@@ -20,12 +20,14 @@ CONFIG_PATH = Path("~/.flow/config.toml").expanduser()
 # one line per field, for --help; a field missing here is a bug, not a style choice
 HELP = {
     "memory_limit_gb": "the hard memory limit for all loaded models, in GB (None = no limit)",
-    "expert_cache_gb": "the resident expert set, in GB",
+    "max_expert_cache_gb": "the most the expert cache may grow to, in GB; None = as much as the "
+                           "budget allows (it shrinks as the context grows)",
+    "pool_block_size_mb": "the expert/context pool's shrink block, in MB",
     "ngram_cache_gb": "the n-gram table's cache, in GB",
     "min_slots": "smallest routable expert set, in slots",
     "context_size": "context size (kv cache), tokens; None = as much as the budget allows",
     "max_tokens": "tokens to generate",
-    "batch_size": "tokens per prefill chunk, and between checkpoints",
+    "batch_size": "tokens per prefill chunk; None = as large as the budget allows",
     "seed": "rng seed",
     "temperature": "sampling temperature (0 = greedy)",
     "top_p": "nucleus sampling",
@@ -36,7 +38,9 @@ HELP = {
     "quantized_kv_start": "where the quantized KV starts",
     "mtp": "MTP speculative decoding: auto | on | off | PATH to an MTP file",
     "mtp_drafts": "MTP drafts per round, besides the bonus token",
+    "vision": "vision tower: auto | on | off | PATH to an mmproj file",
     "checkpoints": "in-memory prefix-cache checkpoints, 0 turns them off",
+    "checkpoints_interval": "tokens between prefix-cache checkpoints",
     "checkpoints_disk_gb": "the disk tier's cap, 0 turns it off",
     "checkpoints_dir": "where the disk tier lives",
     "checkpoints_system_prompt": "keep the shared system-prompt checkpoint on disk",
@@ -59,13 +63,14 @@ class Settings:
 
     # memory budgets -- GB, because that is how a box is quoted
     memory_limit_gb: Optional[float] = 16.0
-    expert_cache_gb: float = 2.0
+    max_expert_cache_gb: Optional[float] = None
+    pool_block_size_mb: float = 256.0
     ngram_cache_gb: float = 0.0
     min_slots: int = 16
     # generation
     context_size: Optional[int] = None
     max_tokens: int = 65768
-    batch_size: int = 2048
+    batch_size: Optional[int] = None
     seed: Optional[int] = 0
     temperature: Optional[float] = None
     top_p: Optional[float] = None
@@ -75,11 +80,13 @@ class Settings:
     kv_bits: Optional[int] = 8
     kv_group_size: Optional[int] = 64
     quantized_kv_start: Optional[int] = 0
-    # mtp speculative decoding
-    mtp: str = "off"
+    # mtp speculative decoding, and the vision tower beside it
+    mtp: str = "auto"
     mtp_drafts: int = 2
+    vision: str = "auto"
     # prefix-cache checkpoints
     checkpoints: int = 5
+    checkpoints_interval: int = 2048
     checkpoints_disk_gb: float = 0.0
     checkpoints_dir: str = "~/.flow/checkpoints/"
     checkpoints_system_prompt: bool = False

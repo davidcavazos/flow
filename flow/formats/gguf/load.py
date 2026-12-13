@@ -64,9 +64,11 @@ def load(spec, options: dict | None = None) -> Model:
                                    for p, c in per_tensor.items()})
     leaves.install_reordered(model, perms)
 
-    # the vision tower, from the mmproj file beside the model when there is one
-    if spec.vision.get("path"):
-        weights.update(vision.load(spec.vision["path"]))
+    # the vision tower, per the vision setting: auto loads the mmproj beside the model, on forces
+    # it (an error when there is none), off skips it, a PATH loads that file
+    vpath = stream.vision_path(spec, options)
+    if vpath:
+        weights.update(vision.load(vpath))
     model.load_weights(list(weights.items()), strict=False)
     model.eval()
     stores = stream.setup(model, spec, options, leaves)

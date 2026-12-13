@@ -60,7 +60,7 @@ def run(args) -> int:
     print_metrics(memline())
 
     name = model.spec.path.stem
-    progress.start(name, plan.context_size, settings.batch_size)
+    progress.start(name, plan.context_size, plan.args.get("prefill_step_size"))
     counter = progress.Counter(on_text=lambda text, last: print(text, end="", flush=True),
                                report=False)
     answer, metrics = model.chat([{"role": "user", "content": args.prompt}],

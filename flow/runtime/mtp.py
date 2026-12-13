@@ -126,7 +126,8 @@ def mode(settings: dict) -> str:
 
 def load(spec: ModelSpec, settings: dict, arrays=None, codecs=None):
     """``(drafter, kind, keep)`` or None -- what the flag asks for, loaded by the spec's format.
-    ``auto`` is silent when the file has no MTP block; ``on`` raises when it cannot be served."""
+    ``auto`` is silent when the file has no MTP block, or when an expert cache would make drafting
+    slow (the experts are not fully resident); ``on`` raises when it cannot be served."""
     want = mode(settings)
     if want == "off":
         return None
@@ -138,6 +139,10 @@ def load(spec: ModelSpec, settings: dict, arrays=None, codecs=None):
             raise ValueError(f"{spec.path}: no MTP block in the file, or mlx-vlm has no drafter "
                              f"for {spec.model_type!r}")
         return None
+    if want == "auto":
+        from . import stream
+        if not stream.experts_resident(spec, settings):
+            return None                        # an expert cache streams; MTP over it is slow
     from flow.formats import PLUGINS
 
     return PLUGINS[spec.format].mtp.load(spec, settings, arrays, codecs)

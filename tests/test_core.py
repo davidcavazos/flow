@@ -90,7 +90,7 @@ def test_no_limit_always_fits():
 
 
 def test_the_plan_carries_the_clamped_budgets_and_the_args():
-    p = build(spec(), Settings(expert_cache_gb=99, memory_limit_gb=None))
+    p = build(spec(), Settings(max_expert_cache_gb=99, memory_limit_gb=None))
     size = EXPERTS.nbytes                      # a budget over the set is full residency
     assert p.budgets["expert"] == size
     assert p.cost["arenas"] == 0               # resident, so nothing to stream
@@ -99,16 +99,20 @@ def test_the_plan_carries_the_clamped_budgets_and_the_args():
 
 
 def test_the_context_is_resolved_against_the_budget():
-    s = spec()
-    # a limit just above the resident set: the budget, not the model's limit, sets the context
-    tight = Settings(memory_limit_gb=0.305)
-    p = build(s, tight)
-    assert 0 < p.context_size == p.max_context < 4096
-    assert p.max_context % 64 == 0                     # aligned to the KV block boundary
+    # a 12 GB expert set over a 2 GB resident set: the pool, not the model's limit, sets the context
+    big = TensorRef(name="blk.0.ffn_gate_exps.weight", file="x", offset=4096,
+                    nbytes=12 * 1000**3, shape=(256, 4096, 4096), dtype="q4_k",
+                    target="model.layers.0.mlp.switch_mlp.gate_proj.weight")
+    s = ModelSpec(path=Path("x"), config={**CONFIG, "max_position_embeddings": 262144},
+                  supported=True, tensors={big.name: big}, stream_kinds={big.name: "expert"},
+                  resident_bytes=2 * 1000**3)
+    p = build(s, Settings(memory_limit_gb=2.3))
+    assert 0 < p.context_size == p.max_context < 262144   # the budget binds, not the model's limit
+    assert p.max_context % 64 == 0                        # aligned to the KV block boundary
     assert p.args["max_kv_size"] == p.context_size
     # an ask under the budget is respected; one over it is clamped
     assert build(s, Settings(memory_limit_gb=100, context_size=100)).context_size == 100
-    assert build(s, Settings(memory_limit_gb=0.305, context_size=100000)).context_size \
+    assert build(s, Settings(memory_limit_gb=2.3, context_size=1000000)).context_size \
         == p.max_context
 
 

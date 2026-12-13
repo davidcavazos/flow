@@ -1,8 +1,8 @@
 """Checkpoints: mlx-vlm's prefix cache, placed at turn boundaries.
 
 A checkpoint is the cache state at a token boundary, so the next turn that starts from the same
-prefix pays for only the new tokens. mlx-vlm takes one every ``batch_size`` tokens and one at the
-end of the prompt; flow asks for the boundaries a prompt already proves it needs -- the
+prefix pays for only the new tokens. mlx-vlm takes one every ``checkpoints_interval`` tokens and one
+at the end of the prompt; flow asks for the boundaries a prompt already proves it needs -- the
 end of every message before the newest one. The first of those is the instruction block, which
 every conversation starts with, so its checkpoint is shared across sessions.
 
@@ -10,8 +10,8 @@ Memory keeps every checkpoint. The disk tier is opt-in (0 keeps everything in me
 per model -- the exact-cache key is the token prefix alone, so a shared directory mixes models -- and
 it gets only what flow asked for: an interval checkpoint is not worth an SSD write. With the cap off,
 ``checkpoints_system_prompt`` still gets the tier, for the shared checkpoint alone. The settings:
-``checkpoints`` (in-memory entries, 0 turns it off), ``batch_size`` (the checkpoint interval),
-``checkpoints_disk_gb``, ``checkpoints_dir``, ``checkpoints_system_prompt``.
+``checkpoints`` (in-memory entries, 0 turns it off), ``checkpoints_interval`` (the checkpoint
+interval), ``checkpoints_disk_gb``, ``checkpoints_dir``, ``checkpoints_system_prompt``.
 """
 
 import sys
@@ -210,7 +210,7 @@ def manager_for(settings: dict, model, name: str = "") -> object:
         log.warning(log.line("chk", f"{name} -- off, {model.spec.arch} cannot use checkpoints"))
         return None
     install_hooks()
-    interval = int(settings.get("batch_size", Settings().batch_size) or 0)
+    interval = int(settings.get("checkpoints_interval", Settings().checkpoints_interval) or 0)
     disk_gb = float(settings.get("checkpoints_disk_gb", 0) or 0)
     shared = bool(settings.get("checkpoints_system_prompt", False))
     manager = apc.from_env(model_namespace=namespace(settings, model), overrides={

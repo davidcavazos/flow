@@ -63,10 +63,16 @@ class StreamingSwitch(KQuantSwitchLinear):
         self.store, self.tname, self.table = store, name, n_experts
         self.weight, self.view = store.arenas[name]
         self.arena = self.weight.shape[0]
+        store.add_consumer(self)          # refreshed when the pool shrinks the store
 
     @property
     def num_experts(self):
         return self.weight.shape[0]
+
+    def refresh(self):
+        """Re-point at the store's (possibly resized) arena for this leaf's group."""
+        self.weight, self.view = self.store.arenas[self.tname]
+        self.arena = self.weight.shape[0]
 
     def __call__(self, x, indices, sorted_indices=False, x_rows=None):
         if self.table <= self.arena:            # the arena is the whole table: no host

@@ -7,9 +7,17 @@ read these numbers, so nothing format-specific happens past the spec.
 A budget is clamped at both ends. Under the floor -- the smallest set a call can route through, since
 a call routes ``top_k`` of a stack and needs somewhere to land them -- it is raised to the floor, so
 zero means the floor and not nothing. Over the size of the set it is lowered to the set, and a budget
-that covers the set is full residency: nothing streams, and the budget allocates nothing it will not
+covers the set is full residency: nothing streams, and the budget allocates nothing it will not
 use. A negative budget asks for full residency outright. (mlx-vlm reads its own zero as full
 residency; flow's zero is the floor, so the clamp happens here, before mlx-vlm sees the number.)
+
+The expert budget is a **pool**: the memory limit leaves a share for the expert cache and the KV
+together (after the resident set, the hybrid layers' constant state and the n-gram cache), and the
+expert cache takes whatever the context has not used yet. It starts at its ceiling -- the ask
+(``max_expert_cache_gb``) or the pool, less one block of context the run always keeps -- and shrinks
+by ``pool_block_size_mb`` blocks as the context grows, so the two stay inside the pool. The n-gram
+budget is fixed by its flag. :func:`pool_params` gives a run's fixed pool numbers once, so the
+per-token shrink check is arithmetic.
 
 One definition, used by the stores, the run guard, the server's ledger and ``flow inspect``, so the
 four cannot disagree. Which names may stream at all is the spec's decision
@@ -17,10 +25,23 @@ four cannot disagree. Which names may stream at all is the spec's decision
 against the budgets.
 """
 
+import math
+from typing import Optional
+
 from mlx.utils import tree_flatten
 
+from flow import log
 from flow.settings import Settings
+from flow.util import human_bytes
 from . import experts, partition, store
+
+
+_capped: set = set()          # expert-cache ceilings already warned about, so the warning is once
+
+# the prefill chunk's transient activations are the one cost the budget cannot pin down (they
+# depend on what mlx allocates per step); this rough multiple of the hidden size estimates them per
+# token, so prefill_batch can size the chunk to the headroom (see prefill_batch)
+PREFILL_ACT_PER_HIDDEN = 128
 
 
 def sizes(spec) -> dict:
@@ -48,13 +69,192 @@ def minimum(spec, settings: dict) -> dict:
     return out
 
 
-def budgets(spec, settings: dict) -> dict:
+def per_token(spec, settings: dict) -> int:
+    """What one cached token costs, at the settings' KV width."""
+    dtype = spec.kv_dtype(settings.get("kv_bits"))
+    return spec.kv_bytes_per_token(dtype, dtype)
+
+
+def block_bytes(settings: dict) -> int:
+    """One expert/context pool shrink block, in bytes (``pool_block_size_mb``)."""
+    return int(float(settings.get("pool_block_size_mb", Settings().pool_block_size_mb)) * 1e6)
+
+
+def ngram_budget(spec, settings: dict) -> int:
+    """The n-gram kind's clamped budget (floor..set), from ``ngram_cache_gb``. The n-gram cache is
+    fixed -- it is not part of the expert/context pool."""
+    sizes_, floors = sizes(spec), minimum(spec, settings)
+    if "ngram" not in sizes_:
+        return 0
+    asked = int(float(settings.get("ngram_cache_gb", 0)) * 1e9)
+    return sizes_["ngram"] if asked < 0 else max(floors["ngram"], min(asked, sizes_["ngram"]))
+
+
+def vision_loaded(spec, settings: dict) -> bool:
+    """Whether the vision tower loads. ``auto``: the mmproj beside the model; ``on``: forced (the
+    loader raises when there is none); ``off``: never; a PATH: that file."""
+    mode = str(settings.get("vision", Settings().vision)).strip().lower()
+    if mode == "off":
+        return False
+    if mode == "auto":
+        return bool(spec.vision.get("path"))
+    return True                                  # on, or a PATH
+
+
+def vision_path(spec, settings: dict):
+    """The mmproj file to load, or None -- the ``vision`` setting resolved. ``on`` with no mmproj
+    beside the model is an error."""
+    mode = str(settings.get("vision", Settings().vision)).strip()
+    low = mode.lower()
+    if low == "off":
+        return None
+    if low == "auto":
+        return spec.vision.get("path")
+    if low == "on":
+        if not spec.vision.get("path"):
+            raise ValueError(f"{spec.path}: vision on, but no mmproj file beside the model")
+        return spec.vision["path"]
+    return mode                                  # a PATH to an mmproj file
+
+
+def experts_resident(spec, settings: dict) -> bool:
+    """Whether the experts are fully resident -- no expert cache streaming, so MTP drafts fast. A
+    dense model has no expert cache. Measured with MTP left out of the resident, because this is
+    what decides whether MTP loads (and so must not depend on the answer)."""
+    set_size = sizes(spec).get("expert", 0)
+    if not set_size:
+        return True
+    resident = (spec.resident_bytes
+                - (0 if vision_loaded(spec, settings) else spec.vision.get("bytes", 0))
+                - spec.mtp.get("bytes", 0))
+    return expert_cache_max(spec, settings, resident) >= set_size
+
+
+def mtp_loaded(spec, settings: dict) -> bool:
+    """Whether the MTP drafter loads. ``auto``: when the file carries a block mlx-vlm can draft with
+    and the experts are fully resident -- an expert cache makes drafting slow, so auto is off then;
+    ``on``: forced; ``off``: never; a PATH: that file."""
+    from . import mtp as mtp_mod
+    mode = mtp_mod.mode(settings)
+    if mode == "off":
+        return False
+    if mode in ("auto", "on"):
+        if not mtp_mod.available(spec):
+            return False
+        return experts_resident(spec, settings) if mode == "auto" else True
+    return True                                  # a PATH
+
+
+def resident_loaded(spec, settings: dict) -> int:
+    """The resident bytes actually loaded: the spec's resident set minus the vision tower and MTP
+    drafter the settings leave out. The pool and the cost count this, not ``resident_bytes``, so a
+    run that does not load them is not charged for them."""
+    return (spec.resident_bytes
+            - (0 if vision_loaded(spec, settings) else spec.vision.get("bytes", 0))
+            - (0 if mtp_loaded(spec, settings) else spec.mtp.get("bytes", 0)))
+
+
+def pool(spec, settings: dict, resident: Optional[int] = None):
+    """The expert/context pool: what the memory limit leaves for the expert cache and the KV
+    together, after the resident set (vision and MTP counted only when loaded), the hybrid layers'
+    constant state and the n-gram cache. ``None`` when there is no limit -- no pool to divide, the
+    expert cache is fixed. ``resident`` overrides the loaded resident (the MTP decision measures the
+    pool before MTP is added)."""
+    limit = settings.get("memory_limit_gb")
+    if not limit:
+        return None
+    if resident is None:
+        resident = resident_loaded(spec, settings)
+    return int(limit * 1e9) - resident - spec.kv_state_bytes() - ngram_budget(spec, settings)
+
+
+def expert_cache_max(spec, settings: dict, resident: Optional[int] = None) -> int:
+    """The expert cache's ceiling: the ask (``max_expert_cache_gb``) or the whole pool when unset,
+    capped at the size of the set (full residency) and at the pool less one block -- the block of
+    context the run always keeps, so the first turn never has to shrink -- and floored at the
+    routable minimum. Warns when the ask is capped by the budget."""
+    set_size = sizes(spec).get("expert", 0)
+    if not set_size:
+        return 0
+    floor = minimum(spec, settings).get("expert", 0)
+    asked = settings.get("max_expert_cache_gb")
+    p = pool(spec, settings, resident)
+    if p is None:
+        cap = set_size if asked is None else min(int(float(asked) * 1e9), set_size)
+    else:
+        ceiling = max(p - block_bytes(settings) - 1e9, 0)
+        cap = min(ceiling, set_size) if asked is None \
+            else min(int(float(asked) * 1e9), ceiling, set_size)
+        if asked is not None and int(float(asked) * 1e9) > ceiling and ceiling not in _capped:
+            _capped.add(ceiling)                    # warn once per ceiling, not per call
+            log.warning(f"max_expert_cache_gb {asked} capped to {human_bytes(ceiling)} -- the "
+                        f"budget keeps one pool block for context")
+    return max(cap, floor)
+
+
+def expert_budget(spec, settings: dict, ctx: int) -> int:
+    """The expert cache at this context: the largest block step down from the ceiling the KV at
+    ``ctx`` still leaves room for, floored at the routable minimum. Full residency (ceiling over the
+    set) is fixed -- there is no store to shrink. No pool (no limit) is fixed at the ceiling."""
+    if not sizes(spec).get("expert", 0):
+        return 0
+    return budget_at(pool_params(spec, settings), ctx)
+
+
+def budget_at(params: dict, ctx: int) -> int:
+    """The expert cache at this context, from :func:`pool_params`' fixed numbers -- arithmetic only,
+    so a per-token shrink check can call it without recomputing the spec's sizes."""
+    e_max, p = params["e_max"], params["pool"]
+    if e_max >= params["set_size"] or p is None:
+        return e_max
+    kv = params["per_token"] * ctx
+    if e_max + kv <= p:
+        return e_max
+    k = math.ceil((e_max + kv - p) / params["block"])
+    return max(e_max - k * params["block"], params["floor"])
+
+
+def prefill_batch(spec, settings: dict) -> int:
+    """The prefill chunk size. ``batch_size`` set -> that; None -> the largest chunk whose transient
+    activations fit the headroom the budget reserves for them; no limit -> 2048. The activations a
+    chunk allocates are the one cost the budget cannot pin down (they depend on what mlx allocates
+    per step), so the headroom and the per-token estimate are rough -- best effort, and
+    :mod:`--batch-size` overrides it."""
+    asked = settings.get("batch_size")
+    if asked:
+        return int(asked)
+    limit = settings.get("memory_limit_gb")
+    if not limit:
+        return 2048
+    hidden = spec.summary()["hidden"] or 1
+    per_token = hidden * 2 * PREFILL_ACT_PER_HIDDEN
+    # the headroom the activations fit in: an expert cache fills the pool, leaving only the block of
+    # context headroom; a dense model leaves the whole pool for them
+    headroom = block_bytes(settings) if sizes(spec).get("expert", 0) else (pool(spec, settings) or 0)
+    return max(64, min(2048, headroom // per_token))
+
+
+def pool_params(spec, settings: dict) -> dict:
+    """A run's fixed pool numbers, computed once: the pool, the expert ceiling and floor, the block
+    and the per-token KV. The per-token shrink check is then arithmetic against these."""
+    return {"pool": pool(spec, settings), "e_max": expert_cache_max(spec, settings),
+            "floor": minimum(spec, settings).get("expert", 0),
+            "block": block_bytes(settings), "per_token": per_token(spec, settings),
+            "set_size": sizes(spec).get("expert", 0)}
+
+
+def budgets(spec, settings: dict, ctx: int = 0) -> dict:
     """Each kind's budget, clamped: up to the floor, down to the size of the set, and a negative
-    budget -- or a budget that covers the set -- is the whole set."""
-    sizes_, floors, out = sizes(spec), minimum(spec, settings), {}
+    budget -- or a budget that covers the set -- is the whole set. The expert takes the pool's share
+    at ``ctx`` (its cache shrinks as the context grows); the n-gram takes its flag."""
+    sizes_, out = sizes(spec), {}
     for kind in sizes_:
-        asked = int(float(settings.get(f"{kind}_cache_gb", 0)) * 1e9)
-        out[kind] = sizes_[kind] if asked < 0 else max(floors[kind], min(asked, sizes_[kind]))
+        if kind == "expert":
+            out[kind] = expert_budget(spec, settings, ctx)
+        else:
+            asked = int(float(settings.get(f"{kind}_cache_gb", 0)) * 1e9)
+            out[kind] = sizes_[kind] if asked < 0 \
+                else max(minimum(spec, settings)[kind], min(asked, sizes_[kind]))
     return out
 
 
@@ -73,18 +273,23 @@ def caches(spec, settings: dict) -> dict:
 
 
 def max_context(spec, settings: dict) -> int:
-    """The largest context that fits: what the memory limit leaves for KV after the resident set
-    and the caches, capped by the model's own limit. Floored to a multiple of 64 -- the KV block
+    """The largest context that fits: with the expert cache shrunk to its floor, what the pool
+    leaves for the KV, capped by the model's own limit. Floored to a multiple of 64 -- the KV block
     boundary -- so the cache never ends mid-block."""
-    dtype = spec.kv_dtype(settings.get("kv_bits"))
-    per_token = spec.kv_bytes_per_token(dtype, dtype)
-    base = spec.resident_bytes + sum(caches(spec, settings).values()) + spec.kv_state_bytes()
     model_max = spec.max_context()
     limit = settings.get("memory_limit_gb")
-    if limit:
-        room = max(int((limit * 1e9 - base) / per_token), 0) // 64 * 64
-        return min(room, model_max) if model_max else room
-    return int(model_max or 0)
+    if not limit:
+        return int(model_max or 0)
+    p = pool(spec, settings)
+    if p is None:
+        return int(model_max or 0)
+    set_size = sizes(spec).get("expert", 0)
+    # at the largest context the expert cache is at its floor -- or, when fully resident, fixed at
+    # the size of the set, which then rides with the weights rather than the pool
+    expert_mem = set_size if set_size and expert_cache_max(spec, settings) >= set_size \
+        else minimum(spec, settings).get("expert", 0)
+    room = max(int((p - expert_mem) / per_token(spec, settings)), 0) // 64 * 64
+    return min(room, model_max) if model_max else room
 
 
 def context_size(spec, settings: dict) -> int:
@@ -97,13 +302,16 @@ def context_size(spec, settings: dict) -> int:
 
 def cost(spec, settings: dict) -> dict:
     """What loading this model would add: weights, the store's arenas, the KV at this model's
-    context size and cache width. All of it config-derived -- nothing has to load to answer."""
-    arenas = sum(caches(spec, settings).values())
-    dtype = spec.kv_dtype(settings.get("kv_bits"))
-    kv = spec.kv_bytes_per_token(dtype, dtype) * context_size(spec, settings) \
-        + spec.kv_state_bytes()
-    return {"weights": spec.resident_bytes, "arenas": arenas, "kv": kv,
-            "total": spec.resident_bytes + arenas + kv}
+    context size and cache width. The expert cache is counted at the resolved context, so the arenas
+    and the KV together stay inside the pool. All of it config-derived -- nothing has to load."""
+    ctx = context_size(spec, settings)
+    sizes_, streaming_ = sizes(spec), set(streaming(spec, settings).values())
+    # a kind whose budget covers its set is resident: its bytes ride with the weights, not an arena
+    weights = resident_loaded(spec, settings) \
+        + sum(s for k, s in sizes_.items() if k not in streaming_)
+    arenas = sum(b for k, b in budgets(spec, settings, ctx).items() if k in streaming_)
+    kv = per_token(spec, settings) * ctx + spec.kv_state_bytes()
+    return {"weights": weights, "arenas": arenas, "kv": kv, "total": weights + arenas + kv}
 
 
 def stats(store) -> dict:
@@ -116,7 +324,9 @@ def stats(store) -> dict:
             "bytes_read": getattr(store, "bytes_read", 0),
             "resident_bytes": s.get("resident_bytes", 0),
             "read_seconds": float(s.get("read_seconds") or 0.0),
-            "host_seconds": float(s.get("host_seconds") or 0.0)}
+            "host_seconds": float(s.get("host_seconds") or 0.0),
+            "shrinks": s.get("shrinks", 0), "shrink_bytes": s.get("shrink_bytes", 0),
+            "shrink_seconds": float(s.get("shrink_seconds") or 0.0)}
 
 
 def setup(model, spec, settings: dict, leaves=None) -> dict:

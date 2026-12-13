@@ -201,7 +201,7 @@ class App:
         """One generation: the bar and the decode count start, the run goes through the model's own
         generate, and the finish line is reported like the run's."""
         progress.start(name or model.spec.path.stem, model.args.get("max_kv_size"),
-                       settings.batch_size)
+                       model.args.get("prefill_step_size"))
         counter = progress.Counter(on_text=on_token)
         answer, metrics = model.generate(prompt, on_token=counter.feed, cancel=cancel, **kwargs)
         counter.finish(metrics)

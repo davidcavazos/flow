@@ -11,7 +11,8 @@ from pathlib import Path
 from flow.runtime import stream
 from flow.spec import ModelSpec, TensorRef
 
-CONFIG = {"num_hidden_layers": 2, "num_experts": 256, "num_experts_per_tok": 8}
+CONFIG = {"num_hidden_layers": 2, "num_experts": 256, "num_experts_per_tok": 8,
+          "hidden_size": 1024}
 EXPERTS = TensorRef(name="blk.0.ffn_gate_exps.weight", file="x", offset=4096,
                     nbytes=256 * 2048 * 576, shape=(256, 2048, 1024), dtype="q4_k",
                     target="model.layers.0.mlp.switch_mlp.gate_proj.weight")
@@ -43,21 +44,34 @@ def test_a_single_row_table_at_a_zero_budget_gets_a_staging_arena():
     assert stream.caches(s, {"ngram_cache_gb": 0}) == {"ngram": 8192 * 68}
 
 
-def test_a_budget_is_clamped_at_both_ends():
+def test_the_expert_cache_is_clamped_at_both_ends():
     s = spec({EXPERTS.name: "expert"})
     size, floor = stream.sizes(s)["expert"], stream.minimum(s, {"min_slots": 16})["expert"]
-    settings = lambda gb: {"min_slots": 16, "expert_cache_gb": gb}      # noqa: E731
-    assert floor < int(0.1e9) < size                            # the middle is between the two ends
-    assert stream.budgets(s, settings(0))["expert"] == floor     # under: raised to the floor
-    assert stream.budgets(s, settings(0.1))["expert"] == int(0.1e9)      # between: what it says
-    assert stream.budgets(s, settings(99))["expert"] == size     # over: lowered to the set
-    assert stream.budgets(s, settings(-1))["expert"] == size     # negative: full residency
+    # a 100 MB pool and a 1 MB block leave a 99 MB ceiling, between the floor and the set
+    base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1}
+    ask = lambda gb: stream.expert_cache_max(s, {**base, "max_expert_cache_gb": gb})  # noqa: E731
+    assert floor < int(0.05e9) < size                       # the middle is between the two ends
+    assert ask(0.005) == floor                              # under the floor: raised to it
+    assert ask(0.05) == int(0.05e9)                         # between: what it says
+    assert ask(99) == int(0.1e9) - int(1e6)                 # over: capped at the pool less a block
+
+
+def test_the_expert_cache_shrinks_as_the_context_grows():
+    s = spec({EXPERTS.name: "expert"})
+    base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1}
+    # at no context the cache takes the ceiling; as the KV grows it drops whole blocks, to the floor
+    assert stream.budgets(s, base)["expert"] == int(0.1e9) - int(1e6)
+    per_token = stream.per_token(s, base)
+    grown = {**base, "memory_limit_gb": 0.1}
+    # enough context that the KV eats most of the pool: the cache drops toward the floor
+    ctx = int((0.1e9 - stream.minimum(s, base)["expert"]) / per_token)
+    assert stream.expert_budget(s, grown, ctx) == stream.minimum(s, base)["expert"]
 
 
 def test_a_kind_whose_budget_covers_the_set_is_resident_and_costs_nothing():
     s = spec({EXPERTS.name: "expert", TABLE.name: "ngram"})
-    settings = {"min_slots": 16, "expert_cache_gb": 99, "ngram_cache_gb": 0.001}
-    # the experts' budget covers the set, so they are resident and charged nothing; the n-gram kind
-    # is above its floor and below its size, so it streams and is charged what it asked for
+    settings = {"min_slots": 16, "memory_limit_gb": 10, "ngram_cache_gb": 0.001}
+    # max_expert_cache_gb unset and the pool is large, so the expert budget covers the set: the
+    # experts are resident and charged nothing; the n-gram kind streams and is charged what it asked
     assert stream.streaming(s, settings) == {TABLE.name: "ngram"}
     assert stream.caches(s, settings) == {"ngram": int(0.001e9)}

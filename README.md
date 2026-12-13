@@ -40,26 +40,6 @@ The path can be a model alias from the config's `[models]` table; without a conf
 `inspect` takes no memory limit — it states the numbers (on disk, resident, streamable). `flow run`
 and `flow serve` are the ones that compare them against a machine.
 
-```txt
-        path  path/to/my-model.gguf
-       files  my-model.gguf
-      format  gguf
-architecture  qwen35moe
-     mlx-vlm  mlx_vlm.models.qwen3_5_moe
-       model  40 layers, hidden 2048, vocab 248320, 256 experts x 8/token, ctx 262144
-   tokenizer  gpt2, vocab 248320, chat template yes
-     tensors  753: float32 x368, q6_k x252, iq2_s x78, iq3_s x39, q8_0 x8, iq4_xs x3, bfloat16 x2, q2_k x2, q3_k x1
-     on disk  14.1 GB -- resident 2.13 GB, streamable 11.9 GB
-    kv/token  f32/f32 41.0 KB | f16/f16 20.5 KB | q8/q8 10.9 KB | q8/q4 8.32 KB | q4/q4 5.76 KB -- 10 per-token layers, 2 kv heads x 256
-    kv state  65.9 MB f32 -- the hybrid layers, not per token
- kv @ 262144  f32/f32 10.8 GB | f16/f16 5.43 GB | q8/q8 2.92 GB | q8/q4 2.25 GB | q4/q4 1.58 GB
-      caches  expert 745.3 MB floor to 11.9 GB
-  min memory  2.88 GB -- resident 2.13 GB + the floors
-      config  transformers' builder
-    name map  flow's table (753 of 753 names)
-   supported  yes
-```
-
 `caches` is what the streaming budgets can cost, per kind: the floor a budget is clamped up to — the
 least a run can ask for and still route a call — and the size of the streamable set, which is what a
 budget that covers it costs. A model with no experts and no n-gram table has nothing here.
@@ -74,20 +54,8 @@ cache's own width is the model's compute dtype (f32 for these checkpoints); mlx 
 One prompt through the whole path: inspect, load if it fits, generate. The answer streams to stdout;
 the plan, the memory ledger, the timings and the sha256 go to stderr.
 
-Two budgets say what may live on SSD, in GB because that is how a box is quoted:
-
-- `--expert-cache-gb` — the resident expert set (default 1)
-- `--ngram-cache-gb` — the n-gram table's cache (default 0)
-
-Each is clamped at both ends: up to the floor (a call routes `top_k` experts, so it needs slots to
-land them in), and down to the size of the set — a budget that covers the set is full residency, and
-allocates nothing it will not use. A negative budget asks for full residency outright. The store
-reads the tensors that stream straight off the file, so nothing is repacked: a GGUF's tensor table and
-a checkpoint's safetensors headers both give byte ranges, and the model runs from where it lives.
-
 ```sh
-flow run my-model "Tell me a short story" --expert-cache-gb 2
-flow run my-moe-model "..." --expert-cache-gb 1 --ngram-cache-gb 1
+flow run my-model "Tell me a short story"
 ```
 
 ### `flow serve [MODEL | CONFIG]`
@@ -112,6 +80,30 @@ flow serve ~/.flow/config.toml --port 8000
 flow serve my-model --memory-limit-gb 8
 curl http://127.0.0.1:8000/v1/chat/completions -d '{"model": "my-model",
   "messages": [{"role": "user", "content": "What is this project about?"}]}'
+```
+
+### Dynamic context/expert pool
+
+The expert cache and the KV cache share one **pool**: what the memory limit leaves after the resident
+set, the hybrid layers' constant state and the n-gram cache. The expert cache takes whatever the
+context has not used yet, so it starts as large as it can and shrinks as the conversation grows --
+the two always stay inside the pool. Two budgets shape it, in GB because that is how a box is quoted:
+
+- `--max-expert-cache-gb` — the most the expert cache may grow to (default None = as much as the
+  budget allows). Set it and the cache respects it, capped at the budget; unset and it derives the
+  largest that fits.
+- `--ngram-cache-gb` — the n-gram table's cache (default 0). Fixed, not part of the pool.
+
+The pool shrinks in blocks of `--pool-block-size-mb` (default 256): each time the context outgrows
+the room the cache leaves, the cache drops a block -- freed, then allocated fresh and empty, warming
+as it runs. Either budget is clamped at both ends: up to the floor (a call routes `top_k` experts, so
+it needs slots to land them in), and down to the size of the set — a budget that covers the set is
+full residency, and allocates nothing it will not use. The store reads the tensors that stream straight
+off the file, so nothing is repacked: a GGUF's tensor table and a checkpoint's safetensors headers both
+give byte ranges, and the model runs from where it lives.
+
+```sh
+flow run my-moe-model "..." --max-expert-cache-gb 4 --ngram-cache-gb 1
 ```
 
 ### Logging

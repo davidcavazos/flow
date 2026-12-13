@@ -104,4 +104,4 @@ def plan(models, limit, args) -> None:
     tier = "off" if not disk and not shared else f"{disk:.0f} GB" if disk \
         else "shared checkpoint only"
     print(f"       checkpoints      {first.checkpoints} entries, every "
-          f"{first.batch_size} tok, disk {tier} at {first.checkpoints_dir}", file=sys.stderr)
+          f"{first.checkpoints_interval} tok, disk {tier} at {first.checkpoints_dir}", file=sys.stderr)

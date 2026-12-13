@@ -48,7 +48,9 @@ import mlx_kquant as kq
 from mlx_kquant.codec_geometry import CODEC_GEOMETRY
 from mlx_vlm.moe_offload import PEREXPERT_RE, STACKED_FUSED_RE, STACKED_RE
 
+from flow import log
 from flow.settings import Settings
+from flow.util import human_bytes
 from . import partition
 from .dtypes import ELEMENT_BYTES, MLX_DTYPE, bytes_per_row
 
@@ -242,21 +244,32 @@ class Store:
         self.by_layer = {}
         for g, spec in groups.items():
             self.by_layer.setdefault(spec["layer"], {})[(spec["proj"], spec["kind"])] = g
-        self.plan = plan({g: (len(spec["items"]), spec["per_item"]) for g, spec in groups.items()},
-                         budgets, self.min_slots, stream_rows, self.row_items)
-        self.slots = {g: p[0] for g, p in self.plan.items()}
-        # the groups that stage a call instead of caching: a single-row item and no budget
-        self.stream = {g: self.slots[g] for g in groups
-                       if not budgets[g] and groups[g]["row_item"]}
         self.arenas, self.hot, self.free = {}, {}, {}
+        self.consumers = []            # leaves that cache an arena and must be refreshed on resize
         self.hit = self.miss = self.bytes_read = self.resolves = self.evictions = 0
+        self.shrinks = self.shrink_bytes = 0
+        self.shrink_seconds = 0.0
         # wall time in the two phases that stop the model: the SSD reads, and the D2H sync that
         # drains the GPU queue to bring a layer's routing ids to the host. Both are stalls --
         # nothing computes while they run -- and the split between them is what localizes a
         # streaming bottleneck (reads: the cache is too small or the disk is slow; host: the
         # per-layer sync floor, which no budget touches).
         self.read_seconds = self.host_seconds = 0.0
-        for group, spec in groups.items():
+        self.stream_rows = stream_rows
+        self._apply_budget(budgets, prefill=True)
+
+    def _apply_budget(self, budgets: dict, prefill: bool) -> None:
+        """(Re)compute the slot plan for ``budgets`` and allocate one arena per group. ``prefill``
+        fills a group whose arena is the size of the whole set once -- the load-time full-residency
+        fast path; a shrink allocates fresh and empty, and the cache warms as the run goes on."""
+        self.budgets = budgets
+        capacity = {g: (len(spec["items"]), spec["per_item"]) for g, spec in self.groups.items()}
+        self.plan = plan(capacity, budgets, self.min_slots, self.stream_rows, self.row_items)
+        self.slots = {g: p[0] for g, p in self.plan.items()}
+        # the groups that stage a call instead of caching: a single-row item and no budget
+        self.stream = {g: self.slots[g] for g in self.groups
+                       if not budgets[g] and self.groups[g]["row_item"]}
+        for group, spec in self.groups.items():
             n = self.plan[group][0]
             arr, view = kq.arena_alloc([n] + list(spec["shape"]), spec["itemsize"])
             if spec["itemsize"] > 1 and spec["dtype"] in MLX_DTYPE:
@@ -269,13 +282,63 @@ class Store:
             if self.residency and view.nbytes:
                 kq.residency_insert(arr)
             self.hot[group], self.free[group] = OrderedDict(), list(range(n))
-            if n and n >= len(spec["items"]) > 1:   # an arena the size of the group is filled once
-                # (a one-item group has nothing to skip: the ordinary path fills it on the first call)
+            if prefill and n and n >= len(spec["items"]) > 1:
+                # an arena the size of the group is filled once (a one-item group has nothing to
+                # skip: the ordinary path fills it on the first call)
                 self.read_many([(group, i, i) for i in sorted(spec["items"])])
                 self.hot[group] = OrderedDict((i, i) for i in sorted(spec["items"]))
                 self.free[group] = list(range(len(spec["items"]), n))
         if self.residency:
             self.wire()
+
+    def add_consumer(self, consumer) -> None:
+        """A leaf that caches one of this store's arenas; it is refreshed on :meth:`resize`."""
+        self.consumers.append(consumer)
+
+    def unpin_arena(self, view) -> None:
+        """munlock one arena -- the inverse of :meth:`pin_arena`."""
+        import numpy as np
+        base = np.frombuffer(view, dtype=np.uint8).ctypes.data
+        _LIBC.munlock(ctypes.c_void_p(base), ctypes.c_size_t(view.nbytes))
+
+    def _free_arenas(self) -> int:
+        """Release every arena -- erase it from the residency set, unpin it, drop it -- and return
+        the bytes freed. The sync first: no GPU work may still be reading the buffers."""
+        mx.synchronize()
+        freed = 0
+        for group, arena in self.arenas.items():
+            arr, view = arena
+            if arr is None:
+                continue
+            if self.residency and view.nbytes:
+                kq.residency_erase(arr)
+            if self.pin and view.nbytes:
+                self.unpin_arena(view)
+            freed += view.nbytes
+        self.arenas.clear()
+        self.hot.clear()
+        self.free.clear()
+        self.ids_memo = None
+        import gc
+        gc.collect()
+        return freed
+
+    def resize(self, new_budget: int) -> None:
+        """Move the cache to ``new_budget``: free every arena, then allocate fresh and empty. The
+        experts are not copied -- the cache warms as the run goes on, which is cheap when shrinks
+        are infrequent (the pool block). The leaves that read the arenas are refreshed to the new
+        buffers. Counted for the shrink metrics and logged."""
+        t0 = time.perf_counter()
+        before = self.resident_bytes()
+        self._free_arenas()
+        self._apply_budget({g: new_budget for g in self.groups}, prefill=False)
+        for consumer in self.consumers:
+            consumer.refresh()
+        self.shrinks += 1
+        self.shrink_bytes += before - self.resident_bytes()
+        self.shrink_seconds += time.perf_counter() - t0
+        log.info(log.line("cache", f"expert cache resized {human_bytes(before)} -> "
+                                   f"{human_bytes(self.resident_bytes())}, empty, warming"))
 
     def wire(self) -> bool:
         """Commit the residency set once, after every arena is inserted."""
@@ -438,6 +501,12 @@ class Store:
         """What the arenas hold -- the same arithmetic the plan uses, so the two cannot disagree."""
         return sum(slots * per for slots, per in self.plan.values())
 
+    @property
+    def budget(self) -> int:
+        """The cache's current total budget -- every group holds the same number, which
+        :func:`allocate_slots` splits across them."""
+        return next(iter(self.budgets.values())) if self.budgets else 0
+
     # ---------------------------------------------------------------- mlx-vlm's interface
 
     @property
@@ -496,6 +565,8 @@ class Store:
                 "hits": self.hit, "misses": self.miss, "evictions": self.evictions,
                 "hit_rate": (self.hit / total) if total else None,
                 "resolves": self.resolves, "bytes_read": self.bytes_read,
-                "read_seconds": self.read_seconds, "host_seconds": self.host_seconds}
+                "read_seconds": self.read_seconds, "host_seconds": self.host_seconds,
+                "shrinks": self.shrinks, "shrink_bytes": self.shrink_bytes,
+                "shrink_seconds": self.shrink_seconds}
 
 
