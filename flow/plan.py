@@ -139,7 +139,8 @@ def build(spec: ModelSpec, settings: Optional[Settings] = None) -> ModelPlan:
                     f"clamped to {ctx}")
     cost = stream.cost(spec, values)
     budgets = stream.budgets(spec, values)
-    limit = settings.memory_limit_gb * 1e9 if settings.memory_limit_gb else None
+    budget = settings.budget_gb()
+    limit = budget * 1e9 if budget else None
     fits = limit is None or (ctx > 0 and cost["total"] <= limit)
     reason = "" if fits else (
         f"does not fit: {human_bytes(cost['total'])} against a "

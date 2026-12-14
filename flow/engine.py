@@ -283,8 +283,10 @@ def load(spec: ModelSpec, settings: Optional[Settings] = None) -> Model:
         raise Unsupported(f"{spec.path} is not supported: "
                           + "; ".join(spec.gaps or ["no reason given"]))
     values = settings.to_dict()
-    if values.get("memory_limit_gb"):
-        mx.set_memory_limit(mlx_limit(values["memory_limit_gb"] * 1e9,
+    budget = settings.budget_gb()
+    if budget:
+        values["memory_limit_gb"] = budget   # the allocation budget is what the stores measure against
+        mx.set_memory_limit(mlx_limit(budget * 1e9,
                                       values.get("memory_limit_headroom_mb")))
     model = PLUGINS[spec.format].load(spec, values)
     model.settings = settings

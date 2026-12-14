@@ -114,29 +114,41 @@ class StreamingSwitch(KQuantSwitchLinear):
         if cur:
             fits.append((seen, cur))
         out = []
-        # Pipeline the fits with a read-ahead of two: fit i+2's read is issued while fit i gathers,
-        # so the read fit i+1 waits on has had two gathers' worth of evals to land. A read runs
-        # longer than a gather and its threads only get the GIL once the main thread blocks on eval,
-        # so one fit of slack is not enough -- the read would still be in flight at the wait. The
-        # buffers rotate mod 3, so a read never touches a buffer a running or pending gather uses.
-        ahead = 2
-        reads = [None] * len(fits)
-        for j in range(min(ahead, len(fits))):
-            reads[j] = self.store.read_staging(self.tname, fits[j][0], j % (ahead + 1))
-        self.store.staging_wait(reads[0])                 # the first read has no gather to hide behind
-        for i, (experts, pairs) in enumerate(fits):
-            if i + ahead < len(fits):
-                reads[i + ahead] = self.store.read_staging(
-                    self.tname, fits[i + ahead][0], (i + ahead) % (ahead + 1))
-            weight, _ = self.store.staging(self.tname, i % (ahead + 1))
+        ahead = self.store.read_ahead
+
+        def gather(experts, pairs, parity):
+            weight, _ = self.store.staging(self.tname, parity)
             pos = {e: k for k, e in enumerate(experts)}   # expert -> its slot in the staging buffer
-            fit = GATHER(mx.take(xflat, mx.array([pair_row[p] for p in pairs]), axis=0)[:, None, :],
-                         mx.array([pos[int(ids[p])] for p in pairs], dtype=mx.uint32),
-                         weight, self.scales, self.get("bias"), self.kquant_type)
-            mx.eval(fit)                                  # gather i done -> its staging buffer is free
-            if i + 1 < len(fits):
-                self.store.staging_wait(reads[i + 1])     # fit i+1's read had `ahead` gathers to land
-            out.append(fit)
+            return GATHER(mx.take(xflat, mx.array([pair_row[p] for p in pairs]), axis=0)[:, None, :],
+                          mx.array([pos[int(ids[p])] for p in pairs], dtype=mx.uint32),
+                          weight, self.scales, self.get("bias"), self.kquant_type)
+
+        if ahead <= 0:
+            # synchronous: read each fit, then gather it -- the no-overlap baseline to A/B against
+            for experts, pairs in fits:
+                self.store.staging_wait(self.store.read_staging(self.tname, experts, 0))
+                fit = gather(experts, pairs, 0)
+                mx.eval(fit)
+                out.append(fit)
+        else:
+            # Pipeline `ahead` reads: fit i+ahead's read is issued while fit i gathers, so the read
+            # fit i+1 waits on has had `ahead` gathers' worth of evals to land. A read runs longer
+            # than a gather and its threads only get the GIL once the main thread blocks on eval, so
+            # one fit of slack is not enough. Buffers rotate mod (ahead+1), so a read never touches a
+            # buffer a running or pending gather uses.
+            reads = [None] * len(fits)
+            for j in range(min(ahead, len(fits))):
+                reads[j] = self.store.read_staging(self.tname, fits[j][0], j % (ahead + 1))
+            self.store.staging_wait(reads[0])             # the first read has no gather to hide behind
+            for i, (experts, pairs) in enumerate(fits):
+                if i + ahead < len(fits):
+                    reads[i + ahead] = self.store.read_staging(
+                        self.tname, fits[i + ahead][0], (i + ahead) % (ahead + 1))
+                fit = gather(experts, pairs, i % (ahead + 1))
+                mx.eval(fit)                              # gather i done -> its staging buffer is free
+                if i + 1 < len(fits):
+                    self.store.staging_wait(reads[i + 1])  # fit i+1's read had `ahead` gathers to land
+                out.append(fit)
         y = out[0] if len(out) == 1 else mx.concatenate(out)
         return y.reshape((len(ids), 1, y.shape[-1]) if paired else tuple(shape) + (y.shape[-1],))
 

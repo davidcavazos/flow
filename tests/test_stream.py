@@ -59,8 +59,9 @@ def test_the_expert_cache_is_clamped_at_both_ends():
 def test_the_expert_cache_shrinks_as_the_context_grows():
     s = spec({EXPERTS.name: "expert"})
     base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1}
-    # at no context the cache takes the ceiling; as the KV grows it drops whole blocks, to the floor
-    assert stream.budgets(s, base)["expert"] == int(0.1e9) - int(1e6)
+    # the staging buffers and the cache share the pool: the cache is what staging leaves
+    # (pool / (read_ahead + 2)), and as the KV grows it drops whole blocks, to the floor
+    assert stream.budgets(s, base)["expert"] == int(0.1e9) // 4
     per_token = stream.per_token(s, base)
     grown = {**base, "memory_limit_gb": 0.1}
     # enough context that the KV eats most of the pool: the cache drops toward the floor

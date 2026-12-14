@@ -23,6 +23,8 @@ HELP = {
     "memory_limit_headroom_mb": "slack added on top of the limit when setting MLX's memory limit, in "
                                 "MB; MLX needs room for its own buffers and caches, and running "
                                 "exactly at the limit makes it free them before every compute",
+    "memory_budget_gb": "per-model allocation budget, in GB; None = memory_limit_gb, capped at the "
+                        "limit; in serve each loaded model gets its own budget",
     "max_expert_cache_gb": "the most the expert cache may grow to, in GB; None = as much as the "
                            "budget allows (it shrinks as the context grows)",
     "pool_block_size_mb": "the expert/context pool's shrink block, in MB",
@@ -31,6 +33,8 @@ HELP = {
     "context_size": "context size (kv cache), tokens; None = as much as the budget allows",
     "max_tokens": "tokens to generate",
     "prefill_batch_size": "tokens per prefill chunk; None = as large as the budget allows",
+    "prefill_read_ahead": "expert reads kept in flight during prefill (0 = synchronous); a deeper "
+                          "pipeline hides more SSD latency behind compute -- measure for your box",
     "seed": "rng seed",
     "temperature": "sampling temperature (0 = greedy)",
     "top_p": "nucleus sampling",
@@ -68,6 +72,8 @@ class Settings:
     memory_limit_gb: Optional[float] = 16.0
     # slack over the budget for MLX's own buffers/caches; the budget itself stays the allocation limit
     memory_limit_headroom_mb: int = 256
+    # per-model allocation budget; None = the limit, capped at it
+    memory_budget_gb: Optional[float] = None
     max_expert_cache_gb: Optional[float] = None
     pool_block_size_mb: float = 256.0
     ngram_cache_gb: float = 0.0
@@ -75,6 +81,7 @@ class Settings:
     # generation
     context_size: Optional[int] = None
     max_tokens: int = 65768
+    prefill_read_ahead: int = 2
     prefill_batch_size: Optional[int] = None
     seed: Optional[int] = 0
     temperature: Optional[float] = None
@@ -111,6 +118,14 @@ class Settings:
 
     # the thinking settings the chat template reads, in template order
     TEMPLATE = ("enable_thinking", "thinking_mode", "reasoning_effort", "preserve_thinking")
+
+    def budget_gb(self) -> Optional[float]:
+        """The allocation budget: ``memory_budget_gb`` if set, capped at the limit; else the limit."""
+        if self.memory_budget_gb is None:
+            return self.memory_limit_gb
+        if self.memory_limit_gb is None:
+            return self.memory_budget_gb
+        return min(self.memory_budget_gb, self.memory_limit_gb)
 
     def merged(self, **overrides) -> "Settings":
         """A copy with the overrides applied -- a new object, never a mutation. ``None`` overrides

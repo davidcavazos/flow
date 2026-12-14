@@ -203,7 +203,8 @@ def build(spec, names: list, kind: str, budget: int, settings: dict) -> "Store":
                  threads=int(settings.get("threads", Settings().threads)),
                  cache=bool(settings.get("store_cache", Settings().store_cache)),
                  readahead=bool(settings.get("store_readahead", Settings().store_readahead)),
-                 coalesce=bool(settings.get("coalesce_reads")))
+                 coalesce=bool(settings.get("coalesce_reads")),
+                 read_ahead=int(settings.get("prefill_read_ahead", Settings().prefill_read_ahead)))
 
 
 class Store:
@@ -217,9 +218,11 @@ class Store:
     def __init__(self, groups: dict, budgets: dict, top_k: int, min_slots: int = 16,
                  stream_rows: int = 8192, threads: int = 8, cache: bool = True,
                  readahead: bool = False, layer_resolve: bool = True, pin: bool = True,
-                 residency: bool = True, coalesce: bool = False):
+                 residency: bool = True, coalesce: bool = False, read_ahead: int = 2):
         self.groups, self.budgets, self.top_k = groups, budgets, int(top_k)
         self.coalesce = bool(coalesce)
+        # expert reads kept in flight during prefill (the wide-batch pipeline's depth); 0 = synchronous
+        self.read_ahead = max(0, int(read_ahead))
         assert groups, "a store with no groups has nothing to stream"
         files = set()
         for spec in groups.values():

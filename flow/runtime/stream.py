@@ -168,6 +168,37 @@ def pool(spec, settings: dict, resident: Optional[int] = None):
     return int(limit * 1e9) - resident - spec.kv_state_bytes() - ngram_budget(spec, settings)
 
 
+def staging_bytes(spec, settings: dict) -> int:
+    """The prefill staging buffers ``prefill_read_ahead`` keeps in flight: ``read_ahead + 1`` rotating
+    buffers per distinct expert shape, each holding one fit's worth (the arena's slot count) of that
+    shape's wire bytes. Predicted from the config so the budget counts it against the limit; zero
+    when read-ahead is off or the experts are fully resident (the wide path never stages then).
+    The runtime cache shrinks to make room for staging, so the slot count is the fixed point:
+    cache = pool - (ahead+1)*cache, i.e. cache = pool/(ahead+2)."""
+    ahead = max(0, int(settings.get("prefill_read_ahead", Settings().prefill_read_ahead)))
+    names = sorted(n for n, k in spec.stream_kinds.items() if k == "expert")
+    if not names or ahead == 0:
+        return 0
+    set_size = sizes(spec).get("expert", 0)
+    p = pool(spec, settings)
+    if p is None:
+        asked = settings.get("max_expert_cache_gb")
+        budget = set_size if asked is None else min(int(float(asked) * 1e9), set_size)
+    else:
+        budget = max(p // (ahead + 2), minimum(spec, settings).get("expert", 0))
+    if set_size and budget >= set_size:          # fully resident: no streaming, nothing staged
+        return 0
+    groups = store.groups_of(spec, names, "expert")
+    capacity = {g: (len(s["items"]), s["per_item"]) for g, s in groups.items()}
+    slots = store.allocate_slots(capacity, {g: budget for g in groups},
+                                 store.floor_slots(spec.top_k(),
+                                                   int(settings.get("min_slots", Settings().min_slots))))
+    per_key = {}
+    for g, s in groups.items():
+        per_key[(tuple(s["shape"]), s["itemsize"], s["codec"], slots[g])] = slots[g] * s["per_item"]
+    return (ahead + 1) * sum(per_key.values())
+
+
 def expert_cache_max(spec, settings: dict, resident: Optional[int] = None) -> int:
     """The expert cache's ceiling: the ask (``max_expert_cache_gb``) or the whole pool when unset,
     capped at the size of the set (full residency) and at the pool less one block -- the block of
@@ -182,6 +213,9 @@ def expert_cache_max(spec, settings: dict, resident: Optional[int] = None) -> in
     if p is None:
         cap = set_size if asked is None else min(int(float(asked) * 1e9), set_size)
     else:
+        # the prefill staging is not carved here: budget_at already holds the expert cache plus the
+        # KV inside pool - staging (pool_params), and cost/max_context charge the staging itself.
+        # Reserving it here too would recurse (pool -> resident -> mtp -> experts_resident -> here).
         ceiling = max(p - block_bytes(settings), 0)
         cap = min(ceiling, set_size) if asked is None \
             else min(int(float(asked) * 1e9), ceiling, set_size)
@@ -237,7 +271,9 @@ def prefill_batch(spec, settings: dict) -> int:
 def pool_params(spec, settings: dict) -> dict:
     """A run's fixed pool numbers, computed once: the pool, the expert ceiling and floor, the block
     and the per-token KV. The per-token shrink check is then arithmetic against these."""
-    return {"pool": pool(spec, settings), "e_max": expert_cache_max(spec, settings),
+    p = pool(spec, settings)
+    return {"pool": p - staging_bytes(spec, settings) if p is not None else None,
+            "e_max": expert_cache_max(spec, settings),
             "floor": minimum(spec, settings).get("expert", 0),
             "block": block_bytes(settings), "per_token": per_token(spec, settings),
             "set_size": sizes(spec).get("expert", 0)}
@@ -288,7 +324,8 @@ def max_context(spec, settings: dict) -> int:
     # the size of the set, which then rides with the weights rather than the pool
     expert_mem = set_size if set_size and expert_cache_max(spec, settings) >= set_size \
         else minimum(spec, settings).get("expert", 0)
-    room = max(int((p - expert_mem) / per_token(spec, settings)), 0) // 64 * 64
+    room = max(int((p - expert_mem - staging_bytes(spec, settings)) / per_token(spec, settings)),
+               0) // 64 * 64
     return min(room, model_max) if model_max else room
 
 
@@ -311,7 +348,9 @@ def cost(spec, settings: dict) -> dict:
         + sum(s for k, s in sizes_.items() if k not in streaming_)
     arenas = sum(b for k, b in budgets(spec, settings, ctx).items() if k in streaming_)
     kv = per_token(spec, settings) * ctx + spec.kv_state_bytes()
-    return {"weights": weights, "arenas": arenas, "kv": kv, "total": weights + arenas + kv}
+    staging = staging_bytes(spec, settings)
+    return {"weights": weights, "arenas": arenas, "kv": kv, "staging": staging,
+            "total": weights + arenas + kv + staging}
 
 
 def stats(store) -> dict:
