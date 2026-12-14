@@ -217,6 +217,16 @@ def test_zero_entries_turns_checkpoints_off():
     assert checkpoints.manager_for({"checkpoints": 0}, None) is None
 
 
+def test_the_tier_reserves_the_headroom_flow_sets_aside():
+    # mlx-vlm's own reserve is a tenth of the machine's working set -- more than a constrained run
+    # leaves free, so every store is skipped and the tier empties between turns
+    model = SimpleNamespace(spec=SimpleNamespace(arch="qwen35", path="x"), model=None)
+    for headroom in (256, 512):
+        manager = checkpoints.manager_for(
+            {"checkpoints": 5, "memory_limit_headroom_mb": headroom}, model)
+        assert manager.memory_reserve_bytes == int(headroom / 1000 * (1 << 30))
+
+
 def test_an_architecture_that_refuses_the_prefix_cache_gets_no_manager(monkeypatch):
     model = SimpleNamespace(spec=SimpleNamespace(arch="qwen35", path="x"))
     monkeypatch.setattr(archs.get("qwen35"), "CHECKPOINTS", False, raising=False)

@@ -222,6 +222,10 @@ def manager_for(settings: dict, model, name: str = "") -> object:
                          .expanduser()) if disk_gb or shared else None,
         "disk_enabled": bool(disk_gb or shared),
         "disk_max_gb": disk_gb or None,
+        # mlx-vlm reserves a tenth of the machine's working set for every store, which on a
+        # constrained box is more than the headroom a run leaves -- so stores are skipped at random
+        # and the tier empties. Ask for the headroom flow already sets aside instead.
+        "memory_reserve_gb": float(settings.get("memory_limit_headroom_mb", 256) or 0) / 1000,
     })
     apc.self_check_model_apc(model.model, kv_bits=settings.get("kv_bits"), log=False)
     manager.exact_cache_min_tokens = 1        # flow decides which boundaries are worth storing
