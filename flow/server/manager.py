@@ -14,7 +14,7 @@ import mlx.core as mx
 from flow import log
 from flow.engine import Model
 from flow.inspect import inspect
-from flow.settings import Settings
+from flow.settings import Settings, mlx_limit
 from flow.spec import ModelSpec
 from flow.util import human_bytes
 
@@ -47,6 +47,9 @@ class Manager:
         self.checkpoints: dict = {}                       # name -> the prefix-cache manager
         self._specs: dict = {}                            # path -> ModelSpec, inspected once
         self.mx_limit_set = False
+        # the headroom is global, like the limit: the first entry's setting, over the budget MLX gets
+        first = next(iter(entries.values()), None)
+        self.headroom_mb = first.settings.memory_limit_headroom_mb if first else 0
 
     def spec_of(self, entry: Entry) -> ModelSpec:
         """The model's spec, inspected once per path -- ``inspect`` is a header walk, but there is
@@ -77,7 +80,7 @@ class Manager:
         if not plan.fits:
             raise ValueError(plan.reason)
         if self.limit and not self.mx_limit_set:
-            mx.set_memory_limit(self.limit)               # before anything allocates
+            mx.set_memory_limit(mlx_limit(self.limit, self.headroom_mb))   # before anything allocates
             self.mx_limit_set = True
         room = self.limit - self.used() if self.limit else float("inf")
         self.evict_for(plan.cost["total"], room, name)

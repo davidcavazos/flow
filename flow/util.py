@@ -173,6 +173,24 @@ def _vm_stat() -> dict[str, int]:
     return pages
 
 
+def power_mode() -> str:
+    """The machine's power source -- ``ac`` or ``battery`` on macOS, ``unknown`` elsewhere or when
+    it cannot be read. A laptop that drops to low power mode off the charger computes at two
+    different ceilings, so this is what tells one run's numbers from another's."""
+    if sys.platform != "darwin":
+        return "unknown"
+    try:
+        out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True,
+                             timeout=2).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    if "AC Power" in out:
+        return "ac"
+    if "Battery Power" in out:
+        return "battery"
+    return "unknown"
+
+
 def peak_rss_bytes() -> int:
     """The process's peak resident size -- bytes on macOS, kilobytes on Linux."""
     n = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

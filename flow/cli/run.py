@@ -12,7 +12,7 @@ from flow.engine import Metrics
 from flow.inspect import inspect
 from flow.plan import PlanError
 from flow.settings import add_flags, resolve, typed
-from flow.util import GRAY, RESET, memline, memory_dict, sha256, tick
+from flow.util import GRAY, RESET, memline, memory_dict, power_mode, sha256, tick
 
 
 def print_metrics(line: str):
@@ -77,8 +77,10 @@ def run(args) -> int:
 
 def report(metrics: Metrics, digest: str, json: bool = False, spec=None, plan=None) -> None:
     import json as _json
+    mode = power_mode()
     if json:
-        payload = {"metrics": metrics.to_dict(), "sha256": digest, "memory": memory_dict()}
+        payload = {"metrics": metrics.to_dict(), "sha256": digest, "power_mode": mode,
+                   "memory": memory_dict()}
         if spec is not None:
             payload["spec"] = spec.to_dict()
         if plan is not None:
@@ -88,4 +90,4 @@ def report(metrics: Metrics, digest: str, json: bool = False, spec=None, plan=No
     for line in metrics.explain().splitlines():
         print_metrics(line)
     print_metrics(memline())
-    print_metrics(f"sha256:  {digest[:16]}")
+    print_metrics(f"sha256:  {digest[:16]} ({mode})")

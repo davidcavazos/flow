@@ -20,6 +20,9 @@ CONFIG_PATH = Path("~/.flow/config.toml").expanduser()
 # one line per field, for --help; a field missing here is a bug, not a style choice
 HELP = {
     "memory_limit_gb": "the hard memory limit for all loaded models, in GB (None = no limit)",
+    "memory_limit_headroom_mb": "slack added on top of the limit when setting MLX's memory limit, in "
+                                "MB; MLX needs room for its own buffers and caches, and running "
+                                "exactly at the limit makes it free them before every compute",
     "max_expert_cache_gb": "the most the expert cache may grow to, in GB; None = as much as the "
                            "budget allows (it shrinks as the context grows)",
     "pool_block_size_mb": "the expert/context pool's shrink block, in MB",
@@ -63,6 +66,8 @@ class Settings:
 
     # memory budgets -- GB, because that is how a box is quoted
     memory_limit_gb: Optional[float] = 16.0
+    # slack over the budget for MLX's own buffers/caches; the budget itself stays the allocation limit
+    memory_limit_headroom_mb: int = 256
     max_expert_cache_gb: Optional[float] = None
     pool_block_size_mb: float = 256.0
     ngram_cache_gb: float = 0.0
@@ -118,6 +123,16 @@ class Settings:
     @classmethod
     def from_dict(cls, data: dict) -> "Settings":
         return cls(**_known(cls, data))
+
+
+def mlx_limit(limit_bytes, headroom_mb):
+    """The memory limit to hand MLX: the allocation budget plus the headroom MLX needs for its own
+    buffers and caches. Running exactly at the budget makes MLX free caches before every compute;
+    the headroom buys it slack. The budget itself stays what allocations are measured against.
+    ``None`` when there is no budget -- MLX then manages itself."""
+    if not limit_bytes:
+        return None
+    return int(limit_bytes + (headroom_mb or 0) * 1e6)
 
     def __str__(self) -> str:
         """The non-default settings, one ``key = value`` per line -- what the CLI shows."""

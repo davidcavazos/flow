@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from .plan import generate_args
-from .settings import Settings
+from .settings import Settings, mlx_limit
 from .spec import ModelSpec
 
 
@@ -284,7 +284,8 @@ def load(spec: ModelSpec, settings: Optional[Settings] = None) -> Model:
                           + "; ".join(spec.gaps or ["no reason given"]))
     values = settings.to_dict()
     if values.get("memory_limit_gb"):
-        mx.set_memory_limit(int(values["memory_limit_gb"] * 1e9))
+        mx.set_memory_limit(mlx_limit(values["memory_limit_gb"] * 1e9,
+                                      values.get("memory_limit_headroom_mb")))
     model = PLUGINS[spec.format].load(spec, values)
     model.settings = settings
     model.args = generate_args(spec, settings)
