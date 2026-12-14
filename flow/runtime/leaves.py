@@ -114,22 +114,28 @@ class StreamingSwitch(KQuantSwitchLinear):
         if cur:
             fits.append((seen, cur))
         out = []
-        # pipeline the fits: issue fit i+1's read into the other staging buffer, run fit i's gather
-        # (reading this buffer), then wait for the read -- the read hides behind the gather. The two
-        # buffers ping-pong, so a read never touches the buffer the running gather reads.
-        pending = self.store.read_staging(self.tname, fits[0][0], 0)
+        # Pipeline the fits with a read-ahead of two: fit i+2's read is issued while fit i gathers,
+        # so the read fit i+1 waits on has had two gathers' worth of evals to land. A read runs
+        # longer than a gather and its threads only get the GIL once the main thread blocks on eval,
+        # so one fit of slack is not enough -- the read would still be in flight at the wait. The
+        # buffers rotate mod 3, so a read never touches a buffer a running or pending gather uses.
+        ahead = 2
+        reads = [None] * len(fits)
+        for j in range(min(ahead, len(fits))):
+            reads[j] = self.store.read_staging(self.tname, fits[j][0], j % (ahead + 1))
+        self.store.staging_wait(reads[0])                 # the first read has no gather to hide behind
         for i, (experts, pairs) in enumerate(fits):
-            if i == 0:
-                self.store.staging_wait(pending)          # the first read has no gather to hide behind
-            nxt = (self.store.read_staging(self.tname, fits[i + 1][0], (i + 1) % 2)
-                   if i + 1 < len(fits) else None)
-            weight, _ = self.store.staging(self.tname, i % 2)
+            if i + ahead < len(fits):
+                reads[i + ahead] = self.store.read_staging(
+                    self.tname, fits[i + ahead][0], (i + ahead) % (ahead + 1))
+            weight, _ = self.store.staging(self.tname, i % (ahead + 1))
             pos = {e: k for k, e in enumerate(experts)}   # expert -> its slot in the staging buffer
             fit = GATHER(mx.take(xflat, mx.array([pair_row[p] for p in pairs]), axis=0)[:, None, :],
                          mx.array([pos[int(ids[p])] for p in pairs], dtype=mx.uint32),
                          weight, self.scales, self.get("bias"), self.kquant_type)
             mx.eval(fit)                                  # gather i done -> its staging buffer is free
-            self.store.staging_wait(nxt)                  # read i+1 had the gather to overlap
+            if i + 1 < len(fits):
+                self.store.staging_wait(reads[i + 1])     # fit i+1's read had `ahead` gathers to land
             out.append(fit)
         y = out[0] if len(out) == 1 else mx.concatenate(out)
         return y.reshape((len(ids), 1, y.shape[-1]) if paired else tuple(shape) + (y.shape[-1],))

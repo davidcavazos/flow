@@ -491,10 +491,11 @@ class Store:
     # ---------------------------------------------------------------- prefill staging
 
     def staging(self, group, parity):
-        """One fit's worth of this group's wire bytes, in a ping-pong buffer chosen by ``parity``.
-        Groups that share shape, codec and slot count share the buffer -- layers run in sequence and
-        each fit is waited on before the next leaf, so reuse never overlaps. Pinned and in the
-        residency set like the arenas, or the gather pays a map per access."""
+        """One fit's worth of this group's wire bytes, in the rotating buffer chosen by ``parity``
+        (the wide-batch pipeline keeps ``ahead`` reads in flight, so it cycles ``ahead + 1`` of
+        these). Groups that share shape, codec and slot count share the buffer -- layers run in
+        sequence and each fit is waited on before its buffer is reused. Pinned and in the residency
+        set like the arenas, or the gather pays a map per access."""
         spec = self.groups[group]
         n = self.slots[group]
         key = (tuple(spec["shape"]), spec["itemsize"], spec["codec"], n, parity)
