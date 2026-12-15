@@ -1,17 +1,17 @@
-"""Checkpoints: mlx-vlm's prefix cache, placed at turn boundaries.
+"""Checkpoints: where a conversation's cache is kept, and what survives it.
 
-A checkpoint is the cache state at a token boundary, so the next turn that starts from the same
-prefix pays for only the new tokens. mlx-vlm takes one every ``checkpoints_interval`` tokens and one
-at the end of the prompt; flow asks for the boundaries a prompt already proves it needs -- the
-end of every message before the newest one. The first of those is the instruction block, which
-every conversation starts with, so its checkpoint is shared across sessions.
+Two stores, for two different reaches. The conversation's own cache (:mod:`flow.runtime.session`)
+is the one the next turn uses: it is already in memory, it costs nothing to keep, and a turn's
+prompt extends the last one, so it is reused as it stands. A checkpoint *here* -- mlx-vlm's prefix
+cache -- is for what a conversation cannot reach: the instruction block, shared by every
+conversation, kept on disk.
 
-Memory keeps every checkpoint. The disk tier is opt-in (0 keeps everything in memory), one namespace
-per model -- the exact-cache key is the token prefix alone, so a shared directory mixes models -- and
-it gets only what flow asked for: an interval checkpoint is not worth an SSD write. With the cap off,
-``checkpoints_system_prompt`` still gets the tier, for the shared checkpoint alone. The settings:
-``checkpoints`` (in-memory entries, 0 turns it off), ``checkpoints_interval`` (the checkpoint
-interval), ``checkpoints_disk_gb``, ``checkpoints_dir``, ``checkpoints_system_prompt``.
+Boundaries are the end of every message but the newest: a position the prompt already proves it
+needs. ``checkpoints`` is how many of them the session keeps -- each one is the hybrid layers'
+recurrent state, constant and the same at any context length. ``checkpoints_disk_gb`` caps the disk
+tier and ``checkpoints_system_prompt`` puts the shared checkpoint on it; with the cap off only that
+one is written, since an interval checkpoint is not worth an SSD write. One namespace per model --
+the exact-cache key is the token prefix alone, so a shared directory mixes models.
 """
 
 import sys
@@ -44,6 +44,7 @@ class Run:
     def __init__(self, manager):
         self.manager = manager
         self.flow_keep, self.flow_disk, self.flow_cancel = set(), set(), None
+        self.session = None                 # the conversation's cache, when there is one
 
     def __getattr__(self, name):
         return getattr(self.manager, name)
@@ -54,6 +55,8 @@ class Run:
         disk = self.manager.disk
         if disk is not None:
             disk.flow_disk = self.flow_disk
+        if self.session is not None:
+            self.session.mark(len(token_ids), prompt_cache)
         return self.manager.store_exact_cache(token_ids, prompt_cache, **kw)
 
 
@@ -98,10 +101,23 @@ def install_lookups() -> None:
 
 
 def record(manager, name: str) -> None:
-    """Time the manager's lookups and remember what each found -- memory or a file, and which."""
+    """Time the manager's lookups and remember what each found -- memory or a file, and which.
+    Say when an in-memory checkpoint is stored and what that eviction pushed out."""
     manager.flow_name = name
     manager.flow_found = []
     manager.flow_path = ""
+    original_store = manager.store_exact_cache
+
+    def store(token_ids, prompt_cache, **kw):
+        before = len(manager._exact_cache)
+        ok = original_store(token_ids, prompt_cache, **kw)
+        if ok:
+            evicted = max(0, before + 1 - manager._exact_cache_max)
+            log.info(log.line("chk", f"{name} -- store {len(token_ids)} tok"
+                                     + (f", evict {evicted}" if evicted else "")))
+        return ok
+
+    manager.store_exact_cache = store
     for method, source in (("lookup_exact_cache", "memory"), ("lookup_prefix", "memory"),
                            ("lookup_prefix_disk_cache", "file")):
         original = getattr(manager, method)
@@ -200,22 +216,24 @@ def namespace(settings: dict, model) -> str:
 
 
 def manager_for(settings: dict, model, name: str = "") -> object:
-    """The manager for one loaded model, or None when checkpoints are off -- including for an
-    architecture whose file says the prefix cache cannot serve it."""
-    entries = int(settings.get("checkpoints", Settings().checkpoints) or 0)
-    if entries <= 0:
-        return None
+    """The manager for one loaded model, or None for an architecture whose file says the prefix
+    cache cannot serve it.
+
+    It keeps no full copies of its own: the conversation's cache is the in-memory checkpoint
+    (:mod:`flow.runtime.session`), and this exists for the disk tier and the boundaries a run
+    stores at. ``checkpoints`` counts those marks, not entries here.
+    """
+    disk_gb = float(settings.get("checkpoints_disk_gb", 0) or 0)
+    shared = bool(settings.get("checkpoints_system_prompt", False))
     arch = archs.get(model.spec.arch)
     if arch is not None and not getattr(arch, "CHECKPOINTS", True):
         log.warning(log.line("chk", f"{name} -- off, {model.spec.arch} cannot use checkpoints"))
         return None
     install_hooks()
     interval = int(settings.get("checkpoints_interval", Settings().checkpoints_interval) or 0)
-    disk_gb = float(settings.get("checkpoints_disk_gb", 0) or 0)
-    shared = bool(settings.get("checkpoints_system_prompt", False))
     manager = apc.from_env(model_namespace=namespace(settings, model), overrides={
         "enabled": True,
-        "checkpoint_entries": entries,
+        "checkpoint_entries": 0,
         "checkpoint_interval_tokens": interval,
         # the cap turns the tier off, except for the shared checkpoint, which asks for it anyway
         "disk_path": str(Path(str(settings.get("checkpoints_dir", "~/.flow/checkpoints/")))
@@ -227,7 +245,8 @@ def manager_for(settings: dict, model, name: str = "") -> object:
         # and the tier empties. Ask for the headroom flow already sets aside instead.
         "memory_reserve_gb": float(settings.get("memory_limit_headroom_mb", 256) or 0) / 1000,
     })
-    apc.self_check_model_apc(model.model, kv_bits=settings.get("kv_bits"), log=False)
+    apc.self_check_model_apc(getattr(model, "model", None), kv_bits=settings.get("kv_bits"),
+                             log=False)
     manager.exact_cache_min_tokens = 1        # flow decides which boundaries are worth storing
     manager.flow_keep = set()                 # the boundaries of the request now running
     manager.flow_cancel = None                # and its cancel flag (see flow.server.app)
@@ -259,12 +278,22 @@ class DiskFilter:
         self.manager.flow_path = str(self.disk._exact_index.get(out[0])) if out else ""
         return out
 
+    def load_exact_cache(self, cache_hash, **kw):
+        out = self.disk.load_exact_cache(cache_hash, **kw)
+        if out is not None:
+            log.info(log.line("disk", f"{self.manager.flow_name} -- load {len(out[0])} tok"
+                                      f"\n{indented(self.manager.flow_path)}"))
+        return out
+
     def save_exact_cache(self, cache_hash, token_ids, extra_hash, prompt_cache, **kw):
         if len(token_ids) not in self.flow_disk:
             return False
         ok = self.disk.save_exact_cache(cache_hash, token_ids, extra_hash, prompt_cache, **kw)
         if ok:
             self.pending.append((int(cache_hash), len(token_ids)))
+            path = self.disk._exact_index.get(int(cache_hash))
+            log.warning(log.line("disk", f"{self.manager.flow_name} -- save {len(token_ids)} tok"
+                                         + (f"\n{indented(str(path))}" if path else "")))
         return ok
 
 
@@ -303,8 +332,6 @@ def boundaries(tok, prompt: str, settings: dict) -> list:
     """Token positions to checkpoint: the end of every message but the newest. The ids decide --
     one close marker per message, in order -- because the boundary has to be a position in the
     stream the model is fed, and re-encoding a prefix of the text does not always give one."""
-    if int(settings.get("checkpoints", Settings().checkpoints) or 0) <= 0:
-        return []
     ids = list(tok.encode(prompt, add_special_tokens=False))
     marker, newline = tok.get_vocab().get(CLOSE, tok.eos_token_id), newline_id(tok)
     out = [i + 2 for i, t in enumerate(ids) if t == marker and ids[i + 1:i + 2] == [newline]]

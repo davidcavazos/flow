@@ -179,6 +179,7 @@ def test_the_disk_tier_keeps_only_what_flow_asked_for():
     class Disk:
         def __init__(self):
             self.saved = []
+            self._exact_index = {}
 
         def save_exact_cache(self, cache_hash, token_ids, extra_hash, prompt_cache, **kw):
             self.saved.append(len(token_ids))
@@ -186,6 +187,7 @@ def test_the_disk_tier_keeps_only_what_flow_asked_for():
 
     class Manager:
         disk = None
+        flow_name = "test"
 
         def store_exact_cache(self, token_ids, prompt_cache, **kw):
             # the real manager hands every store to the tier, which is where the filter sits
@@ -211,10 +213,13 @@ def test_only_the_shared_checkpoint_goes_to_disk_without_a_cap():
     assert checkpoints.disk_set([7, 13, 18], settings) == {7, 13, 18}
 
 
-def test_zero_entries_turns_checkpoints_off():
-    messages = [{"role": "system", "content": "a b c"}, {"role": "user", "content": "d e"}]
-    assert checkpoints.boundaries(Counting(), rendered(messages), {"checkpoints": 0}) == []
-    assert checkpoints.manager_for({"checkpoints": 0}, None) is None
+def test_the_tier_keeps_no_full_copies_of_its_own():
+    # the conversation's cache is the in-memory checkpoint; ``checkpoints`` counts its marks
+    manager = checkpoints.manager_for({"checkpoints": 5},
+                                      SimpleNamespace(spec=SimpleNamespace(arch="qwen35",
+                                                                          path="x"),
+                                                      model=None))
+    assert manager is not None and manager._exact_cache_max == 0
 
 
 def test_the_tier_reserves_the_headroom_flow_sets_aside():
@@ -232,4 +237,4 @@ def test_an_architecture_that_refuses_the_prefix_cache_gets_no_manager(monkeypat
     monkeypatch.setattr(archs.get("qwen35"), "CHECKPOINTS", False, raising=False)
     assert checkpoints.manager_for({"checkpoints": 5}, model) is None
     monkeypatch.setattr(archs.get("qwen35"), "CHECKPOINTS", True)
-    assert checkpoints.manager_for({"checkpoints": 0}, model) is None
+    assert checkpoints.manager_for({"checkpoints": 0}, model) is not None

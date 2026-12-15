@@ -85,6 +85,7 @@ class App:
         run = checkpoints.Run(manager)      # this request's view: its boundaries and its cancel
         run.flow_keep, run.flow_disk, run.flow_cancel = set(bounds), checkpoints.disk_set(
             bounds, values), cancel
+        run.session = self.m.sessions[request.model]
         return {"apc_manager": run}
 
     def notice(self, request, name: str, prompt: str) -> None:
@@ -203,7 +204,9 @@ class App:
         progress.start(name or model.spec.path.stem, model.args.get("max_kv_size"),
                        model.args.get("prefill_step_size"))
         counter = progress.Counter(on_text=on_token)
-        answer, metrics = model.generate(prompt, on_token=counter.feed, cancel=cancel, **kwargs)
+        run = kwargs.get("apc_manager")
+        answer, metrics = model.generate(prompt, on_token=counter.feed, cancel=cancel,
+                                         session=None if run is None else run.session, **kwargs)
         counter.finish(metrics)
         return answer, metrics
 

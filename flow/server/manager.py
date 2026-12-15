@@ -14,6 +14,7 @@ import mlx.core as mx
 from flow import log
 from flow.engine import Model
 from flow.inspect import inspect
+from flow.runtime import session
 from flow.settings import Settings, mlx_limit
 from flow.spec import ModelSpec
 from flow.util import human_bytes
@@ -45,6 +46,7 @@ class Manager:
         self.entries, self.limit = entries, limit_bytes   # {name: Entry}
         self.loaded: dict = {}                            # name -> Model, touched for LRU order
         self.checkpoints: dict = {}                       # name -> the prefix-cache manager
+        self.sessions: dict = {}                          # name -> the conversation's cache
         self._specs: dict = {}                            # path -> ModelSpec, inspected once
         self.mx_limit_set = False
         # the headroom is global, like the limit: the first entry's setting, over the budget MLX gets
@@ -91,12 +93,15 @@ class Manager:
         model._lru = time.monotonic()
         self.loaded[name] = model
         self.checkpoints[name] = model.apc          # the manager engine.load made
+        # and the conversation it caches: its own cache, and this many of its boundaries
+        self.sessions[name] = session.Session(entry.settings.checkpoints)
         return model
 
     def evict(self, name: str, for_: str) -> None:
         """Drop a model: its checkpoints go first, then the references, then mlx's arenas."""
         before = self.used()
         self.loaded.pop(name, None)
+        self.sessions.pop(name, None)
         manager = self.checkpoints.pop(name, None)
         if manager is not None:
             manager.clear()

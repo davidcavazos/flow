@@ -46,7 +46,7 @@ HELP = {
     "mtp": "MTP speculative decoding: auto | on | off | PATH to an MTP file",
     "mtp_drafts": "MTP drafts per round, besides the bonus token",
     "vision": "vision tower: auto | on | off | PATH to an mmproj file",
-    "checkpoints": "in-memory prefix-cache checkpoints, 0 turns them off",
+    "checkpoints": "turn checkpoints kept in memory for the conversation to rewind to",
     "checkpoints_interval": "tokens between prefix-cache checkpoints",
     "checkpoints_disk_gb": "the disk tier's cap, 0 turns it off",
     "checkpoints_dir": "where the disk tier lives",
@@ -101,7 +101,7 @@ class Settings:
     checkpoints_interval: int = 2048
     checkpoints_disk_gb: float = 0.0
     checkpoints_dir: str = "~/.flow/checkpoints/"
-    checkpoints_system_prompt: bool = False
+    checkpoints_system_prompt: bool = True
     # store read knobs
     threads: int = 8
     coalesce_reads: bool = True

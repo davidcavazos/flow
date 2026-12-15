@@ -153,6 +153,7 @@ class Model:
     def generate(self, prompt: str,
                  on_token: Optional[Callable] = None,
                  cancel: Optional[Callable] = None,
+                 session=None,
                  **overrides) -> tuple:
         """``(answer, Metrics)`` -- the answer as raw text, special tokens and all.
 
@@ -171,6 +172,12 @@ class Model:
         args = {**self.args, **overrides}
         if self.apc is not None:
             args.setdefault("apc_manager", self.apc)
+        if session is not None:
+            # the conversation's own cache, reused in place: see flow.runtime.session
+            from .runtime import session as sessions
+            sessions.install()
+            sessions.CURRENT = session
+            args["prompt_cache_state"] = session.state
         # the prefill bar is reporting: it shows at info level and above, like the rest
         args["verbose"] = log.enabled("info")
         tok, net = self.tokenizer, self.model

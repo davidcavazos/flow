@@ -1,0 +1,119 @@
+"""The conversation's cache: one KV buffer, rewound by trimming.
+
+A turn's prompt extends the last one, so the cache the last turn left behind already holds the
+shared prefix. Reusing it in place -- trim back to the prefix, prefill only what is new -- costs
+nothing. What blocks it is the hybrid layers: their recurrent state cannot be trimmed, it has to be
+put back. So a checkpoint here is that constant state at a boundary, not a copy of the KV: tens of
+megabytes per turn instead of the whole cache.
+
+A rewind to a length with no mark of its own restores the nearest mark below it and lets the model
+recompute the gap -- the tail of the turn being edited. Turns after a rewind are overwritten, and
+their marks go with them.
+"""
+
+from collections import OrderedDict
+
+
+class Session:
+    """One conversation's live cache, the tokens it covers, and the state at its boundaries.
+
+    ``limit`` is how many boundaries to keep. A mark holds the recurrent state of the hybrid layers
+    -- constant, tens of MB, and the same at any context length -- so the count is a memory choice,
+    not one that scales with the conversation.
+    """
+
+    def __init__(self, limit: int = 5):
+        from mlx_vlm.generate.common import PromptCacheState
+        self.limit = max(1, int(limit))
+        self.state = PromptCacheState()
+        self._shared = PromptCacheState.find_prefix_length.__get__(self.state)
+        self.state.find_prefix_length = self.prefix_of
+        self.marks = OrderedDict()           # {length: [constant state per cache entry]}
+
+    # -- the boundaries ---------------------------------------------------------------
+
+    def mark(self, length: int, prompt_cache) -> None:
+        """Record the state at a boundary that a trim cannot undo -- the recurrent state.
+
+        Only the list is copied. mlx arrays are replaced, never written in place, so the arrays
+        themselves are shared -- a mark keeps the ones this boundary produced alive, and nothing
+        else.
+        """
+        self.marks[length] = {i: list(entry.cache) for i, entry in enumerate(prompt_cache)
+                              if not entry.is_trimmable()}
+        while len(self.marks) > self.limit:
+            self.marks.popitem(last=False)
+
+    def rewind_to(self, prefix_len: int):
+        """The longest marked length at or below ``prefix_len``, and the cache put back to it."""
+        found = [n for n in self.marks if n <= prefix_len]
+        if not found:
+            return None
+        length = max(found)
+        self._rewind(length)
+        return length
+
+    def _rewind(self, length: int) -> None:
+        """Put the cache back to ``length``: the marked state, every per-token buffer trimmed."""
+        drop = len(self.state.token_ids or []) - length
+        marked = self.marks[length]
+        for i, entry in enumerate(self.state.cache):
+            if i in marked:
+                entry.cache = marked[i]
+            if drop:
+                self._trim(entry, drop)
+        self.state.token_ids = self.state.token_ids[:length]
+
+    @staticmethod
+    def _trim(entry, drop: int) -> None:
+        """Move one per-token buffer back ``drop`` tokens. It keeps the tokens; they are
+        overwritten by the turn that follows."""
+        if not int(getattr(entry, "offset", 0) or 0):
+            return
+        entry.trim(drop)
+        # the indexer keeps its own per-token keys, outside the quantized buffers
+        for name in ("index_keys", "index_position_ids"):
+            value = getattr(entry, name, None)
+            if value is not None:
+                setattr(entry, name, value[:, :entry.offset])
+
+    # -- mlx-vlm's hooks ---------------------------------------------------------------
+
+    def prefix_of(self, token_ids, **kw) -> int:
+        """How far ``token_ids`` agrees with the cache, snapped down to a mark.
+
+        The mark is what the cache can be put back to; the tokens between it and the real prefix
+        are the gap the model recomputes.
+        """
+        shared = self._shared(token_ids, **kw)
+        found = [n for n in self.marks if n <= shared]
+        return max(found) if found else 0
+
+    def owns(self, cache) -> bool:
+        return self.state.cache is cache
+
+
+CURRENT = None                    # the conversation running now; one generation at a time
+_ORIG_TRIM = None
+
+
+def install() -> None:
+    """Open mlx-vlm's trim gate once: a marked length is a rollback it can perform."""
+    global _ORIG_TRIM
+    from mlx_vlm.generate import dispatch
+    if _ORIG_TRIM is not None:
+        return
+    _ORIG_TRIM = dispatch._prefix_cache_trim_amount
+    dispatch._prefix_cache_trim_amount = _gate
+
+
+def _gate(cache, prefix_len):
+    """mlx-vlm's gate, opened for the lengths this conversation has a mark for."""
+    session = CURRENT
+    if session is not None and session.owns(cache):
+        length = session.rewind_to(prefix_len)
+        if length is not None:
+            from flow import progress
+            progress.note_lookup(length, 0.0)   # what the conversation's own cache served
+            return 0                      # rewound here; the gate's own trim is not needed
+    return _ORIG_TRIM(cache, prefix_len)
