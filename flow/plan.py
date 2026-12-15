@@ -94,6 +94,11 @@ class ModelPlan:
         else:
             out.append("        no experts -- dense model")
 
+        chk = stream.checkpoint_bytes(spec, values)
+        marks = max(1, int(values.get("checkpoints", Settings().checkpoints) or 0))
+        out.append(f"        checkpoints {human_bytes(chk)} ({marks}), "
+                   f"{human_bytes(chk // marks)}/checkpoint")
+
         out.append(f"        batch_size {stream.prefill_batch(spec, values)}")
 
         # prefill_batch_size is derived when unset, so the plan shows the resolved chunk the run

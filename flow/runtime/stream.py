@@ -154,18 +154,28 @@ def resident_loaded(spec, settings: dict) -> int:
             - (0 if mtp_loaded(spec, settings) else spec.mtp.get("bytes", 0)))
 
 
+def checkpoint_bytes(spec, settings: dict) -> int:
+    """The memory the conversation's checkpoints reserve: every mark holds the hybrid layers'
+    recurrent state (:func:`kv_state_bytes`), and the session keeps ``checkpoints`` of them. Zero
+    without hybrid layers -- a pure attention cache trims all the way back, so a mark holds
+    nothing."""
+    n = max(1, int(settings.get("checkpoints", Settings().checkpoints) or 0))
+    return n * spec.kv_state_bytes()
+
+
 def pool(spec, settings: dict, resident: Optional[int] = None):
     """The expert/context pool: what the memory limit leaves for the expert cache and the KV
     together, after the resident set (vision and MTP counted only when loaded), the hybrid layers'
-    constant state and the n-gram cache. ``None`` when there is no limit -- no pool to divide, the
-    expert cache is fixed. ``resident`` overrides the loaded resident (the MTP decision measures the
-    pool before MTP is added)."""
+    constant state, the n-gram cache and the conversation's checkpoints. ``None`` when there is no
+    limit -- no pool to divide, the expert cache is fixed. ``resident`` overrides the loaded
+    resident (the MTP decision measures the pool before MTP is added)."""
     limit = settings.get("memory_limit_gb")
     if not limit:
         return None
     if resident is None:
         resident = resident_loaded(spec, settings)
-    return int(limit * 1e9) - resident - spec.kv_state_bytes() - ngram_budget(spec, settings)
+    return (int(limit * 1e9) - resident - spec.kv_state_bytes()
+            - ngram_budget(spec, settings) - checkpoint_bytes(spec, settings))
 
 
 def staging_bytes(spec, settings: dict) -> int:
@@ -349,8 +359,10 @@ def cost(spec, settings: dict) -> dict:
     arenas = sum(b for k, b in budgets(spec, settings, ctx).items() if k in streaming_)
     kv = per_token(spec, settings) * ctx + spec.kv_state_bytes()
     staging = staging_bytes(spec, settings)
+    checkpoints = checkpoint_bytes(spec, settings)
     return {"weights": weights, "arenas": arenas, "kv": kv, "staging": staging,
-            "total": weights + arenas + kv + staging}
+            "checkpoints": checkpoints,
+            "total": weights + arenas + kv + staging + checkpoints}
 
 
 def stats(store) -> dict:
