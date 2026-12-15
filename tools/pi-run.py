@@ -129,25 +129,24 @@ def run_pi(model: str, prompts: list) -> int:
     pi = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True)
     for line in pi.stdout:
-        line = render(line.strip())
-        if line is not None:
-            print(f"{GRAY}{line}{RESET}", file=sys.stderr, flush=True)
+        for out in render(line.strip()):
+            print(f"{GRAY}{out}{RESET}", file=sys.stderr, flush=True)
     return pi.wait()
 
 
-def render(line: str):
-    """One JSONL event as one readable line; pi's own diagnostics pass through. None drops it."""
+def render(line: str) -> list:
+    """One JSONL event as its readable lines; pi's own diagnostics pass through. [] drops it."""
     if not line:
-        return None
+        return []
     if not line.startswith("{"):
-        return line
+        return [line]
     try:
         event = json.loads(line)
     except ValueError:
-        return line
+        return [line]
     kind = event.get("type")
     if kind == "session":
-        return f"session {event.get('id')}"
+        return [f"session {event.get('id')}"]
     if kind == "message_end":
         return message_line(event.get("message", {}))
     if kind == "tool_execution_end":
@@ -155,34 +154,43 @@ def render(line: str):
         text = " ".join(b.get("text", "") for b in result.get("content", [])
                         if isinstance(b, dict) and b.get("type") == "text")
         status = "error" if event.get("isError") else "ok"
-        return f"  tool {event.get('toolName')} {status} " \
-               f"{(event.get('durationMs') or 0) / 1000:.2f}s {clip(text)}"
-    return None
+        return [f"  tool {event.get('toolName')} {status} "
+                f"{(event.get('durationMs') or 0) / 1000:.2f}s {clip(text)}"]
+    return []
 
 
-def message_line(message: dict) -> str:
-    role = {"user": ">", "assistant": "<", "toolResult": "!"}.get(message.get("role", ""),
-                                                                  message.get("role", "?"))
-    content = message.get("content")
+def message_line(message: dict) -> list:
+    """One message as its blocks, each on its own line: >>> for the user's prompt, ✏️ response,
+    💭 thinking, 🔧 tool call; a tool result keeps its !. Usage and the stop reason get their
+    own line."""
+    role, content = message.get("role", "?"), message.get("content")
     blocks = [content] if isinstance(content, str) else list(content or [])
-    parts = []
+    if role in ("user", "toolResult"):
+        text = " ".join(str(b if isinstance(b, str) else b.get("text", "")).strip()
+                        for b in blocks)
+        return [f"{'>>>' if role == 'user' else '!'} {clip(text)}"]
+    lines = []
     for block in blocks:
         if isinstance(block, str):
-            block = {"type": "text", "text": block}
-        kind = block.get("type")
-        if kind == "text":
-            parts.append(clip(block.get("text", "")))
-        elif kind == "thinking":
-            parts.append("\n[think] " + clip(block.get("thinking", "")))
-        elif kind == "toolCall":
-            parts.append(f"\n[call {block.get('name')}] {clip(json.dumps(block.get('arguments', {})))}")
+            if block.strip():
+                lines.append(f"✏️ {clip(block)}")
+        elif block.get("type") == "text" and block.get("text", "").strip():
+            lines.append(f"✏️ {clip(block['text'])}")
+        elif block.get("type") == "thinking" and block.get("thinking", "").strip():
+            lines.append(f"💭 {clip(block['thinking'])}")
+        elif block.get("type") == "toolCall":
+            lines.append(f"🔧 {block.get('name', '?')} "
+                         f"{clip(json.dumps(block.get('arguments', {})))}")
+    extra = []
     usage = message.get("usage") or {}
     if usage:
-        parts.append(f"[{usage.get('input', 0)} in, {usage.get('cacheRead', 0)} cached, "
+        extra.append(f"[{usage.get('input', 0)} in, {usage.get('cacheRead', 0)} cached, "
                      f"{usage.get('output', 0)} out]")
     if message.get("stopReason"):
-        parts.append(f"[{message['stopReason']}]")
-    return f"{role} " + " ".join(p for p in parts if p)
+        extra.append(f"[{message['stopReason']}]")
+    if extra:
+        lines.append(" ".join(extra))
+    return lines
 
 
 def clip(text) -> str:

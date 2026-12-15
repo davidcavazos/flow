@@ -82,6 +82,11 @@ def install() -> None:
         return
     Bar._flow_bar = True
     ar.tqdm = Bar
+    # tqdm's default write lock is a multiprocessing lock, which is never closed and so leaks a
+    # semaphore at shutdown; one generation runs at a time, so a threading lock is enough
+    import threading
+    if not hasattr(_tqdm, "_lock"):
+        _tqdm.set_lock(threading.RLock())
 
 
 class Bar(_tqdm):

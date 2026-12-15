@@ -99,7 +99,7 @@ class ModelPlan:
         out.append(f"        checkpoints {human_bytes(chk)} ({marks}), "
                    f"{human_bytes(chk // marks)}/checkpoint")
 
-        out.append(f"        batch_size {stream.prefill_batch(spec, values)}")
+        out.append(f"        prefill_batch_size {stream.prefill_batch(spec, values)}")
 
         # prefill_batch_size is derived when unset, so the plan shows the resolved chunk the run
         # will use, not just what was asked for
