@@ -113,7 +113,7 @@ def record(manager, name: str) -> None:
         ok = original_store(token_ids, prompt_cache, **kw)
         if ok:
             evicted = max(0, before + 1 - manager._exact_cache_max)
-            log.info(log.line("chk", f"{name} -- store {len(token_ids)} tok"
+            log.info(log.line("chk", f"{manager.flow_name} -- store {len(token_ids)} tok"
                                      + (f", evict {evicted}" if evicted else "")))
         return ok
 
@@ -279,10 +279,11 @@ class DiskFilter:
         return out
 
     def load_exact_cache(self, cache_hash, **kw):
+        started = time.perf_counter()
         out = self.disk.load_exact_cache(cache_hash, **kw)
         if out is not None:
-            log.info(log.line("disk", f"{self.manager.flow_name} -- load {len(out[0])} tok"
-                                      f"\n{indented(self.manager.flow_path)}"))
+            log.info(log.line("disk", f"{self.manager.flow_name} -- loaded {len(out[0])} tokens"
+                                      f" in {brief(time.perf_counter() - started)}"))
         return out
 
     def save_exact_cache(self, cache_hash, token_ids, extra_hash, prompt_cache, **kw):
@@ -291,9 +292,7 @@ class DiskFilter:
         ok = self.disk.save_exact_cache(cache_hash, token_ids, extra_hash, prompt_cache, **kw)
         if ok:
             self.pending.append((int(cache_hash), len(token_ids)))
-            path = self.disk._exact_index.get(int(cache_hash))
-            log.warning(log.line("disk", f"{self.manager.flow_name} -- save {len(token_ids)} tok"
-                                         + (f"\n{indented(str(path))}" if path else "")))
+            log.warning(log.line("disk", f"{self.manager.flow_name} -- saved {len(token_ids)} tok"))
         return ok
 
 

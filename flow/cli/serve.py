@@ -23,6 +23,8 @@ def add(sub, name):
     add_flags(p)
     p.add_argument("--plan", action="store_true",
                    help="print what each model would cost, then serve")
+    p.add_argument("--debug-performance", action="store_true",
+                   help="print extra breakdowns for tuning a run (stall sources, ...)")
     return p
 
 
@@ -33,6 +35,9 @@ def run(args) -> int:
         return 1
     # the level is global for the server: the command line over the config's top level
     log.set_level(resolve(request=typed(args), config_path=config_path).logging_level)
+    if args.debug_performance:
+        from flow import engine
+        engine.debug_performance = True
     from flow.server.app import app_for
     import uvicorn
     if args.plan:

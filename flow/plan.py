@@ -66,8 +66,9 @@ class ModelPlan:
         mtp = mtp_all if stream.mtp_loaded(spec, values) else 0
         ngram = stream.ngram_budget(spec, values)
 
-        out = [f"plan:   max_context {human_count(self.max_context)} ({self.max_context}), "
-               f"{human_bytes(per_token)}/tok [{dtype}/{dtype}]",
+        out = [log.line("plan", f"max_context {human_count(self.max_context)} "
+                                f"({self.max_context}), {human_bytes(per_token)}/tok "
+                                f"[{dtype}/{dtype}]"),
                f"        {human_bytes(resident)} resident, "
                f"{f'{human_bytes(vision)} vision' if vision else 'vision off'}, "
                f"{f'{human_bytes(mtp)} mtp' if mtp else 'mtp off'}, "
@@ -93,6 +94,8 @@ class ModelPlan:
         else:
             out.append("        no experts -- dense model")
 
+        out.append(f"        batch_size {stream.prefill_batch(spec, values)}")
+
         # prefill_batch_size is derived when unset, so the plan shows the resolved chunk the run
         # will use, not just what was asked for
         resolved = {**values, "prefill_batch_size": stream.prefill_batch(spec, values)}
@@ -100,7 +103,7 @@ class ModelPlan:
                           for k in ("temperature", "top_p", "top_k", "min_p", "seed",
                                     "max_tokens", "prefill_batch_size", "kv_bits")
                           if (v := resolved.get(k)) is not None)
-        out.append(f"args:   {knobs}")
+        out.append(log.line("args", knobs))
         if self.reason:
             out.append(self.reason)
         return "\n".join(out)

@@ -2,9 +2,8 @@
 
 Two sanctioned side effects live here and nowhere else in the engine: ``load`` (it allocates the
 tree, sets the memory limit, builds the stores) and ``generate`` (it runs the model). Everything
-they produce is data -- a :class:`Model`, a :class:`Metrics` -- and everything they report leaves
-through the callbacks the caller passed or the events the CLI registered a renderer for. The
-engine never prints.
+they produce is data -- a :class:`Model`, a :class:`Metrics`. The engine prints only the prefill
+summary, through :mod:`flow.log`, as soon as prefill ends.
 
 ``Model.generate`` is mlx-vlm's own ``stream_generate`` with flow's guards around it: the seed,
 the stopping criteria, the cancellation flag, the KV-quantization guard, the MTP drafter. The
@@ -23,6 +22,8 @@ from .spec import ModelSpec
 
 
 WINDOW = 8                       # tokens per window for the top decode rate
+
+debug_performance = False        # --debug-performance: extra breakdowns for tuning a run
 
 
 class Unsupported(ValueError):
@@ -48,72 +49,75 @@ class Metrics:
     stopped: bool = False                 # KeyboardInterrupt: what streamed is the answer
     cancelled: bool = False               # the caller's cancel flag stopped the run
     finish_reason: str = ""               # mlx-vlm's last one: "stop", "length", "cancelled"
+    max_context: int = 0                  # the context size this run is allowed
     stores: dict = field(default_factory=dict)   # {kind: {hits, misses, ...}} -- the whole run
     # the stores' counters split by phase: prefill ended at the first token, decode is what
     # followed. They behave differently, and the split is what localizes a bottleneck.
     prefill_stores: dict = field(default_factory=dict)
     decode_stores: dict = field(default_factory=dict)
 
-    @property
-    def prefill_tokens_per_second(self) -> float:
-        return self.prompt_tokens / self.prefill_seconds if self.prefill_seconds else 0.0
-
-    @property
-    def decode_tokens_per_second(self) -> float:
-        return ((self.tokens - 1) / self.decode_seconds
-                if self.tokens > 1 and self.decode_seconds else 0.0)
-
-    def explain(self, calls: int = 0, context: int = 0, max_context: int = 0) -> str:
-        """What the run cost, the way ``flow run`` and ``flow serve`` print it: prefill and decode,
-        each with its throughput and the caches that served it -- the two phases lean on them
-        differently, and that is what localizes a bottleneck."""
-        from .util import human_bytes, human_count, human_seconds, parts
-        name, out = self.name, []
-        out.append(f"prefill: {name} -- {human_count(self.prompt_tokens)} tokens, "
-                   f"{human_count(self.cached_tokens)} cached "
-                   f"in {human_seconds(self.prefill_seconds)}, {self.batches} batches")
-        out.append(f"         avg {self.prefill_tokens_per_second:.1f} tok/s, "
-                   f"{human_count(self.prompt_tokens)} tokens "
-                   f"in {human_seconds(self.prefill_seconds)}")
-        out += self._cache_lines(self.prefill_stores, self.prefill_seconds)
-        out.append(f"decode:  {name} -- avg {self.decode_tokens_per_second:.1f} tok/s, "
-                   f"top {self.top_rate:.1f} tok/s, {self.tokens - 1} tokens "
-                   f"in {human_seconds(self.decode_seconds)}")
-        out += self._cache_lines(self.decode_stores, self.decode_seconds)
-        tail = [f"{self.finish_reason or 'end'} in "
-                f"{human_seconds(self.prefill_seconds + self.decode_seconds)}"]
+    def tail(self, calls: int = 0) -> str:
+        """The run's tail: what stopped it, how long it took, what it cost, how full the context
+        got -- and the tool calls the answer turned into, when the caller counted them."""
+        from .util import human_bytes, human_count, human_seconds
+        fields = [f"{self.finish_reason or 'end'} in "
+                  f"{human_seconds(self.prefill_seconds + self.decode_seconds)}"]
         if self.peak_memory:
-            tail.append(f"peak {human_bytes(self.peak_memory)}")
+            fields.append(f"peak {human_bytes(self.peak_memory)}")
         if calls:
-            tail.append(f"{calls} tool calls")
-        if context and max_context:
-            tail.append(f"ctx {human_count(context)}/{human_count(max_context)}")
-        out.append("         " + ", ".join(tail))
-        return "\n".join(out)
-
-    def _cache_lines(self, stores: dict, seconds: float) -> list:
-        """One line per cache that served this phase: hit rate, read throughput and the share of
-        the phase it stalled for -- the wall time in SSD reads and in the D2H sync that drains the
-        GPU queue for a layer's routing ids. Reads dominate when the cache is too small, host when
-        the per-layer sync floor is the limit. A cache the phase never touched is left out."""
-        from .util import human_bytes, parts
-        lines = []
-        for kind in sorted(stores or {}):
-            s = stores[kind]
-            calls = s["hits"] + s["misses"]
-            if not calls and not s["bytes_read"]:
-                continue
-            hits = 100 * s["hits"] // calls if calls else 0
-            rate = s["bytes_read"] / seconds if seconds else 0
-            stalled = s.get("read_seconds", 0.0) + s.get("host_seconds", 0.0)
-            lines.append(f"         {kind} {hits}% hits, {human_bytes(rate)}/s reads, "
-                         + parts(f"{100 * stalled / seconds:.0f}% stall" if seconds else ""))
-        return lines
+            fields.append(f"{calls} tool calls")
+        context = self.prompt_tokens + self.tokens - 1
+        if context and self.max_context:
+            fields.append(f"ctx {human_count(context)}/{human_count(self.max_context)}")
+        return "        " + ", ".join(fields)
 
     def to_dict(self) -> dict:
-        return {**self.__dict__,
-                "prefill_tokens_per_second": self.prefill_tokens_per_second,
-                "decode_tokens_per_second": self.decode_tokens_per_second}
+        return dict(self.__dict__)
+
+
+def cache_lines(stores: dict, seconds: float) -> list:
+    """One line per cache that served a phase: hit rate, read throughput and the share of the
+    phase it stalled for -- the wall time in SSD reads and in the D2H sync that drains the GPU
+    queue for a layer's routing ids. Reads dominate when the cache is too small, host when the
+    per-layer sync floor is the limit. A cache the phase never touched is left out."""
+    from .util import human_bytes, parts
+    lines = []
+    for kind in sorted(stores or {}):
+        s = stores[kind]
+        calls = s["hits"] + s["misses"]
+        if not calls and not s["bytes_read"]:
+            continue
+        hits = 100 * s["hits"] // calls if calls else 0
+        rate = s["bytes_read"] / seconds if seconds else 0
+        stalled = s.get("read_seconds", 0.0) + s.get("host_seconds", 0.0)
+        lines.append(f"        {kind} {hits}% hits, {human_bytes(rate)}/s reads, "
+                     + parts(f"{100 * stalled / seconds:.0f}% stall" if seconds else ""))
+        if debug_performance:
+            lines.append(f"        [stall {kind}] read {s.get('read_seconds', 0.0):.2f}s, "
+                         f"{human_bytes(s.get('bytes_read', 0))} in "
+                         f"{s.get('resolves', 0)} resolves, "
+                         f"host sync {s.get('host_seconds', 0.0):.2f}s")
+    return lines
+
+
+def report_prefill(prompt_tokens: int, cached: int, seconds: float, stores: dict) -> None:
+    """The prefill summary, as soon as prefill ends, under the section's header: what it computed
+    -- the tokens the cache did not serve -- and the caches that served it."""
+    from . import log, progress
+    from .util import human_count, human_seconds
+    progress.clear_bar()
+    computed = max(prompt_tokens - cached, 0)
+    rate = computed / seconds if seconds else 0.0
+    log.info(f"        avg {rate:.1f} tok/s, "
+             f"{human_count(computed)} tokens in {human_seconds(seconds)}")
+    for line in cache_lines(stores, seconds):
+        log.info(line)
+
+
+def _diff(store: dict, base: dict) -> dict:
+    """One store's counters minus another's -- the phase between two snapshots."""
+    return {kind: {k: v - base.get(kind, {}).get(k, 0) for k, v in s.items()}
+            for kind, s in store.items()}
 
 
 def _store_counters(stores: dict) -> dict:
@@ -137,6 +141,8 @@ class Model:
     spec: ModelSpec
     settings: Optional[Settings] = None
     args: dict = field(default_factory=dict)
+    name: str = ""                        # how the run reports this model; the server's entry name
+    last_snap: dict = field(default_factory=dict)   # the stores at the last turn's end
     model: object = None
     tokenizer: object = None
     apc: object = None                        # the prefix-cache manager, when checkpoints are on
@@ -236,18 +242,23 @@ class Model:
         mx.reset_peak_memory()        # the peak this report quotes is this turn's
         start, first, out, stopped = time.perf_counter(), None, [], False
         cached, reason, top = 0, "", 0.0
-        prefill_snap = {}
+        snap, prefill_stores = {}, {}
         batch = int(args.get("prefill_step_size") or 2048)
         window = deque(maxlen=WINDOW)   # the fastest WINDOW-token stretch: one gap is noise
         try:
             for chunk in stream_generate(net, tok, prompt, **args):
                 now = time.perf_counter()
-                if first is None:                 # the first token ends prefill: snapshot the stores
+                if first is None:                 # the first token ends prefill: report it
                     first = now
-                    prefill_snap = _store_counters(self.stores)
+                    snap = _store_counters(self.stores)
+                    prefill_stores = _diff(snap, self.last_snap)
+                    self.last_snap = snap
+                    report_prefill(n_prompt, int(getattr(chunk, "cached_tokens", 0) or 0),
+                                   now - start, prefill_stores)
                 window.append(now)
                 if len(window) == WINDOW:
                     top = max(top, (WINDOW - 1) / max(now - window[0], 1e-6))
+                    progress.run["top"] = top
                 out.append(chunk.text)
                 # decode grows the KV one token at a time: drop the expert cache a block as soon as
                 # the context outgrows the room it leaves
@@ -264,12 +275,13 @@ class Model:
             if cancel is not None:
                 backend.stopping_criteria = criteria
         final_snap = _store_counters(self.stores)
+        self.last_snap = final_snap
         elapsed = time.perf_counter() - start
         prefill_s = (first or start) - start
         n = len(out)
         cancelled = bool(cancel is not None and cancel())
         metrics = Metrics(
-            name=self.spec.path.stem,
+            name=self.name or self.spec.path.stem,
             prompt_tokens=n_prompt, tokens=n,
             prefill_seconds=prefill_s,
             batches=-(-n_prompt // batch),
@@ -279,11 +291,11 @@ class Model:
             decode_seconds=elapsed - prefill_s,
             cached_tokens=cached,
             stopped=stopped, cancelled=cancelled, finish_reason=reason,
+            max_context=int(args.get("max_kv_size") or 0),
             stores={kind: stream.stats(store)
                     for kind, store in sorted(self.stores.items())} if self.stores else {},
-            prefill_stores=prefill_snap,
-            decode_stores={kind: {k: final_snap[kind][k] - prefill_snap.get(kind, {}).get(k, 0)
-                                  for k in final_snap[kind]} for kind in final_snap})
+            prefill_stores=prefill_stores,
+            decode_stores=_diff(final_snap, snap))
         return "".join(out), metrics
 
     def chat(self, messages: list,
@@ -322,6 +334,7 @@ def load(spec: ModelSpec, settings: Optional[Settings] = None) -> Model:
     model = PLUGINS[spec.format].load(spec, values)
     model.settings = settings
     model.args = generate_args(spec, settings)
+    model.name = spec.path.stem
     from .runtime import checkpoints
     model.apc = checkpoints.manager_for(values, model, spec.path.stem)
     return model

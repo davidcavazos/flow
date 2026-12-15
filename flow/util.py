@@ -38,7 +38,7 @@ def parts(*fields) -> str:
     return ", ".join(str(f) for f in fields if f not in (None, "", 0)) or "-"
 
 
-def indented(text: str, width: int = 7) -> str:
+def indented(text: str, width: int = 8) -> str:
     """Continuation lines, indented under a log line's tag."""
     return "\n".join(" " * width + line for line in text.splitlines())
 
@@ -237,9 +237,10 @@ def memory_dict() -> dict:
 
 def memline() -> str:
     """The memory ledger in one line."""
+    from . import log
     m = memory_dict()
     foot = m["footprint"]
-    return (f"memory:  active {human_bytes(m['active'])} | "
-            f"peak {human_bytes(m['peak_mlx'])} MLX | "
-            f"footprint {human_bytes(foot) if foot is not None else '?'} | "
-            f"peak RSS {human_bytes(m['peak_rss'])}")
+    return log.line("memory", f"active {human_bytes(m['active'])} | "
+                              f"peak {human_bytes(m['peak_mlx'])} MLX | "
+                              f"footprint {human_bytes(foot) if foot is not None else '?'} | "
+                              f"peak RSS {human_bytes(m['peak_rss'])}")

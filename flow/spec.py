@@ -193,24 +193,26 @@ class ModelSpec:
         """What the model is, settings-agnostic: identity, shape, disk size, and the minimum
         memory a run needs -- the resident set plus the smallest each cache can be and still
         route a call."""
+        from . import log
         from .runtime import stream
         from .settings import Settings
         from .util import human_bytes, human_count
         s = self.summary()
         name = self.metadata.get("general.name") or self.arch or self.path.stem
-        out = [f"model:   {name} ({self.format})",
-               f"         {s['layers']} layers, hidden {s['hidden']}, "
+        out = [log.line("model", f"{name} ({self.format})"),
+               f"        {s['layers']} layers, hidden {s['hidden']}, "
                f"vocab {human_count(s['vocab'])}"]
         if s["experts"]:
-            out.append(f"         {s['experts']} experts x {s['experts_per_token']}/token")
+            out.append(f"        {s['experts']} experts x {s['experts_per_token']}/token")
         if s["ctx"]:
             out[-1] += f", context limit {human_count(s['ctx'])}"
         floors = stream.minimum(self, Settings().to_dict())
         parts = [f"{human_bytes(self.resident_bytes)} resident"]
         parts += [f"{human_bytes(floors[k])} {k}" for k in sorted(floors)]
-        out.append(f"weights: {human_bytes(self.on_disk_bytes)} on disk, "
-                   f"{human_bytes(self.resident_bytes + sum(floors.values()))} minimum to load")
-        out.append("         " + " + ".join(parts))
+        out.append(log.line("weights", f"{human_bytes(self.on_disk_bytes)} on disk, "
+                                       f"{human_bytes(self.resident_bytes + sum(floors.values()))} "
+                                       f"minimum to load"))
+        out.append("        " + " + ".join(parts))
         return "\n".join(out)
 
     def codec_histogram(self) -> dict:

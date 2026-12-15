@@ -118,7 +118,7 @@ class App:
             return failure(name, e)
         reasoning, content, calls = parse.parse(answer, model.tokenizer, request.tools, prompt,
                                                 settings.to_dict())
-        log_request(request, name, metrics, calls, answer, model.args.get("max_kv_size"))
+        log_request(request, name, metrics, calls, answer)
         message = wire.delta(content=content or None, reasoning=reasoning or None,
                              tool_calls=calls or None)
         return JSONResponse(ChatResponse(
@@ -185,8 +185,7 @@ class App:
             yield chunk(finish.tail)
         if finish.calls:
             yield chunk(wire.delta(tool_calls=finish.calls), finish.reason)
-        log_request(request, name, metrics, finish.all_calls, answer,
-                    model.args.get("max_kv_size"))
+        log_request(request, name, metrics, finish.all_calls, answer)
         yield chunk(wire.delta(), finish.reason)
         if request.stream_options and request.stream_options.include_usage:
             yield wire.sse(wire.usage_chunk(request_id, created, name, metrics))
@@ -214,10 +213,10 @@ class App:
 
 # -- the side effects: the request line, and giving a failed run's memory back -------------
 
-def log_request(request, name: str, metrics, calls: list, answer: str = "",
-                max_context: int = 0) -> None:
-    """One report per request: what it cost, what came back, what the cache served. The raw answer
-    and the previous turn's history are debug detail."""
+def log_request(request, name: str, metrics, calls: list, answer: str = "") -> None:
+    """What the debug level shows about a request: the raw answer and the previous turn's
+    history. The prefill and decode summaries print at their phase boundaries; the tool calls
+    are the only thing left to report here."""
     if answer:
         log.debug(log.line("debug", f"answer -- {answer}"))
         log.debug(log.line("debug", "history -- " + str([
@@ -225,9 +224,8 @@ def log_request(request, name: str, metrics, calls: list, answer: str = "",
             for m in request.messages])))
     if metrics.cancelled:
         log.info(log.line("cancel", name))
-    log.info(metrics.explain(calls=len(calls),
-                            context=metrics.prompt_tokens + metrics.tokens - 1,
-                            max_context=max_context))
+    if calls:
+        log.info(log.line("calls", f"{name} -- {len(calls)} tool calls"))
 
 
 def failure(name: str, e: Exception) -> JSONResponse:

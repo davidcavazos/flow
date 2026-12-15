@@ -31,6 +31,8 @@ def add(sub, name):
 def run(args) -> int:
     settings = resolve(request=typed(args), model=args.model)
     log.set_level(settings.logging_level)
+    from flow import engine
+    engine.debug_performance = True     # the breakdowns are the point of a single run
     try:
         spec = inspect(args.model)
     except FileNotFoundError as e:
@@ -59,8 +61,8 @@ def run(args) -> int:
     tick("loaded")
     print_metrics(memline())
 
-    name = model.spec.path.stem
-    progress.start(name, plan.context_size, plan.args.get("prefill_step_size"))
+    progress.start(model.name or model.spec.path.stem, plan.context_size,
+                   plan.args.get("prefill_step_size"))
     counter = progress.Counter(on_text=lambda text, last: print(text, end="", flush=True),
                                report=False)
     answer, metrics = model.chat([{"role": "user", "content": args.prompt}],
@@ -87,7 +89,5 @@ def report(metrics: Metrics, digest: str, json: bool = False, spec=None, plan=No
             payload["plan"] = plan.to_dict()
         print(_json.dumps(payload, indent=2, default=str), file=sys.stderr)
         return
-    for line in metrics.explain().splitlines():
-        print_metrics(line)
     print_metrics(memline())
     print_metrics(f"sha256:  {digest[:16]} ({mode})")

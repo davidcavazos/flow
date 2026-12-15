@@ -15,12 +15,12 @@ import time
 from tqdm.std import tqdm as _tqdm
 
 from . import log
-from .util import GRAY, RESET, brief, ctx, human_seconds, parts, say, tok_s
+from .util import brief, human_seconds, say, tok_s
 
 # the run the bar belongs to: name, context size, what the request brought and what the cache
 # served, and the tokens the prefix cache already had
 run = {"name": "", "ctx": 0, "prefix": 0, "request": 0, "cached": 0, "lookup": None,
-       "announced": False}
+       "announced": False, "top": 0.0}
 
 # the decode line is rewritten in place on a terminal: width of what is currently shown, so the
 # next update can pad over the tail of a longer one. Zero means no decode line is on screen.
@@ -33,7 +33,7 @@ def start(name: str, context_size: int, batch_size: int) -> None:
     _shown = 0
     install()
     run.update(name=name, ctx=int(context_size or 0), prefix=0, request=0, cached=0,
-               lookup=None, announced=False, batch=int(batch_size or 0))
+               lookup=None, announced=False, batch=int(batch_size or 0), top=0.0)
 
 
 def note_prefix(tokens: int) -> None:
@@ -52,15 +52,27 @@ def note_lookup(tokens: int, seconds: float) -> None:
 
 
 def announce_prefill(total) -> None:
-    """The line before the bar: what the request brought, what the cache served, what is left."""
+    """The prefill section's one header: what is left to prefill, what the cache served and what
+    it cost to find, and how many batches the rest takes."""
     if run["announced"] or not log.enabled("info"):
         return
     run["announced"] = True
-    fields = f"{run['request']} tokens, {run['cached']} cached"
+    to_prefill = total or run["request"] - run["cached"]
+    batch = run.get("batch") or 0
+    batches = -(-to_prefill // batch) if batch else 0
+    fields = f"{run['name']} -- {to_prefill} tokens, {run['cached']} cached"
     if run["lookup"] is not None:
-        fields += f" ({brief(run['lookup'])} lookup)"
-    fields += f", {total or run['request'] - run['cached']} to prefill"
-    say(f"{GRAY}prefill: {fields}{RESET}")
+        fields += f" in {brief(run['lookup'])}"
+    fields += f", {batches} batch{'' if batches == 1 else 'es'}"
+    say(log.line("prefill", fields))
+
+
+def clear_bar() -> None:
+    """Erase the prefill bar's line off the screen -- the summary takes its place."""
+    fp = sys.stderr
+    if getattr(fp, "isatty", lambda: False)():
+        fp.write("\r\x1b[K")
+        fp.flush()
 
 
 def install() -> None:
@@ -78,15 +90,15 @@ class Bar(_tqdm):
     def __init__(self, *args, **kw):
         announce_prefill(kw.get("total"))
         kw.update(
-            desc="prefill",
-            bar_format="{l_bar}{bar}| {eta} | {avg}",
+            desc="",
+            bar_format="        {bar}| {eta} | {avg}",   # indented under the prefill line
             ncols=60,
             unit="tok",
             unit_scale=True,
             unit_divisor=1000,
         )
-        # a pipe gets one line per update and no blank line at the end; a terminal keeps the bar
-        kw["leave"] = getattr(kw.get("file") or sys.stderr, "isatty", lambda: False)()
+        # the bar never stays behind: its last frame is erased when the summary takes its place
+        kw["leave"] = False
         super().__init__(*args, **kw)
 
     def display(self, msg=None, pos=None):
@@ -96,9 +108,10 @@ class Bar(_tqdm):
         if msg is None and not self.n:
             return                                  # the opening frame is noise through a pipe
         line = self.__str__() if msg is None else msg
-        if line != getattr(self, "shown", None):      # tqdm repaints; a pipe wants one line each
-            self.shown = line
-            say(line)
+        if not line or line == getattr(self, "shown", None):
+            return                                  # tqdm repaints; a pipe wants one line each
+        self.shown = line
+        say(line)
 
     @property
     def format_dict(self):
@@ -112,16 +125,16 @@ class Bar(_tqdm):
         return d
 
 
-def decode(tokens: int, seconds: float, reason: str = "", final: bool = False) -> None:
-    """The running decode count. On a terminal it rewrites one line in place, so the per-second
-    updates do not clutter the screen; through a pipe, and the final line, each is its own line."""
+def decode(tokens: int, seconds: float, top: float = 0.0, final: bool = False) -> None:
+    """The running decode count, in the shape the summary keeps. On a terminal it rewrites one
+    line in place, so the per-second updates do not clutter the screen; through a pipe, and the
+    final line, each is its own line."""
     if not log.enabled("info"):
         return
     rate = (tokens - 1) / seconds if seconds and tokens > 1 else 0
-    fields = parts(f"avg {tok_s(rate)}", f"{tokens - 1} tokens",
-                   human_seconds(seconds), "ctx " + ctx(run["prefix"] + tokens, run["ctx"]),
-                   reason)
-    text = log.line("dec", f"{run['name']} -- {fields}")
+    fields = (f"avg {rate:.1f} tok/s, top {top:.1f} tok/s, "
+              f"{tokens - 1} tokens in {human_seconds(seconds)}")
+    text = log.line("decode", f"{run['name']} -- {fields}")
     global _shown
     fp = sys.stderr
     if not getattr(fp, "isatty", lambda: False)():     # a pipe gets one line per update
@@ -137,10 +150,10 @@ def decode(tokens: int, seconds: float, reason: str = "", final: bool = False) -
 
 
 class Counter:
-    """The running decode count, as ``dec`` events: about one line per second while decoding, and
-    once at the end with the run's finish reason. ``on_text``, if given, sees every chunk first --
-    the CLI prints it, the server queues it. ``report=False`` stays silent (the CLI shows the
-    answer live and reports at the end)."""
+    """The running decode count: about one line per second while decoding, and the summary at the
+    end. ``on_text``, if given, sees every chunk first -- the CLI prints it, the server queues it.
+    ``report=False`` stays silent while decoding (the CLI shows the answer live); the summary
+    still prints at the end."""
 
     every_seconds = 1.0
 
@@ -157,10 +170,12 @@ class Counter:
             self.start = self.last = now
         elif self.report and now - self.last >= self.every_seconds:
             self.last = now
-            decode(self.n, now - self.start)
+            decode(self.n, now - self.start, run["top"])
 
     def finish(self, metrics) -> None:
-        if not self.report:
-            return
-        reason = "stopped" if metrics.stopped else metrics.finish_reason or "end"
-        decode(metrics.tokens, metrics.decode_seconds, reason, final=True)
+        """The decode summary: the final count line, the caches that served decode, and the tail."""
+        from .engine import cache_lines
+        decode(metrics.tokens, metrics.decode_seconds, metrics.top_rate, final=True)
+        for line in cache_lines(metrics.decode_stores, metrics.decode_seconds):
+            log.info(line)
+        log.info(metrics.tail())

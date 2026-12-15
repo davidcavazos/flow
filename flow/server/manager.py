@@ -29,13 +29,13 @@ def load_line(name: str, plan, seconds: float, used: int, limit) -> str:
     """One load, as it happened: what was loaded, what it cost, how long it took and what of the
     limit is left -- over the plan's own lines, which say where that memory goes. ``plan`` is None
     when the model was already loaded."""
-    head = (f"load:   {name} -- already loaded" if plan is None else
-            f"load:   {name} -- {hsize(plan.cost['total'])} in {seconds:.1f}s "
-            f"[{hsize(used)} / {hsize(limit)}]")
+    head = (log.line("load", f"{name} -- already loaded") if plan is None else
+            log.line("load", f"{name} -- {hsize(plan.cost['total'])} in {seconds:.1f}s "
+                             f"[{hsize(used)} / {hsize(limit)}]"))
     if plan is None:
         return head
-    body = "\n".join("         " + line.strip().removeprefix("plan:").strip()
-                     for line in plan.explain().splitlines() if not line.startswith("args:"))
+    body = "\n".join("        " + line.removeprefix("plan").strip()
+                     for line in plan.explain().splitlines() if not line.startswith("args"))
     return f"{head}\n{body}"
 
 
@@ -102,6 +102,9 @@ class Manager:
         room = self.limit - self.used() if self.limit else float("inf")
         self.evict_for(plan.cost["total"], room, name)
         model = plan.load()
+        model.name = name                        # the run reports the entry's name, not the file
+        if model.apc is not None:
+            model.apc.flow_name = name
         log.info(load_line(name, plan, time.perf_counter() - started, self.used(), self.limit))
         model._lru = time.monotonic()
         self.loaded[name] = model
@@ -119,7 +122,7 @@ class Manager:
             manager.clear()
         gc_collect()
         mx.clear_cache()
-        log.info(f"evict:   {name} [{hsize(self.used())} / {hsize(self.limit)}]")
+        log.info(log.line("evict", f"{name} [{hsize(self.used())} / {hsize(self.limit)}]"))
 
     def evict_for(self, need: int, room: float, keep: str) -> None:
         while room < need:
