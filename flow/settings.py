@@ -70,8 +70,10 @@ class Settings:
 
     # memory budgets -- GB, because that is how a box is quoted
     memory_limit_gb: Optional[float] = 16.0
-    # slack over the budget for MLX's own buffers/caches; the budget itself stays the allocation limit
-    memory_limit_headroom_mb: int = 256
+    # slack over the budget for MLX's own buffers/caches; the budget itself stays the allocation
+    # limit. Too little and MLX frees its caches before every compute: a prefill's transient
+    # buffers put active memory over the limit, and decode pays for every allocation after it.
+    memory_limit_headroom_mb: int = 1024
     # per-model allocation budget; None = the limit, capped at it
     memory_budget_gb: Optional[float] = None
     max_expert_cache_gb: Optional[float] = None
