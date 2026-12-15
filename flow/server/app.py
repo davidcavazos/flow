@@ -29,7 +29,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from flow import log, progress
 from flow.runtime import checkpoints
 from flow.tokenizer import count
-from flow.util import indented, parts
+from flow.util import indented
 
 from . import chat, parse, tools, wire
 from .manager import Manager, gc_collect
@@ -118,7 +118,7 @@ class App:
             return failure(name, e)
         reasoning, content, calls = parse.parse(answer, model.tokenizer, request.tools, prompt,
                                                 settings.to_dict())
-        log_request(request, name, metrics, calls, answer)
+        log_request(request, name, metrics, calls, answer, model.args.get("max_kv_size"))
         message = wire.delta(content=content or None, reasoning=reasoning or None,
                              tool_calls=calls or None)
         return JSONResponse(ChatResponse(
@@ -185,7 +185,8 @@ class App:
             yield chunk(finish.tail)
         if finish.calls:
             yield chunk(wire.delta(tool_calls=finish.calls), finish.reason)
-        log_request(request, name, metrics, finish.all_calls, answer)
+        log_request(request, name, metrics, finish.all_calls, answer,
+                    model.args.get("max_kv_size"))
         yield chunk(wire.delta(), finish.reason)
         if request.stream_options and request.stream_options.include_usage:
             yield wire.sse(wire.usage_chunk(request_id, created, name, metrics))
@@ -213,18 +214,20 @@ class App:
 
 # -- the side effects: the request line, and giving a failed run's memory back -------------
 
-def log_request(request, name: str, metrics, calls: list, answer: str = "") -> None:
-    """One line per request: who, what it cost, what came back, what the cache served. The raw
-    answer and the previous turn's history are debug detail."""
+def log_request(request, name: str, metrics, calls: list, answer: str = "",
+                max_context: int = 0) -> None:
+    """One report per request: what it cost, what came back, what the cache served. The raw answer
+    and the previous turn's history are debug detail."""
     if answer:
         log.debug(log.line("debug", f"answer -- {answer}"))
         log.debug(log.line("debug", "history -- " + str([
             (m.role, sorted(k for k, v in m.model_dump().items() if k != "role" and v))
             for m in request.messages])))
-    fields = parts(f"{metrics.prompt_tokens} in ({metrics.cached_tokens} cached)",
-                   f"{metrics.tokens} out", f"{metrics.decode_tokens_per_second:.0f} tok/s",
-                   f"{len(calls)} calls", "cancelled" if metrics.cancelled else "")
-    log.info(log.line("done", f"{name} -- {fields}"))
+    if metrics.cancelled:
+        log.info(log.line("cancel", name))
+    log.info(metrics.explain(calls=len(calls),
+                            context=metrics.prompt_tokens + metrics.tokens - 1,
+                            max_context=max_context))
 
 
 def failure(name: str, e: Exception) -> JSONResponse:

@@ -118,8 +118,9 @@ def decode(tokens: int, seconds: float, reason: str = "", final: bool = False) -
     if not log.enabled("info"):
         return
     rate = (tokens - 1) / seconds if seconds and tokens > 1 else 0
-    fields = parts(f"{tokens} tok", tok_s(rate), human_seconds(seconds),
-                   "ctx " + ctx(run["prefix"] + tokens, run["ctx"]), reason)
+    fields = parts(f"avg {tok_s(rate)}", f"{tokens - 1} tokens",
+                   human_seconds(seconds), "ctx " + ctx(run["prefix"] + tokens, run["ctx"]),
+                   reason)
     text = log.line("dec", f"{run['name']} -- {fields}")
     global _shown
     fp = sys.stderr

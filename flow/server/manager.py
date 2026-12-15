@@ -25,6 +25,20 @@ def hsize(n) -> str:
     return human_bytes(n) if n is not None else "n/a"
 
 
+def load_line(name: str, plan, seconds: float, used: int, limit) -> str:
+    """One load, as it happened: what was loaded, what it cost, how long it took and what of the
+    limit is left -- over the plan's own lines, which say where that memory goes. ``plan`` is None
+    when the model was already loaded."""
+    head = (f"load:   {name} -- already loaded" if plan is None else
+            f"load:   {name} -- {hsize(plan.cost['total'])} in {seconds:.1f}s "
+            f"[{hsize(used)} / {hsize(limit)}]")
+    if plan is None:
+        return head
+    body = "\n".join("         " + line.strip().removeprefix("plan:").strip()
+                     for line in plan.explain().splitlines() if not line.startswith("args:"))
+    return f"{head}\n{body}"
+
+
 @dataclass
 class Entry:
     """One servable model: a name, where it lives, and the settings it runs under."""
@@ -76,8 +90,9 @@ class Manager:
         entry = self.entries[name]
         if name in self.loaded:
             self.loaded[name]._lru = time.monotonic()
-            log.info(log.line("load", f"{name} -- already loaded, free {hsize(self.free())}"))
+            log.info(load_line(name, None, 0.0, self.used(), self.limit))
             return self.loaded[name]
+        started = time.perf_counter()
         plan = self.spec_of(entry).plan(entry.settings)
         if not plan.fits:
             raise ValueError(plan.reason)
@@ -87,9 +102,7 @@ class Manager:
         room = self.limit - self.used() if self.limit else float("inf")
         self.evict_for(plan.cost["total"], room, name)
         model = plan.load()
-        breakdown = " + ".join(f"{k} {hsize(plan.cost[k])}" for k in ("weights", "arenas", "kv"))
-        log.info(log.line("load", f"{name} -- {hsize(plan.cost['total'])} ({breakdown}), "
-                                  f"free {hsize(self.free())}"))
+        log.info(load_line(name, plan, time.perf_counter() - started, self.used(), self.limit))
         model._lru = time.monotonic()
         self.loaded[name] = model
         self.checkpoints[name] = model.apc          # the manager engine.load made
@@ -97,9 +110,8 @@ class Manager:
         self.sessions[name] = session.Session(entry.settings.checkpoints)
         return model
 
-    def evict(self, name: str, for_: str) -> None:
+    def evict(self, name: str) -> None:
         """Drop a model: its checkpoints go first, then the references, then mlx's arenas."""
-        before = self.used()
         self.loaded.pop(name, None)
         self.sessions.pop(name, None)
         manager = self.checkpoints.pop(name, None)
@@ -107,14 +119,12 @@ class Manager:
             manager.clear()
         gc_collect()
         mx.clear_cache()
-        freed = before - self.used()
-        log.info(log.line("evict", f"{name} for {for_} -- freed {hsize(freed)}, "
-                                   f"free {hsize(self.free())}"))
+        log.info(f"evict:   {name} [{hsize(self.used())} / {hsize(self.limit)}]")
 
     def evict_for(self, need: int, room: float, keep: str) -> None:
         while room < need:
             victims = sorted((n for n in self.loaded if n != keep), key=lambda n: self.loaded[n]._lru)
             if not victims:
                 break
-            self.evict(victims[0], keep)
+            self.evict(victims[0])
             room = (self.limit or float("inf")) - self.used()

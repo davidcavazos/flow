@@ -13,12 +13,16 @@ the markers.
 """
 
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from .plan import generate_args
 from .settings import Settings, mlx_limit
 from .spec import ModelSpec
+
+
+WINDOW = 8                       # tokens per window for the top decode rate
 
 
 class Unsupported(ValueError):
@@ -32,11 +36,15 @@ class Metrics:
     The store counters (``stores``) are the streaming engine's: hits and misses, what the caches
     kept, what they read off the SSD. They are the knobs a streaming run is tuned by."""
 
+    name: str = ""
     prompt_tokens: int = 0
     tokens: int = 0
     prefill_seconds: float = 0.0
     decode_seconds: float = 0.0
     cached_tokens: int = 0
+    batches: int = 0                      # prefill chunks the prompt was cut into
+    top_rate: float = 0.0                 # the fastest single token, in tok/s
+    peak_memory: int = 0                  # peak MLX memory for the turn
     stopped: bool = False                 # KeyboardInterrupt: what streamed is the answer
     cancelled: bool = False               # the caller's cancel flag stopped the run
     finish_reason: str = ""               # mlx-vlm's last one: "stop", "length", "cancelled"
@@ -55,27 +63,40 @@ class Metrics:
         return ((self.tokens - 1) / self.decode_seconds
                 if self.tokens > 1 and self.decode_seconds else 0.0)
 
-    def explain(self) -> str:
-        """What the run cost, the way ``flow run`` prints it afterwards: prefill and decode each on
-        their own line -- throughput, then the stores that served them, since the two phases lean
-        on the caches differently and that is what localizes a bottleneck."""
-        from .util import human_seconds
-        out = [f"prefill: {self.prefill_tokens_per_second:.1f} tok/s, "
-               f"{self.prompt_tokens} tok in {human_seconds(self.prefill_seconds)}"]
-        out += self._store_lines(self.prefill_stores, self.prompt_tokens, self.prefill_seconds)
-        out.append(f"decode:  {self.decode_tokens_per_second:.1f} tok/s, "
-                   f"{self.tokens - 1} tok in {human_seconds(self.decode_seconds)}")
-        out += self._store_lines(self.decode_stores, self.tokens - 1, self.decode_seconds)
+    def explain(self, calls: int = 0, context: int = 0, max_context: int = 0) -> str:
+        """What the run cost, the way ``flow run`` and ``flow serve`` print it: prefill and decode,
+        each with its throughput and the caches that served it -- the two phases lean on them
+        differently, and that is what localizes a bottleneck."""
+        from .util import human_bytes, human_count, human_seconds, parts
+        name, out = self.name, []
+        out.append(f"prefill: {name} -- {human_count(self.prompt_tokens)} tokens, "
+                   f"{human_count(self.cached_tokens)} cached "
+                   f"in {human_seconds(self.prefill_seconds)}, {self.batches} batches")
+        out.append(f"         avg {self.prefill_tokens_per_second:.1f} tok/s, "
+                   f"{human_count(self.prompt_tokens)} tokens "
+                   f"in {human_seconds(self.prefill_seconds)}")
+        out += self._cache_lines(self.prefill_stores, self.prefill_seconds)
+        out.append(f"decode:  {name} -- avg {self.decode_tokens_per_second:.1f} tok/s, "
+                   f"top {self.top_rate:.1f} tok/s, {self.tokens - 1} tokens "
+                   f"in {human_seconds(self.decode_seconds)}")
+        out += self._cache_lines(self.decode_stores, self.decode_seconds)
+        tail = [f"{self.finish_reason or 'end'} in "
+                f"{human_seconds(self.prefill_seconds + self.decode_seconds)}"]
+        if self.peak_memory:
+            tail.append(f"peak {human_bytes(self.peak_memory)}")
+        if calls:
+            tail.append(f"{calls} tool calls")
+        if context and max_context:
+            tail.append(f"ctx {human_count(context)}/{human_count(max_context)}")
+        out.append("         " + ", ".join(tail))
         return "\n".join(out)
 
-    def _store_lines(self, stores: dict, tokens: int, phase_seconds: float) -> list:
-        """One line per cache that served this phase: hit rate, the traffic per token and total,
-        and the two stalls that stop the model -- the wall time in SSD reads and in the D2H sync
-        that drains the GPU queue for a layer's routing ids. The stalls are what localize a
-        bottleneck: reads dominate when the cache is too small, host when the per-layer sync
-        floor is the limit, and neither when the phase is compute-bound. A cache the phase never
-        touched is left out."""
-        from .util import human_bytes, human_count, human_seconds
+    def _cache_lines(self, stores: dict, seconds: float) -> list:
+        """One line per cache that served this phase: hit rate, read throughput and the share of
+        the phase it stalled for -- the wall time in SSD reads and in the D2H sync that drains the
+        GPU queue for a layer's routing ids. Reads dominate when the cache is too small, host when
+        the per-layer sync floor is the limit. A cache the phase never touched is left out."""
+        from .util import human_bytes, parts
         lines = []
         for kind in sorted(stores or {}):
             s = stores[kind]
@@ -83,18 +104,10 @@ class Metrics:
             if not calls and not s["bytes_read"]:
                 continue
             hits = 100 * s["hits"] // calls if calls else 0
-            per_tok = s["bytes_read"] / tokens if tokens else 0
-            reads = s["resolves"] / tokens if tokens else 0
-            line = (f"         {kind:<7} {hits}% hits "
-                    f"({human_count(s['hits'])}/{human_count(calls)}), "
-                    f"{human_bytes(per_tok)}/tok, {reads:.1f} reads/tok")
-            read_s, host_s = s.get("read_seconds", 0.0), s.get("host_seconds", 0.0)
-            if read_s or host_s:
-                line += (f", stalls {human_seconds(read_s)} reads + {human_seconds(host_s)} host"
-                         f" ({100 * (read_s + host_s) / phase_seconds:.0f}% of phase)"
-                         if phase_seconds else
-                         f", stalls {human_seconds(read_s)} reads + {human_seconds(host_s)} host")
-            lines.append(line)
+            rate = s["bytes_read"] / seconds if seconds else 0
+            stalled = s.get("read_seconds", 0.0) + s.get("host_seconds", 0.0)
+            lines.append(f"         {kind} {hits}% hits, {human_bytes(rate)}/s reads, "
+                         + parts(f"{100 * stalled / seconds:.0f}% stall" if seconds else ""))
         return lines
 
     def to_dict(self) -> dict:
@@ -219,15 +232,22 @@ class Model:
         # fit the prompt before prefill starts: the exact token count is known, so one resize here
         # keeps the whole prefill inside the pool
         self._shrink_expert_cache(n_prompt)
+        import mlx.core as mx
+        mx.reset_peak_memory()        # the peak this report quotes is this turn's
         start, first, out, stopped = time.perf_counter(), None, [], False
-        cached, reason = 0, ""
+        cached, reason, top = 0, "", 0.0
         prefill_snap = {}
         batch = int(args.get("prefill_step_size") or 2048)
+        window = deque(maxlen=WINDOW)   # the fastest WINDOW-token stretch: one gap is noise
         try:
             for chunk in stream_generate(net, tok, prompt, **args):
+                now = time.perf_counter()
                 if first is None:                 # the first token ends prefill: snapshot the stores
-                    first = time.perf_counter()
+                    first = now
                     prefill_snap = _store_counters(self.stores)
+                window.append(now)
+                if len(window) == WINDOW:
+                    top = max(top, (WINDOW - 1) / max(now - window[0], 1e-6))
                 out.append(chunk.text)
                 # decode grows the KV one token at a time: drop the expert cache a block as soon as
                 # the context outgrows the room it leaves
@@ -249,8 +269,12 @@ class Model:
         n = len(out)
         cancelled = bool(cancel is not None and cancel())
         metrics = Metrics(
+            name=self.spec.path.stem,
             prompt_tokens=n_prompt, tokens=n,
             prefill_seconds=prefill_s,
+            batches=-(-n_prompt // batch),
+            top_rate=top,
+            peak_memory=mx.get_peak_memory(),
             # prefill is the prompt through the first token, decode is everything after it
             decode_seconds=elapsed - prefill_s,
             cached_tokens=cached,
