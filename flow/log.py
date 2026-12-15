@@ -20,10 +20,24 @@ The levels, quietest first::
 
 import sys
 
+from .util import GRAY, RESET
+
 # quietest first; the value is the threshold a message must reach to be shown
 LEVELS = {"none": -1, "error": 0, "warning": 1, "info": 2, "debug": 3}
 
 _level = LEVELS["info"]
+_gray = False                     # gray mode: every line wrapped, so stdout stays normal
+
+
+def set_gray(gray: bool) -> None:
+    """Wrap every emitted line in gray, and end it with a reset -- the terminal's color state is
+    shared between stdout and stderr, so only a per-line reset keeps the answer on stdout normal."""
+    global _gray
+    _gray = bool(gray)
+
+
+def wrap(text: str) -> str:
+    return f"{GRAY}{text}{RESET}" if _gray else text
 
 
 def set_level(level) -> None:
@@ -45,7 +59,7 @@ def enabled(level: str) -> bool:
 
 def _emit(level: str, text: str) -> None:
     if _level >= LEVELS[level]:
-        print(text, file=sys.stderr, flush=True)
+        print(wrap(text), file=sys.stderr, flush=True)
 
 
 def error(text: str) -> None:

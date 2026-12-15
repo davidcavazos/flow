@@ -213,7 +213,8 @@ def physical_footprint_bytes() -> int | None:
 
 def say(text) -> None:
     """One line of progress, on stderr -- stdout is the report."""
-    print(text, file=sys.stderr, flush=True)
+    from . import log
+    print(log.wrap(text), file=sys.stderr, flush=True)
 
 
 _T0 = time.perf_counter()

@@ -140,7 +140,7 @@ def decode(tokens: int, seconds: float, top: float = 0.0, final: bool = False) -
     if not getattr(fp, "isatty", lambda: False)():     # a pipe gets one line per update
         log.info(text)
         return
-    fp.write("\r" + text + " " * max(0, _shown - len(text)))
+    fp.write("\r" + log.wrap(text + " " * max(0, _shown - len(text))))
     fp.flush()
     _shown = len(text)
     if final:                                          # end the line for whatever comes next

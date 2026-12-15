@@ -31,6 +31,7 @@ def add(sub, name):
 def run(args) -> int:
     settings = resolve(request=typed(args), model=args.model)
     log.set_level(settings.logging_level)
+    log.set_gray(True)                  # everything on stderr is gray; the answer alone is not
     from flow import engine
     engine.debug_performance = True     # the breakdowns are the point of a single run
     try:
@@ -61,8 +62,13 @@ def run(args) -> int:
     tick("loaded")
     print_metrics(memline())
 
-    progress.start(model.name or model.spec.path.stem, plan.context_size,
-                   plan.args.get("prefill_step_size"))
+    # the run reports the alias it was asked for; a path reports its stem
+    from flow.settings import models
+    name = args.model if args.model in models() else model.spec.path.stem
+    model.name = name
+    if model.apc is not None:
+        model.apc.flow_name = name
+    progress.start(name, plan.context_size, plan.args.get("prefill_step_size"))
     counter = progress.Counter(on_text=lambda text, last: print(text, end="", flush=True),
                                report=False)
     answer, metrics = model.chat([{"role": "user", "content": args.prompt}],
