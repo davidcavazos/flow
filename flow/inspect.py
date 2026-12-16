@@ -47,6 +47,9 @@ def sizes(spec: ModelSpec) -> ModelSpec:
     serve; the budget decides the rest at load."""
     candidates = spec.plan_streams()
     spec.stream_kinds = {n: k for n, k in candidates.items() if spec.stream_eligible(spec.tensors[n])}
+    # what the plan found and the codec gate turned away: an MoE this way is still an MoE, and the
+    # plan has to say its experts are resident rather than call the model dense
+    spec.resident_kinds = {n: k for n, k in candidates.items() if n not in spec.stream_kinds}
     blocked = sorted({candidates[n] for n in candidates if n not in spec.stream_kinds})
     if blocked:
         spec.notes.append(f"{'/'.join(blocked)} tensors are resident: the checkpoint is not "

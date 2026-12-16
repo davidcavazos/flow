@@ -85,12 +85,19 @@ class ModelPlan:
 
         # the expert cache: the most and the least it holds, as the context grows
         set_size = stream.sizes(spec).get("expert", 0)
+        resident_experts = sum(spec.tensors[n].nbytes
+                               for n, k in spec.resident_kinds.items() if k == "expert")
         if set_size:
             e_max = stream.expert_cache_max(spec, values)
             e_min = stream.expert_budget(spec, values, self.max_context)
             per_expert = set_size / (spec.summary()["experts"] or 1)
             out.append(f"        experts {human_bytes(e_max)} ({int(e_max // per_expert)}) to "
                        f"{human_bytes(e_min)} ({int(e_min // per_expert)}) as context grows")
+        elif resident_experts:
+            # the plan found experts and the codec gate kept them: they ride with the weights, which
+            # is not the same as a dense model having none
+            out.append(f"        {human_bytes(resident_experts)} experts resident -- the "
+                       f"checkpoint is not quantized, and the store serves codec bytes only")
         else:
             out.append("        no experts -- dense model")
 

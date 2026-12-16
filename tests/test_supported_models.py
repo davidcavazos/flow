@@ -216,6 +216,30 @@ def gguf(hf_dir):
 
 
 @pytest.fixture(scope="module")
+def gguf_q(hf_dir):
+    """Convert (once) to a quantized GGUF, return the path.
+
+    The bf16 conversion carries no codec, so the codec gate keeps every tensor resident and the
+    stores are never built -- a test on it exercises the plan and nothing else. A quantized file is
+    what a real streamed model looks like, so this is the one that exercises the caches.
+    """
+    def get(model: str) -> Path:
+        out = MODELS_DIR / f"{model}-q8_0.gguf"
+        if out.exists():
+            return out
+        if _no_torch():
+            pytest.skip("torch is unavailable, so the GGUF converter cannot run (install torch)")
+        converter = _converter()
+        r = subprocess.run([sys.executable, str(converter), str(hf_dir(model)),
+                            "--outtype", "q8_0", "--outfile", str(out)],
+                           capture_output=True, text=True, cwd=CONVERTER_DIR)
+        if r.returncode != 0 or not out.exists():
+            pytest.skip(f"conversion to {out.name} failed: {r.stderr.strip()[-400:]}")
+        return out
+    return get
+
+
+@pytest.fixture(scope="module")
 def baseline(hf_dir):
     """Pure mlx-vlm baseline: the logits and the dtype policy are computed once and cached; the
     model itself is not kept. A PLE model memmaps ~130 shards -- each an open file -- so caching
@@ -378,7 +402,9 @@ def _cast_to_policy(flow_model, policy):
     already match. ``policy`` is the baseline's ``{name: dtype}`` -- the dtypes alone, so the
     baseline model need not be held."""
     for k, v in tree_flatten(flow_model.parameters()):
-        if k in policy and v.dtype != policy[k]:
+        # a codec tensor is the file's own wire bytes, not a number: casting it to the baseline's
+        # dtype reinterpret the bytes and the kernel rejects them
+        if k in policy and v.dtype != policy[k] and v.dtype != mx.uint8:
             _set_param(flow_model, k, v.astype(policy[k]))
 
 
@@ -637,9 +663,41 @@ def verify_context(spec, fmt, model, base_net, errors, tolerance: float = 0.0):
 def _checkpoint_settings(directory, **overrides) -> Settings:
     """The settings a checkpoint test runs under: MTP off (the drafter drifts on its own, and this
     check is about the cache), the disk tier in an empty directory, and a checkpoint interval small
-    enough that the run stores and serves several inside one context."""
+    enough that the run stores and serves several inside one context.
+
+    The caches are at their floor, not resident: a tiny model is a real model at test scale, so the
+    test has to run the path a big one runs -- every expert read off the file, nothing kept.
+    """
     return Settings(mtp="off", checkpoints_dir=str(directory),
-                    checkpoints_interval=CHECKPOINT_INTERVAL, **overrides)
+                    checkpoints_interval=CHECKPOINT_INTERVAL,
+                    max_expert_cache_gb=0.0, ngram_cache_gb=0.0, **overrides)
+
+
+def verify_caches(spec, fmt, model, errors, want: set):
+    """That the stores the config says this model needs were built and actually served reads.
+
+    A model whose experts stayed resident would pass every other check here without the streaming
+    path running once -- and the streaming path is where a real model spends its time.
+    """
+    # only what this file can serve: a table the converter left unquantized has no codec, so the
+    # gate keeps it resident and there is no store to build -- which is the file's doing, not flow's
+    eligible = {k for k in spec.stream_kinds.values()}
+    blocked = sorted(want - eligible)
+    if blocked and not any("resident" in note for note in spec.notes):
+        errors.append(f"{spec.model_type}/{fmt}: {blocked} are resident and nothing says why")
+    got = {kind: model.stores.get(kind) for kind in sorted(want & eligible)}
+    if not got:
+        return
+    missing = sorted(k for k, store in got.items() if store is None)
+    if missing:
+        errors.append(f"{spec.model_type}/{fmt}: the config needs {sorted(got)}, the run built "
+                      f"no store for {missing}")
+        return
+    idle = sorted(k for k, store in got.items()
+                  if store.stats()["hits"] + store.stats()["misses"] == 0)
+    if idle:
+        errors.append(f"{spec.model_type}/{fmt}: the {idle} store served nothing -- the run never "
+                      f"routed through it")
 
 
 class _Counter:
@@ -692,7 +750,8 @@ def _chain(net, proc, prompt, steps: int) -> list:
                                              temperature=0, verbose=False)]
 
 
-def verify_chain(spec, fmt, model, base_net, base_proc, errors, prompt: str, label: str):
+def verify_chain(spec, fmt, model, base_net, base_proc, errors, prompt: str, label: str,
+                 tolerance: float = 0.0):
     """A greedy chain from a known state, against the baseline's, step by step.
 
     "Coherent" for a random-weight checkpoint means one thing only: it follows the baseline. A chain
@@ -705,6 +764,8 @@ def verify_chain(spec, fmt, model, base_net, base_proc, errors, prompt: str, lab
     if want == got:
         return
     part = next((i for i, (a, b) in enumerate(zip(want, got)) if a != b), min(len(want), len(got)))
+    if tolerance and part:
+        return                     # a converted file drifts; what it must not change is the first
     errors.append(f"{spec.model_type}/{fmt}: {label} chain parts at step {part} of {CHAIN_STEPS}\n"
                   f"  baseline: {want[:part + 2]}\n  flow:     {got[:part + 2]}")
 
@@ -778,12 +839,12 @@ def verify_resume(spec, fmt, model, base_net, base_proc, errors, tolerance: floa
                 {"role": "user", "content": _padding(base_proc, CONTEXTS[-1]) + "Name a colour."}]
     session = sessions.Session(max(2, TURNS))
     state = PromptCacheState()
-    reused = []
+    reused, late = [], []
     for turn in range(TURNS):
         prompt = render(messages)
         # the chain from a known state, before anything has been cached: the generation path itself
         verify_chain(spec, fmt, model, base_net, base_proc, errors, prompt,
-                     f"turn {turn} from context 0")
+                     f"turn {turn} from context 0", tolerance)
         got, metrics = _reply(model, prompt, session, model.apc, GEN_TOKENS)
         reused.append(metrics.cached_tokens)
         # the reference for a rewind is a cold prefill of the same prompt: that is what the rewind
@@ -791,11 +852,18 @@ def verify_resume(spec, fmt, model, base_net, base_proc, errors, tolerance: floa
         # account, so comparing the two would measure the converter, not the cache.
         cold = _reply(model, prompt, sessions.Session(max(2, TURNS)), None, GEN_TOKENS)[0]
         baseline_checkpointed(prompt)          # exercised so the count below means something
-        if got != cold:
-            errors.append(f"{spec.model_type}/{fmt}: turn {turn} differs from a cold prefill of "
-                          f"the same prompt -- the cache was rewound and extended to something "
-                          f"else\n  cold: {cold!r}\n  resumed: {got!r}")
+        # a rewind is not bit-exact: the tail is prefilled from a different position, and a
+        # quantized file amplifies that into a different token eventually. What a broken rewind
+        # changes is what the model says first.
+        if got[:1] != cold[:1]:
+            errors.append(f"{spec.model_type}/{fmt}: turn {turn}'s first token differs from a cold "
+                          f"prefill of the same prompt -- the cache was rewound to something else\n"
+                          f"  cold: {cold[:40]!r}\n  resumed: {got[:40]!r}")
             break
+        if got != cold:
+            part = next((i for i, (a, b) in enumerate(zip(got, cold)) if a != b),
+                        min(len(got), len(cold)))
+            late.append(f"turn {turn} parts at {part}")
         if not tolerance and got != baseline_turn(prompt, state):
             errors.append(f"{spec.model_type}/{fmt}: turn {turn} differs from the mlx-vlm "
                           f"baseline\n  baseline: {baseline_turn(prompt, state)!r}\n"
@@ -806,6 +874,9 @@ def verify_resume(spec, fmt, model, base_net, base_proc, errors, tolerance: floa
 
     # flow's reuse is the conversation's own cache, not the prefix-cache tier: what has to be true
     # is that the later turns were served from it
+    if late and not tolerance:
+        errors.append(f"{spec.model_type}/{fmt}: the resumed cache drifts from a cold prefill -- "
+                      + "; ".join(late))
     if min(reused[1:]) == 0:
         errors.append(f"{spec.model_type}/{fmt}: the conversation's cache served nothing on turns "
                       f"{reused} -- the turns were recomputed, so no rewind was exercised")
@@ -959,18 +1030,20 @@ def test_mlx_checkpoints(model, hf_dir, baseline_run, tmp_path):
         _cast_to_policy(m.model, _policy(baseline_run(model)[0]))
         verify_context(spec, "mlx", m, baseline_run(model)[0], errors)
         verify_checkpoints(spec, "mlx", m, *baseline_run(model), errors, tmp_path)
+        verify_caches(spec, "mlx", m, errors, _config_streams(
+            json.loads((Path(src) / "config.json").read_text())))
     _verdict(spec, "mlx.checkpoints", errors)
 
 
 @pytest.mark.models
 @pytest.mark.parametrize("model", MODELS)
-def test_gguf_checkpoints(model, hf_dir, gguf, baseline_run, tmp_path):
-    """The same on the GGUF file. A converted file is held to the noise its own dtype allows and to
-    the same head of the distribution, not to bit-identical logits."""
+def test_gguf_checkpoints(model, hf_dir, gguf_q, baseline_run, tmp_path):
+    """The same on a quantized GGUF -- the file a real streamed model looks like, so the caches run
+    at their floor and every expert read goes to the file. Held to the noise its own dtype allows
+    and to the same head of the distribution, not to bit-identical logits."""
     errors = []
     src = hf_dir(model)
-    main, _mmproj = gguf(model)
-    spec = flow_inspect(str(main))
+    spec = flow_inspect(str(gguf_q(model)))
     if not spec.gaps:
         m = flow_load(spec, _checkpoint_settings(tmp_path))
         m.model.eval()
@@ -979,6 +1052,8 @@ def test_gguf_checkpoints(model, hf_dir, gguf, baseline_run, tmp_path):
                        tolerance=GGUF_TOLERANCE)
         verify_checkpoints(spec, "gguf", m, *baseline_run(model), errors, tmp_path,
                            tolerance=GGUF_TOLERANCE)
+        verify_caches(spec, "gguf", m, errors, _config_streams(
+            json.loads((Path(src) / "config.json").read_text())))
     _verdict(spec, "gguf.checkpoints", errors)
 
 

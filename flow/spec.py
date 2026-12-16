@@ -81,6 +81,7 @@ class ModelSpec:
     streamable_bytes: int = 0                 # what can live on SSD instead
     streamed: list = field(default_factory=list)   # the names that could go to a store
     stream_kinds: dict = field(default_factory=dict)  # name -> the budget it answers to
+    resident_kinds: dict = field(default_factory=dict)  # name -> the kind a store could not serve
     supported: bool = False
     gaps: list = field(default_factory=list)  # what would stop `flow run` today
     notes: list = field(default_factory=list)  # anything flow patched or guessed
