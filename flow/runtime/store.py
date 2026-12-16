@@ -325,6 +325,14 @@ class Store:
         self.arenas.clear()
         self.hot.clear()
         self.free.clear()
+        # the staging buffers are keyed by the slot count, so a resize orphans every one of them:
+        # pinned and in the residency set, and nothing reads them again
+        for _arr, view in self._staging.values():
+            if self.residency and view.nbytes:
+                kq.residency_erase(_arr)
+            if self.pin and view.nbytes:
+                self.unpin_arena(view)
+        self._staging.clear()
         self.ids_memo = None
         import gc
         gc.collect()

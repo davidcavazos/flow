@@ -89,6 +89,16 @@ class ModelSpec:
 
     # -- pure queries -------------------------------------------------------------
 
+    def _list(self, key) -> list:
+        """A config key whose value is a list, looking through a nested ``text_config``. ``_cfg``
+        skips lists, so a key like ``layer_types`` -- which a multimodal wrapper keeps in the text
+        config -- has to be read here or it reads as empty and the model looks dense."""
+        for source in (self.config, self.config.get("text_config")):
+            value = (source or {}).get(key)
+            if isinstance(value, list):
+                return value
+        return []
+
     def _cfg(self, key, default=None):
         """A config key, looking through a nested ``text_config`` for the keys a multimodal wrapper
         keeps there. List and dict values are skipped -- they are not numbers."""
@@ -135,7 +145,7 @@ class ModelSpec:
         """The constant the hybrid layers hold: each non-per-token layer's recurrent state and its
         conv window, at f32 -- mlx quantizes the attention cache, not these. Config-derived and
         generic; a model without them reports 0."""
-        types = self.config.get("layer_types") or []
+        types = self._list("layer_types")
         n = len(types) - types.count("full_attention")
         if not n:
             return 0

@@ -60,6 +60,20 @@ class Run:
         return self.manager.store_exact_cache(token_ids, prompt_cache, **kw)
 
 
+def view_for(manager, tokenizer, prompt: str, settings: dict,
+             session=None, cancel=None) -> "Run":
+    """One request's view of the manager: the boundaries this prompt proves it needs, the subset the
+    disk tier keeps, the conversation's cache and the caller's cancel flag. The server builds one per
+    request; a test drives the same path, so the two cannot drift apart."""
+    bounds = boundaries(tokenizer, prompt, settings) if manager is not None else []
+    run = Run(manager)
+    run.flow_keep = set(bounds)
+    run.flow_disk = disk_set(bounds, settings)
+    run.flow_cancel = cancel
+    run.session = session
+    return run
+
+
 def install_hooks() -> None:
     """Every patch flow puts under mlx-vlm's prefix cache and memory accounting -- one entry point,
     each patch guarded so it lands once."""
@@ -152,7 +166,8 @@ def install_cancel() -> None:
 
     def store(self, token_ids, prompt_cache, **kw):
         ok = original(self, token_ids, prompt_cache, **kw)
-        cancel = self.manager.flow_cancel
+        # a manager built outside flow's own factory (a baseline, in a test) has no such flag
+        cancel = getattr(self.manager, "flow_cancel", None)
         if cancel is not None:
             # the pause hands the GIL over, and the event loop's news that the client hung up lands
             # in this boundary -- without it the worker is inside mlx through the whole batch

@@ -80,12 +80,9 @@ class App:
         manager = self.m.checkpoints.get(request.model)
         if manager is None:
             return {}
-        values = settings.to_dict()
-        bounds = checkpoints.boundaries(self.tokenizer_of(request), prompt, values)
-        run = checkpoints.Run(manager)      # this request's view: its boundaries and its cancel
-        run.flow_keep, run.flow_disk, run.flow_cancel = set(bounds), checkpoints.disk_set(
-            bounds, values), cancel
-        run.session = self.m.sessions[request.model]
+        run = checkpoints.view_for(manager, self.tokenizer_of(request), prompt,
+                                   settings.to_dict(),
+                                   session=self.m.sessions[request.model], cancel=cancel)
         return {"apc_manager": run}
 
     def notice(self, request, name: str, prompt: str) -> None:

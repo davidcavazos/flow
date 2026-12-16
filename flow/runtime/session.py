@@ -35,11 +35,14 @@ class Session:
     def mark(self, length: int, prompt_cache) -> None:
         """Record the state at a boundary that a trim cannot undo -- the recurrent state.
 
-        Only the list is copied. mlx arrays are replaced, never written in place, so the arrays
-        themselves are shared -- a mark keeps the ones this boundary produced alive, and nothing
-        else.
+        Through the cache's own snapshot, because an untrimmable cache is more than its arrays: an
+        ``ArraysCache`` also carries ``lengths`` and ``left_padding``, and a mark that keeps only
+        the arrays restores a state whose lengths belong to a later position. The snapshot holds
+        references, and mlx arrays are replaced, never written in place -- a mark keeps the ones
+        this boundary produced alive, and nothing else.
         """
-        self.marks[length] = {i: list(entry.cache) for i, entry in enumerate(prompt_cache)
+        self.marks[length] = {i: entry.prefix_cache_snapshot()
+                              for i, entry in enumerate(prompt_cache)
                               if not entry.is_trimmable()}
         while len(self.marks) > self.limit:
             self.marks.popitem(last=False)
@@ -59,8 +62,9 @@ class Session:
         marked = self.marks[length]
         for i, entry in enumerate(self.state.cache):
             if i in marked:
-                entry.cache = marked[i]
-            if drop:
+                # restored to ``length`` by the mark: trimming it again would go past the boundary
+                entry.prefix_cache_restore(marked[i])
+            elif drop:
                 self._trim(entry, drop)
         self.state.token_ids = self.state.token_ids[:length]
 

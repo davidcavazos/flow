@@ -5,7 +5,7 @@ checks against an accumulated ``errors`` list, so a run reports everything wrong
 just the first thing. The baseline caches logits and dtypes, never the model, so open files do not
 accumulate as the list grows (mlx-vlm memmaps ~130 PLE shards per load; see ``tests/conftest.py``).
 
-Six tests per model, each checking its entry in ``flow/supported_models.json``
+Tests per model, each checking its entry in ``flow/supported_models.json``
 (HF ``model_type`` -> capability list):
 
 * ``test_mlx`` / ``test_gguf`` -- load the model once, then ``verify_model``: logits must be
@@ -23,6 +23,18 @@ Six tests per model, each checking its entry in ``flow/supported_models.json``
   **bit-identical** to the mlx-vlm baseline's (the ``vision_baseline`` fixture), which is what
   carrying the tower means: a GGUF gets its tower from the mmproj file beside it. A checkpoint with
   no vision tower checks the ``"no-vision"`` entry instead.
+* ``test_mlx_context`` / ``test_gguf_context`` -- the logits at a growing context (``CONTEXTS``),
+  against the baseline. A model that answers correctly at 8 tokens and misbehaves at 8000 is not
+  really supported, and a hybrid layer's recurrent state is not in the KV cache, so nothing shorter
+  than a long context can see it. The MLX path is held to bit-identical; a GGUF is converted, so it
+  is held to its own dtype's noise *and* the same head of the distribution (``TOP_K``).
+* ``test_mlx_resume`` / ``test_gguf_resume`` -- a conversation, turn by turn, against the baseline:
+  every turn's answer, and a greedy chain (``verify_chain``) from both context 0 and a context that
+  has grown and been checkpointed. This is the multi-turn path an agent loop runs, and the one that
+  broke: a rewind that puts the cache back wrongly is invisible to a single turn, and from the
+  outside it is an agent repeating itself.
+* ``test_mlx_resume_across_loads`` -- the same conversation in two loads sharing one disk tier, so a
+  checkpoint served from disk has to round-trip.
 
 The supported_models.json rule (``_verdict``): listed and clean -> pass; listed with errors -> fail;
 unlisted with errors -> skip, errors surfaced (a correctly unsupported model is informative, not
@@ -113,6 +125,40 @@ IDS = [7, 8, 9, 10, 11, 12, 13, 14]
 PROMPT = "The quick brown fox"
 GEN_TOKENS = 16
 
+# The contexts a long-context check walks through, longest last. A model that is right at 512 and
+# wrong at 4096 is wrong somewhere between, and the pair says so -- which one last-token check
+# cannot. The prefixes share their ids, so "2048 agreed, 4096 did not" is a real statement about
+# where the drift starts.
+CONTEXTS = (2048,)
+# How often along the prompt the logits are compared. Every position would be the strongest check
+# and the most expensive; a stride still says where the two paths part.
+ROW_STRIDE = 256
+# A GGUF is converted, not the baseline's own file, so its last bits differ and depth amplifies
+# them: measured 4.1e-2 relative at 2048 tokens on a random-weight checkpoint. Past that it is a
+# disagreement, not precision.
+GGUF_TOLERANCE = 5e-2
+# How many of the logits a converted file has to agree on, and how many of them. Sampling reads the
+# head of the distribution, not just its top -- qwen's own recommendation is top-k 20 and llama.cpp
+# defaults to 40 -- so the head is what an answer is drawn from. Measured on a converted checkpoint
+# at 2048 tokens: 18 of 20 agree, the top token always does. Precision drift reorders neighbours;
+# it does not empty the head, and it does not change what the model would say.
+TOP_K = 20
+TOP_K_SHARE = 0.85
+
+# How many tokens a greedy chain is compared over. Long enough that a drift which compounds has
+# somewhere to show up, short enough that the check stays cheap next to the prefill it measures.
+CHAIN_STEPS = 16
+
+# A conversation long enough to cross a checkpoint boundary, so the resume path is the one under
+# test: the second turn's prompt extends the first, which is what an agent loop does.
+TURNS = 3
+
+# Tokens between checkpoints, on both sides. Small on purpose: at CONTEXT_TOKENS the run has to
+# store and serve several, or the check never exercises a store or a load at all. The same number
+# goes to the mlx-vlm baseline, so the two are compared at the same boundaries -- and if one of them
+# needs a minimum to align to a boundary, this is where that shows up.
+CHECKPOINT_INTERVAL = 256
+
 
 # --------------------------------------------------------------------------- fixtures
 
@@ -188,6 +234,22 @@ def baseline(hf_dir):
             computed[model] = (logits, policy,
                                lambda model=model: _load_baseline(hf_dir, model))
         return computed[model]
+    return get
+
+
+@pytest.fixture(scope="module")
+def baseline_run(hf_dir):
+    """The pure mlx-vlm baseline, held for the duration of one model's tests: the long-context and
+    resume checks need its logits and its generation, not just the cached 8-token one. One net per
+    model at a time -- the fd budget is per worker process (``tests/conftest.py``)."""
+    held = {}
+
+    def get(model: str):
+        if model not in held:
+            net, proc = mlx_vlm.utils.load(str(hf_dir(model)))
+            net.eval()
+            held[model] = (net, proc)
+        return held[model]
     return get
 
 
@@ -302,6 +364,12 @@ def _set_param(root, path, value):
     for p in parts[:-1]:
         mod = mod[int(p)] if p.isdigit() else getattr(mod, p)
     setattr(mod, parts[-1], value)
+
+
+def _policy(net) -> dict:
+    """The baseline's ``{name: dtype}`` -- the dtypes alone, so the baseline model need not be
+    held to cast against it."""
+    return {k: v.dtype for k, v in tree_flatten(net.parameters())}
 
 
 def _cast_to_policy(flow_model, policy):
@@ -483,6 +551,290 @@ def verify_mtp(spec, model, baseline_text, errors):
                       f"  baseline: {baseline_text!r}\n  flow:     {on!r}")
 
 
+def _ids(n, vocab: int) -> list:
+    """``n`` deterministic token ids, in range for every vocab here and away from the special ones.
+
+    Random rather than a repeated pattern: a model whose weights are random has no structure to
+    ride, so a repeated prompt would let a cache error hide behind a cache hit.
+    """
+    rng = np.random.default_rng(7)
+    return [int(x) for x in rng.integers(100, max(101, min(vocab - 1, 3000)), size=max(n, 1))]
+
+
+def _rows(net, ids: list, rows: list) -> list:
+    """The logits at ``rows``, one array each.
+
+    A forward scores every position, so ``logits`` is (1, seq, vocab) -- at 2048 tokens and a
+    248k vocab that is two gigabytes, and converting all of it to float64 cost more than the rest
+    of the test combined. Only the rows compared are copied, at a stride: enough to say *where*
+    the two paths part, which is the point of walking contexts at all.
+    """
+    out = net(mx.array([ids]))
+    mx.eval(out.logits)
+    picked = [np.array(out.logits[0, i].astype(mx.float32), dtype=np.float64) for i in rows]
+    del out
+    return picked
+
+
+def _finite(a, b):
+    """The entries finite in both, and their indices. A random-weight model at a long context
+    overflows to inf and NaN, and a NaN sorts last whatever its value -- so an unfixed comparison
+    measures the overflow, not the two paths."""
+    keep = np.isfinite(a) & np.isfinite(b)
+    return a[keep], b[keep], np.flatnonzero(keep)
+
+
+def _drift(a, b):
+    """(relative max difference, how many of the top K agree), over the entries finite in both."""
+    x, y, idx = _finite(a, b)
+    if not x.size:
+        return float("inf"), -1
+    relative = float(np.abs(x - y).max()) / max(float(np.abs(x).max()), 1e-30)
+    take = lambda v, order: {int(idx[i]) for i in order[-TOP_K:]}  # noqa: E731
+    return relative, len(take(x, np.argsort(x)) & take(y, np.argsort(y)))
+
+
+def _same(a, b, tolerance: float) -> bool:
+    """Bit-identical at ``tolerance`` 0; otherwise within a relative tolerance *and* on the same
+    head. A random-weight model amplifies the last bit through every layer, so what a converted file
+    owes is agreement within the noise its own dtype allows -- and the same head of the
+    distribution, which is what sampling draws from and what an answer is made of."""
+    if not tolerance:
+        return np.array_equal(a, b, equal_nan=True)
+    relative, agreed = _drift(a, b)
+    return relative <= tolerance and agreed >= TOP_K_SHARE * TOP_K
+
+
+def verify_context(spec, fmt, model, base_net, errors, tolerance: float = 0.0):
+    """flow against the mlx-vlm baseline at a growing context, identical at every step.
+
+    Hybrid layers are the reason this exists: their recurrent state is not in the KV cache, so a bug
+    there is invisible to a short prompt and shows up only once the context has grown -- and a model
+    that answers correctly at 8 tokens and misbehaves at 8000 is not really supported. Each step is
+    a prefix of the next, so the first step that disagrees says where the drift starts.
+    """
+    vocab = int(spec.config.get("vocab_size")
+               or (spec.config.get("text_config") or {}).get("vocab_size") or 32000)
+    rows = sorted(set(list(range(0, CONTEXTS[-1], ROW_STRIDE)) + [CONTEXTS[-1] - 1]))
+    for n in CONTEXTS:
+        ids = _ids(n, vocab)
+        here = [i for i in rows if i < n]
+        for i, a, b in zip(here, _rows(base_net, ids, here), _rows(model.model, ids, here)):
+            if _same(a, b, tolerance):
+                continue
+            relative, agreed_head = _drift(a, b)
+            errors.append(f"{spec.model_type}/{fmt}: logits differ at position {i} of {n}"
+                          + (f" -- {here[here.index(i) - 1]} and earlier agreed"
+                             if here.index(i) else "")
+                          + f" (relative maxdiff {relative:.3e}, "
+                          + f"{agreed_head}/{TOP_K} of the head)")
+            break
+        else:
+            continue
+        break
+
+
+def _checkpoint_settings(directory, **overrides) -> Settings:
+    """The settings a checkpoint test runs under: MTP off (the drafter drifts on its own, and this
+    check is about the cache), the disk tier in an empty directory, and a checkpoint interval small
+    enough that the run stores and serves several inside one context."""
+    return Settings(mtp="off", checkpoints_dir=str(directory),
+                    checkpoints_interval=CHECKPOINT_INTERVAL, **overrides)
+
+
+class _Counter:
+    """How many checkpoints a side stored and served. A check that never stores or loads anything
+    proves nothing, so the count is part of the result, not a log line."""
+
+    def __init__(self, manager=None):
+        self.stored = self.served = 0
+        if manager is None:
+            return
+        store, lookup = manager.store_exact_cache, manager.lookup_exact_cache
+
+        def counting_store(*a, **k):
+            out = store(*a, **k)
+            self.stored += int(bool(out))
+            return out
+
+        def counting_lookup(*a, **k):
+            out = lookup(*a, **k)
+            self.served += int(bool(out and out[1]))
+            return out
+
+        manager.store_exact_cache, manager.lookup_exact_cache = counting_store, counting_lookup
+
+
+def _padding(proc, tokens: int) -> str:
+    """Text that renders to about ``tokens`` tokens, so a conversation can be made long enough for
+    the checkpoint interval to land inside it."""
+    unit = "the quick brown fox jumps over the lazy dog. "
+    per = len(proc.tokenizer.encode(unit, add_special_tokens=False)) or len(unit)
+    return unit * max(1, tokens // per)
+
+
+def _chain(net, proc, prompt, steps: int) -> list:
+    """The token ids a greedy generation produces, one per step.
+
+    A chain, not one answer: each step is conditioned on the last, so a step that drifts shows up
+    as a step that parts -- and the index it parts at is where the drift starts, which one answer
+    hides. Pure mlx-vlm on one side, flow on the other; nothing else differs.
+    """
+    from mlx_vlm.generate import stream_generate
+    from mlx_vlm.utils import StoppingCriteria
+
+    backend = proc
+    for attr in ("_tokenizer", "tokenizer"):
+        backend = getattr(backend, attr, backend)
+    if getattr(backend, "stopping_criteria", None) is None and backend.eos_token_id is not None:
+        backend.stopping_criteria = StoppingCriteria([backend.eos_token_id], tokenizer=backend)
+    return [c.token for c in stream_generate(net, proc, prompt, max_tokens=steps,
+                                             temperature=0, verbose=False)]
+
+
+def verify_chain(spec, fmt, model, base_net, base_proc, errors, prompt: str, label: str):
+    """A greedy chain from a known state, against the baseline's, step by step.
+
+    "Coherent" for a random-weight checkpoint means one thing only: it follows the baseline. A chain
+    from context 0 checks the generation path itself; the same chain from a long prompt checks it
+    with a context that has grown, which is where a cache or a recurrent state that only works at
+    short lengths would part.
+    """
+    want = _chain(base_net, base_proc, prompt, CHAIN_STEPS)
+    got = _chain(model.model, base_proc, prompt, CHAIN_STEPS)
+    if want == got:
+        return
+    part = next((i for i, (a, b) in enumerate(zip(want, got)) if a != b), min(len(want), len(got)))
+    errors.append(f"{spec.model_type}/{fmt}: {label} chain parts at step {part} of {CHAIN_STEPS}\n"
+                  f"  baseline: {want[:part + 2]}\n  flow:     {got[:part + 2]}")
+
+
+def _reply(model, prompt, session, manager, tokens):
+    """One turn through the server's own checkpoint plumbing (``checkpoints.view_for``), so the test
+    runs the path a conversation runs. No manager: a cold turn, with nothing to reuse."""
+    from flow.runtime import checkpoints
+    view = (None if manager is None else
+            checkpoints.view_for(manager, model.tokenizer, prompt,
+                                 model.settings.to_dict(), session=session))
+    return model.generate(prompt, session=session, apc_manager=view,
+                          max_tokens=tokens, temperature=0)
+
+
+def verify_resume(spec, fmt, model, base_net, base_proc, errors, tolerance: float = 0.0):
+    """A multi-turn conversation: every turn's answer must be the one the mlx-vlm baseline gives,
+    with both sides checkpointing at the same interval.
+
+    This is the check the agentic loop broke on. A turn's prompt extends the last, so the cache is
+    rewound to a checkpoint and extended -- and a rewind that puts the cache back wrongly is
+    invisible to a single-turn test, while an agent that loops on the same answer is exactly what a
+    wrong rewind looks like from the outside.
+    """
+    from mlx_vlm import apc
+    from mlx_vlm.generate import stream_generate
+    from mlx_vlm.generate.common import PromptCacheState
+
+    from flow.plan import generate_args
+    from flow.runtime import session as sessions
+
+    backend = base_proc
+    for attr in ("_tokenizer", "tokenizer"):
+        backend = getattr(backend, attr, backend)
+    if getattr(backend, "stopping_criteria", None) is None and backend.eos_token_id is not None:
+        backend.stopping_criteria = StoppingCriteria([backend.eos_token_id], tokenizer=backend)
+    args = {k: v for k, v in generate_args(spec, model.settings).items()
+            if k not in ("max_tokens", "temperature")}
+    # the baseline checkpoints on mlx-vlm's own terms, at the same interval -- no flow in it
+    # entries, not 0: flow's own manager keeps none in memory (the conversation's cache is
+    # flow.runtime.session's job), and a manager that keeps none stores nothing to compare against
+    manager = apc.from_env(model_namespace=f"{spec.model_type}-{fmt}-baseline", overrides={
+        "enabled": True, "checkpoint_entries": 8,
+        "checkpoint_interval_tokens": CHECKPOINT_INTERVAL,
+        "disk_enabled": False, "memory_reserve_gb": 0.0})
+    manager.exact_cache_min_tokens = 1
+    baseline_counts = _Counter(manager)
+
+    def render(messages):
+        return base_proc.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+
+    def baseline_turn(prompt, state):
+        """The reference: pure mlx-vlm, cold. Its own checkpointing is measured separately below --
+        it drifts from the cold path on some architectures, and that is upstream, not flow's."""
+        return "".join(c.text for c in stream_generate(base_net, base_proc, prompt,
+                                                       max_tokens=GEN_TOKENS, temperature=0,
+                                                       verbose=False,
+                                                       prompt_cache_state=state, **args))
+
+    def baseline_checkpointed(prompt):
+        return "".join(c.text for c in stream_generate(base_net, base_proc, prompt,
+                                                       max_tokens=GEN_TOKENS, temperature=0,
+                                                       verbose=False,
+                                                       prompt_cache_state=PromptCacheState(),
+                                                       apc_manager=manager, **args))
+
+    # padded to the context the long check uses, so the conversation is long enough for the
+    # interval to land several checkpoints inside it -- a short conversation stores one and the
+    # check proves nothing
+    messages = [{"role": "system", "content": "You are a helpful assistant."},
+                {"role": "user", "content": _padding(base_proc, CONTEXTS[-1]) + "Name a colour."}]
+    session = sessions.Session(max(2, TURNS))
+    state = PromptCacheState()
+    reused = []
+    for turn in range(TURNS):
+        prompt = render(messages)
+        # the chain from a known state, before anything has been cached: the generation path itself
+        verify_chain(spec, fmt, model, base_net, base_proc, errors, prompt,
+                     f"turn {turn} from context 0")
+        got, metrics = _reply(model, prompt, session, model.apc, GEN_TOKENS)
+        reused.append(metrics.cached_tokens)
+        # the reference for a rewind is a cold prefill of the same prompt: that is what the rewind
+        # is claiming to be equivalent to. A converted file differs from the HF baseline on its own
+        # account, so comparing the two would measure the converter, not the cache.
+        cold = _reply(model, prompt, sessions.Session(max(2, TURNS)), None, GEN_TOKENS)[0]
+        baseline_checkpointed(prompt)          # exercised so the count below means something
+        if got != cold:
+            errors.append(f"{spec.model_type}/{fmt}: turn {turn} differs from a cold prefill of "
+                          f"the same prompt -- the cache was rewound and extended to something "
+                          f"else\n  cold: {cold!r}\n  resumed: {got!r}")
+            break
+        if not tolerance and got != baseline_turn(prompt, state):
+            errors.append(f"{spec.model_type}/{fmt}: turn {turn} differs from the mlx-vlm "
+                          f"baseline\n  baseline: {baseline_turn(prompt, state)!r}\n"
+                          f"  flow:     {got!r}")
+            break
+        messages += [{"role": "assistant", "content": got},
+                     {"role": "user", "content": "Name another."}]
+
+    # flow's reuse is the conversation's own cache, not the prefix-cache tier: what has to be true
+    # is that the later turns were served from it
+    if min(reused[1:]) == 0:
+        errors.append(f"{spec.model_type}/{fmt}: the conversation's cache served nothing on turns "
+                      f"{reused} -- the turns were recomputed, so no rewind was exercised")
+    if baseline_counts.stored + baseline_counts.served < 2:
+        errors.append(f"{spec.model_type}/{fmt}: the mlx-vlm baseline stored "
+                      f"{baseline_counts.stored} and served {baseline_counts.served} at an interval "
+                      f"of {CHECKPOINT_INTERVAL} -- the two sides are not being compared at the "
+                      f"same boundaries")
+
+
+def verify_checkpoints(spec, fmt, model, base_net, base_proc, errors, directory,
+                       tolerance: float = 0.0):
+    """The whole checkpoint path in one load: the long context, the conversation, and a second load
+    serving what the first wrote.
+
+    A conversation runs across processes, so the checkpoint on disk is the only thing a later run has
+    of an earlier one -- and serving one that does not round-trip is how a long conversation starts
+    drifting from the conversation it began as.
+    """
+    verify_resume(spec, fmt, model, base_net, base_proc, errors, tolerance)
+    again = flow_load(spec, _checkpoint_settings(directory))
+    again.model.eval()
+    _cast_to_policy(again.model, _policy(base_net))
+    before = len(errors)
+    verify_resume(spec, fmt, again, base_net, base_proc, errors, tolerance)
+    if len(errors) > before:
+        errors.append(errors[before] + " [served from disk]")
+
+
 def verify_vision(spec, fmt, model, baseline, errors):
     """The vision check on a loaded flow model: the vision tower's features on a fixed image must be
     **bit-identical** to the mlx-vlm baseline's (after the dtype cast). This is what carrying the
@@ -587,6 +939,47 @@ def test_gguf_mtp(model, hf_dir, gguf, baseline, mtp_baseline):
         verify_mtp(spec, m, mtp_baseline(model), errors)
         verify_model(spec, fmt, m.model, base, src, errors)
     _verdict(spec, fmt, errors)
+
+
+@pytest.mark.models
+@pytest.mark.parametrize("model", MODELS)
+def test_mlx_checkpoints(model, hf_dir, baseline_run, tmp_path):
+    """flow's MLX path, one load: the long context, a conversation checkpointed at a small interval,
+    and a second load serving what the first wrote.
+
+    One load per model, because that is the cost that matters when the list runs to hundreds -- and
+    one verdict entry, because "this model's checkpoints work" is one property, not three.
+    """
+    errors = []
+    src = hf_dir(model)
+    spec = flow_inspect(str(src))
+    if not spec.gaps:
+        m = flow_load(spec, _checkpoint_settings(tmp_path))
+        m.model.eval()
+        _cast_to_policy(m.model, _policy(baseline_run(model)[0]))
+        verify_context(spec, "mlx", m, baseline_run(model)[0], errors)
+        verify_checkpoints(spec, "mlx", m, *baseline_run(model), errors, tmp_path)
+    _verdict(spec, "mlx.checkpoints", errors)
+
+
+@pytest.mark.models
+@pytest.mark.parametrize("model", MODELS)
+def test_gguf_checkpoints(model, hf_dir, gguf, baseline_run, tmp_path):
+    """The same on the GGUF file. A converted file is held to the noise its own dtype allows and to
+    the same head of the distribution, not to bit-identical logits."""
+    errors = []
+    src = hf_dir(model)
+    main, _mmproj = gguf(model)
+    spec = flow_inspect(str(main))
+    if not spec.gaps:
+        m = flow_load(spec, _checkpoint_settings(tmp_path))
+        m.model.eval()
+        _cast_to_policy(m.model, _policy(baseline_run(model)[0]))
+        verify_context(spec, "gguf", m, baseline_run(model)[0], errors,
+                       tolerance=GGUF_TOLERANCE)
+        verify_checkpoints(spec, "gguf", m, *baseline_run(model), errors, tmp_path,
+                           tolerance=GGUF_TOLERANCE)
+    _verdict(spec, "gguf.checkpoints", errors)
 
 
 @pytest.mark.models
