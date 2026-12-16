@@ -24,6 +24,41 @@ def _gather(x, slots, weight, scales, bias, codec):
 
 GATHER = mx.compile(_gather)
 
+# below this many rows per expert the segment kernel's fixed tile costs more than the per-row
+# gather saves; measured crossover is a few rows per expert, so the floor is generous
+SEG_MIN_ROWS_PER_EXPERT = 4
+
+
+def _seg(x, slots, weight, scales, bias, codec, x_rows):
+    """One GEMM per expert segment over expert-sorted ``slots``, where :func:`_gather` runs one
+    matvec per row. 1.4-1.6x faster on a wide call; the tile map is built on the GPU, no host sync.
+    """
+    tiles = kq.seg_tile_rows(x.shape[0], weight.shape[0], x.shape[-1], codec)
+    maps = kq.expert_tile_map(slots, weight.shape[0], tile_rows=tiles)
+    y = kq.gather_qmm_seg(x, weight, scales, codec, *maps, tile_rows=tiles, x_rows=x_rows)
+    return y if bias is None else y + mx.expand_dims(bias[slots], -2)
+
+
+SEG = mx.compile(_seg)
+
+
+def matmul(x, slots, weight, scales, bias, codec, x_rows):
+    """A gathered matmul over wire bytes: one GEMM per expert segment when the call is wide enough
+    to tile and its slots ascend, one matvec per row otherwise. ``slots`` and ``x_rows`` are host
+    lists -- the slot order is the kernel's precondition, and reading it off the GPU would sync.
+    """
+    rows, width = len(slots), x.shape[-1]
+    x = x.reshape(-1, width)
+    if (rows > 1 and all(a <= b for a, b in zip(slots, slots[1:]))
+            and rows >= SEG_MIN_ROWS_PER_EXPERT * weight.shape[0]
+            and mx.metal.is_available() and mx.default_device() == mx.Device(mx.gpu)):
+        return SEG(x, mx.array(slots, dtype=mx.uint32), weight, scales, bias, codec,
+                   None if x_rows is None else mx.array(x_rows, dtype=mx.int32))
+    if x_rows is not None:
+        x = mx.take(x, mx.array(x_rows, dtype=mx.int32), axis=0)
+    return GATHER(x[:, None], mx.array(slots, dtype=mx.uint32),
+                  weight, scales, bias, codec).reshape(rows, -1)
+
 
 class ReorderedKQuantLinear(KQuantLinear):
     """A kquant leaf that keeps the file's own wire bytes and applies the converter's reorder to the
@@ -96,8 +131,6 @@ class StreamingSwitch(KQuantSwitchLinear):
         ids = self.store.host_ids(indices)
         shape = mx.array(indices).shape
         xflat = x.reshape(-1, x.shape[-1])
-        if x_rows is not None:
-            xflat = mx.take(xflat, mx.array(x_rows).reshape(-1), axis=0)
         # which activation row each pair uses: one per pair when the call handed us sorted rows,
         # one per token broadcast over its experts otherwise
         paired = xflat.shape[0] == len(ids)
@@ -119,9 +152,8 @@ class StreamingSwitch(KQuantSwitchLinear):
         def gather(experts, pairs, parity):
             weight, _ = self.store.staging(self.tname, parity)
             pos = {e: k for k, e in enumerate(experts)}   # expert -> its slot in the staging buffer
-            return GATHER(mx.take(xflat, mx.array([pair_row[p] for p in pairs]), axis=0)[:, None, :],
-                          mx.array([pos[int(ids[p])] for p in pairs], dtype=mx.uint32),
-                          weight, self.scales, self.get("bias"), self.kquant_type)
+            return matmul(xflat, [pos[int(ids[p])] for p in pairs], weight, self.scales,
+                          self.get("bias"), self.kquant_type, [pair_row[p] for p in pairs])
 
         if ahead <= 0:
             # synchronous: read each fit, then gather it -- the no-overlap baseline to A/B against
