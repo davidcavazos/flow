@@ -106,7 +106,11 @@ class ModelPlan:
         out.append(f"        checkpoints {human_bytes(chk)} ({marks}), "
                    f"{human_bytes(chk // marks)}/checkpoint")
 
-        out.append(f"        prefill_batch_size {stream.prefill_batch(spec, values)}")
+        # the chunk is not free: its activations are the one cost the file cannot state, and they
+        # are what makes a large prefill_batch_size trade against the expert cache
+        act = stream.prefill_act(spec, values)
+        out.append(f"        prefill_batch_size {stream.prefill_batch(spec, values)}, "
+                   f"{human_bytes(act)} of activations")
 
         # prefill_batch_size is derived when unset, so the plan shows the resolved chunk the run
         # will use, not just what was asked for

@@ -47,25 +47,41 @@ def test_a_single_row_table_at_a_zero_budget_gets_a_staging_arena():
 def test_the_expert_cache_is_clamped_at_both_ends():
     s = spec({EXPERTS.name: "expert"})
     size, floor = stream.sizes(s)["expert"], stream.minimum(s, {"min_slots": 16})["expert"]
-    # a 100 MB pool and a 1 MB block leave a 99 MB ceiling, between the floor and the set
     base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1}
+    # the pool is what the limit leaves after the resident set and the prefill chunk's activations,
+    # so the ceiling is measured against it rather than against the limit
+    pool = stream.pool(s, base)
+    middle = (floor + pool) // 2                            # between the floor and the ceiling
     ask = lambda gb: stream.expert_cache_max(s, {**base, "max_expert_cache_gb": gb})  # noqa: E731
-    assert floor < int(0.05e9) < size                       # the middle is between the two ends
+    assert floor < middle < size
     assert ask(0.005) == floor                              # under the floor: raised to it
-    assert ask(0.05) == int(0.05e9)                         # between: what it says
-    assert ask(99) == int(0.1e9) - int(1e6)                 # over: capped at the pool less a block
+    assert ask(middle / 1e9) == middle                      # between: what it says
+    assert ask(99) == pool - int(1e6)                       # over: capped at the pool less a block
+
+
+def test_the_prefill_activations_come_out_of_the_pool():
+    """The chunk's activations are reserved, not borrowed: the pool is what is left after them."""
+    s = spec({EXPERTS.name: "expert"})
+    base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1}
+    act = stream.prefill_act(s, base)
+    assert act > 0
+    assert stream.pool(s, base) == stream._pool_raw(s, base) - act
+    # and the cost ledger charges them, so the fit check sees them
+    assert stream.cost(s, base)["prefill"] == act
 
 
 def test_the_expert_cache_shrinks_as_the_context_grows():
     s = spec({EXPERTS.name: "expert"})
     base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1}
+    pool = stream.pool(s, base)
     # the staging buffers and the cache share the pool: the cache is what staging leaves
     # (pool / (read_ahead + 2)), and as the KV grows it drops whole blocks, to the floor
-    assert stream.budgets(s, base)["expert"] == int(0.1e9) // 4
+    assert stream.budgets(s, base)["expert"] == max(pool // 4,
+                                                   stream.minimum(s, base)["expert"])
     per_token = stream.per_token(s, base)
     grown = {**base, "memory_limit_gb": 0.1}
     # enough context that the KV eats most of the pool: the cache drops toward the floor
-    ctx = int((0.1e9 - stream.minimum(s, base)["expert"]) / per_token)
+    ctx = int((pool - stream.minimum(s, base)["expert"]) / per_token)
     assert stream.expert_budget(s, grown, ctx) == stream.minimum(s, base)["expert"]
 
 

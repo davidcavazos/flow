@@ -38,10 +38,18 @@ from . import experts, partition, store
 
 _capped: set = set()          # expert-cache ceilings already warned about, so the warning is once
 
-# the prefill chunk's transient activations are the one cost the budget cannot pin down (they
-# depend on what mlx allocates per step); this rough multiple of the hidden size estimates them per
-# token, so prefill_batch can size the chunk to the headroom (see prefill_batch)
-PREFILL_ACT_PER_HIDDEN = 128
+# the transient activations a prefill chunk allocates, per token per hidden dim. Measured on a
+# 40-layer MoE at hidden 2048: ~2 MB per token of batch, rising linearly to ~1024 and then flat as
+# mlx reuses the buffers -- so this over-states a large chunk, which is the safe direction for a
+# budget. It is the one cost the file cannot state, and the reason a large prefill_batch_size is
+# not free.
+PREFILL_ACT_PER_HIDDEN = 1024
+
+
+def prefill_act(spec, settings: dict) -> int:
+    """The activations the prefill chunk allocates, in bytes: its tokens x the hidden size."""
+    hidden = spec.summary()["hidden"] or 1
+    return prefill_batch(spec, settings) * hidden * PREFILL_ACT_PER_HIDDEN
 
 
 def sizes(spec) -> dict:
@@ -163,12 +171,9 @@ def checkpoint_bytes(spec, settings: dict) -> int:
     return n * spec.kv_state_bytes()
 
 
-def pool(spec, settings: dict, resident: Optional[int] = None):
-    """The expert/context pool: what the memory limit leaves for the expert cache and the KV
-    together, after the resident set (vision and MTP counted only when loaded), the hybrid layers'
-    constant state, the n-gram cache and the conversation's checkpoints. ``None`` when there is no
-    limit -- no pool to divide, the expert cache is fixed. ``resident`` overrides the loaded
-    resident (the MTP decision measures the pool before MTP is added)."""
+def _pool_raw(spec, settings: dict, resident: Optional[int] = None):
+    """The pool before the prefill activations are taken out of it -- what :func:`prefill_batch`
+    sizes a chunk against, so the two cannot recurse."""
     limit = settings.get("memory_limit_gb")
     if not limit:
         return None
@@ -176,6 +181,34 @@ def pool(spec, settings: dict, resident: Optional[int] = None):
         resident = resident_loaded(spec, settings)
     return (int(limit * 1e9) - resident - spec.kv_state_bytes()
             - ngram_budget(spec, settings) - checkpoint_bytes(spec, settings))
+
+
+# are we already inside a pool? :func:`prefill_act` sizes a chunk from the pool, and the pool's
+# resident set goes through the MTP decision, which measures the pool -- so the two would recurse.
+# Inside that excursion the reservation is skipped: the MTP decision does not need it.
+_in_pool = False
+
+
+def pool(spec, settings: dict, resident: Optional[int] = None):
+    """The expert/context pool: what the memory limit leaves for the expert cache and the KV
+    together, after the resident set (vision and MTP counted only when loaded), the hybrid layers'
+    constant state, the n-gram cache, the conversation's checkpoints and the prefill chunk's
+    activations. ``None`` when there is no limit -- no pool to divide, the expert cache is fixed.
+    ``resident`` overrides the loaded resident (the MTP decision measures the pool before MTP is
+    added).
+
+    The activations are reserved here rather than borrowed during prefill: taking them from the
+    expert cache and giving them back would mean freeing and reallocating every arena per turn, and
+    the cache would then be empty at the start of every prefill -- the one moment it is used."""
+    global _in_pool
+    p = _pool_raw(spec, settings, resident)
+    if p is None or _in_pool:
+        return p
+    _in_pool = True
+    try:
+        return max(p - prefill_act(spec, settings), 0)
+    finally:
+        _in_pool = False
 
 
 def staging_bytes(spec, settings: dict) -> int:
@@ -259,11 +292,15 @@ def budget_at(params: dict, ctx: int) -> int:
 
 
 def prefill_batch(spec, settings: dict) -> int:
-    """The prefill chunk size. ``prefill_batch_size`` set -> that; None -> the largest chunk whose transient
-    activations fit the headroom the budget reserves for them; no limit -> 2048. The activations a
-    chunk allocates are the one cost the budget cannot pin down (they depend on what mlx allocates
-    per step), so the headroom and the per-token estimate are rough -- best effort, and
-    :mod:`--prefill-batch-size` overrides it."""
+    """The prefill chunk size. ``prefill_batch_size`` set -> that; None -> half the pool spent on
+    activations, the other half left for the KV; no limit -> 2048. The activations a chunk allocates
+    are the one cost the budget cannot pin down (they depend on what mlx allocates per step), so the
+    per-token estimate is rough -- best effort, and ``--prefill-batch-size`` overrides it.
+
+    Half, not all: :func:`pool` reserves what the chunk costs, so a chunk sized from the whole pool
+    would leave the KV nothing -- which for a dense model, whose pool is all KV, means no context at
+    all. Bigger is faster (the read per token is the expert set over the chunk), so this is a floor
+    to raise by hand once the plan's activation line says it fits."""
     asked = settings.get("prefill_batch_size")
     if asked:
         return int(asked)
@@ -271,10 +308,13 @@ def prefill_batch(spec, settings: dict) -> int:
     if not limit:
         return 2048
     hidden = spec.summary()["hidden"] or 1
-    per_token = hidden * 2 * PREFILL_ACT_PER_HIDDEN
-    # the headroom the activations fit in: an expert cache fills the pool, leaving only the block of
-    # context headroom; a dense model leaves the whole pool for them
-    headroom = block_bytes(settings) if sizes(spec).get("expert", 0) else (pool(spec, settings) or 0)
+    per_token = hidden * PREFILL_ACT_PER_HIDDEN
+    # what the chunk can take is the pool less what the run cannot give up: the expert cache's floor
+    # (a call routes top_k of them, so it needs slots even at zero budget) and one block of KV. The
+    # rest is split, half to the chunk and half to the context it leaves.
+    held = (minimum(spec, settings).get("expert", 0)
+            + (block_bytes(settings) if sizes(spec).get("expert", 0) else 0))
+    headroom = max((_pool_raw(spec, settings) or 0) - held, 0) // 2
     return max(64, min(2048, headroom // per_token))
 
 
@@ -360,9 +400,10 @@ def cost(spec, settings: dict) -> dict:
     kv = per_token(spec, settings) * ctx + spec.kv_state_bytes()
     staging = staging_bytes(spec, settings)
     checkpoints = checkpoint_bytes(spec, settings)
+    act = prefill_act(spec, settings)
     return {"weights": weights, "arenas": arenas, "kv": kv, "staging": staging,
-            "checkpoints": checkpoints,
-            "total": weights + arenas + kv + staging + checkpoints}
+            "checkpoints": checkpoints, "prefill": act,
+            "total": weights + arenas + kv + staging + checkpoints + act}
 
 
 def stats(store) -> dict:
