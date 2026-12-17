@@ -19,11 +19,10 @@ from typing import Callable, Optional
 from .plan import generate_args
 from .settings import Settings, mlx_limit
 from .spec import ModelSpec
+from .util import cpu_seconds
 
 
 WINDOW = 8                       # tokens per window for the top decode rate
-
-debug_performance = False        # --debug-performance: extra breakdowns for tuning a run
 
 
 class Unsupported(ValueError):
@@ -50,6 +49,7 @@ class Metrics:
     cancelled: bool = False               # the caller's cancel flag stopped the run
     finish_reason: str = ""               # mlx-vlm's last one: "stop", "length", "cancelled"
     max_context: int = 0                  # the context size this run is allowed
+    decode_cpu: float = 0.0                 # the decode phase's CPU time, for its share of the wall
     stores: dict = field(default_factory=dict)   # {kind: {hits, misses, ...}} -- the whole run
     # the stores' counters split by phase: prefill ended at the first token, decode is what
     # followed. They behave differently, and the split is what localizes a bottleneck.
@@ -62,6 +62,8 @@ class Metrics:
         from .util import human_bytes, human_count, human_seconds
         fields = [f"{self.finish_reason or 'end'} in "
                   f"{human_seconds(self.prefill_seconds + self.decode_seconds)}"]
+        if self.decode_cpu:
+            fields.append(f"cpu {100 * self.decode_cpu / max(self.decode_seconds, 1e-9):.0f}%")
         if self.peak_memory:
             fields.append(f"peak {human_bytes(self.peak_memory)}")
         if calls:
@@ -76,10 +78,11 @@ class Metrics:
 
 
 def cache_lines(stores: dict, seconds: float) -> list:
-    """One line per cache that served a phase: hit rate, read throughput and the share of the
-    phase it stalled for -- the wall time in SSD reads and in the D2H sync that drains the GPU
-    queue for a layer's routing ids. Reads dominate when the cache is too small, host when the
-    per-layer sync floor is the limit. A cache the phase never touched is left out."""
+    """One line per cache that served a phase: the hit rate, the thrash, what the phase stalled on
+    and what it bought. The stall is split -- SSD reads, the D2H sync that drains the GPU queue for
+    a layer's routing ids, and a resize -- because the three have different causes and one number
+    for them cannot say which grew. The read rate is the bytes over the time the reads took, not
+    over the phase: that is what tells a read path that got slow from one that was only busy."""
     from .util import human_bytes, parts
     lines = []
     for kind in sorted(stores or {}):
@@ -88,15 +91,17 @@ def cache_lines(stores: dict, seconds: float) -> list:
         if not calls and not s["bytes_read"]:
             continue
         hits = 100 * s["hits"] // calls if calls else 0
-        rate = s["bytes_read"] / seconds if seconds else 0
-        stalled = s.get("read_seconds", 0.0) + s.get("host_seconds", 0.0)
-        lines.append(f"        {kind} {hits}% hits, {human_bytes(rate)}/s reads, "
-                     + parts(f"{100 * stalled / seconds:.0f}% stall" if seconds else ""))
-        if debug_performance:
-            lines.append(f"        [stall {kind}] read {s.get('read_seconds', 0.0):.2f}s, "
-                         f"{human_bytes(s.get('bytes_read', 0))} in "
-                         f"{s.get('resolves', 0)} resolves, "
-                         f"host sync {s.get('host_seconds', 0.0):.2f}s")
+        read_s, host_s = s.get("read_seconds", 0.0), s.get("host_seconds", 0.0)
+        shrink_s = s.get("shrink_seconds", 0.0)
+        stalled = [f"{100 * t / seconds:.0f}% {name}"
+                   for t, name in ((read_s, "read"), (host_s, "sync"), (shrink_s, "resize"))
+                   if t and seconds]
+        rate = s["bytes_read"] / read_s if read_s else 0
+        lines.append("        " + parts(
+            f"{kind} {hits}% hits",
+            f"{s['evictions'] / seconds:.0f}/s evictions" if seconds else "",
+            ", ".join(stalled),
+            parts(f"{human_bytes(s['bytes_read'])} read", f"{human_bytes(rate)}/s of reads")))
     return lines
 
 
@@ -128,7 +133,7 @@ def _store_counters(stores: dict) -> dict:
         out[kind] = {k: int(s.get(k) or 0)
                      for k in ("hits", "misses", "resolves", "bytes_read", "evictions")}
         out[kind].update({k: float(s.get(k) or 0.0)
-                          for k in ("read_seconds", "host_seconds")})
+                          for k in ("read_seconds", "host_seconds", "shrink_seconds")})
     return out
 
 
@@ -243,13 +248,14 @@ class Model:
         start, first, out, stopped = time.perf_counter(), None, [], False
         cached, reason, top = 0, "", 0.0
         snap, prefill_stores = {}, {}
+        snap_cpu = cpu_seconds()          # the CPU the prefill burns, kept out of the decode's
         batch = int(args.get("prefill_step_size") or 2048)
         window = deque(maxlen=WINDOW)   # the fastest WINDOW-token stretch: one gap is noise
         try:
             for chunk in stream_generate(net, tok, prompt, **args):
                 now = time.perf_counter()
                 if first is None:                 # the first token ends prefill: report it
-                    first = now
+                    first, snap_cpu = now, cpu_seconds()
                     snap = _store_counters(self.stores)
                     prefill_stores = _diff(snap, self.last_snap)
                     self.last_snap = snap
@@ -289,6 +295,7 @@ class Model:
             peak_memory=mx.get_peak_memory(),
             # prefill is the prompt through the first token, decode is everything after it
             decode_seconds=elapsed - prefill_s,
+            decode_cpu=cpu_seconds() - snap_cpu,
             cached_tokens=cached,
             stopped=stopped, cancelled=cancelled, finish_reason=reason,
             max_context=int(args.get("max_kv_size") or 0),

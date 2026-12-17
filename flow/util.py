@@ -191,6 +191,13 @@ def power_mode() -> str:
     return "unknown"
 
 
+def cpu_seconds() -> float:
+    """This process's user+system CPU time. A stall that burns CPU is not a stall waiting on the
+    disk or the GPU, so the share of a phase's wall time this is the only way to tell them."""
+    r = resource.getrusage(resource.RUSAGE_SELF)
+    return r.ru_utime + r.ru_stime
+
+
 def peak_rss_bytes() -> int:
     """The process's peak resident size -- bytes on macOS, kilobytes on Linux."""
     n = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

@@ -32,8 +32,6 @@ def run(args) -> int:
     settings = resolve(request=typed(args), model=args.model)
     log.set_level(settings.logging_level)
     log.set_gray(True)                  # everything on stderr is gray; the answer alone is not
-    from flow import engine
-    engine.debug_performance = True     # the breakdowns are the point of a single run
     try:
         spec = inspect(args.model)
     except FileNotFoundError as e:
