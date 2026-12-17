@@ -111,6 +111,10 @@ class ModelPlan:
         act = stream.prefill_act(spec, values)
         out.append(f"        prefill_batch_size {stream.prefill_batch(spec, values)}, "
                    f"{human_bytes(act)} of activations")
+        # and the read-ahead pipeline stages a buffer per read kept in flight, out of the same pool
+        ahead = int(values.get("prefill_read_ahead", Settings().prefill_read_ahead))
+        stage = stream.staging_bytes(spec, values)
+        out.append(f"        prefill_read_ahead {ahead}, {human_bytes(stage)} of staging buffers")
 
         # prefill_batch_size is derived when unset, so the plan shows the resolved chunk the run
         # will use, not just what was asked for

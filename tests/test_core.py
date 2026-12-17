@@ -106,13 +106,15 @@ def test_the_context_is_resolved_against_the_budget():
     s = ModelSpec(path=Path("x"), config={**CONFIG, "max_position_embeddings": 262144},
                   supported=True, tensors={big.name: big}, stream_kinds={big.name: "expert"},
                   resident_bytes=2 * 1000**3)
-    p = build(s, Settings(memory_limit_gb=3.0))
+    # 3.5 GB, not 3: the read-ahead pipeline stages `ahead + 1` buffers, so a deeper one costs pool
+    # and at 3 GB this plan stops fitting at all
+    p = build(s, Settings(memory_limit_gb=3.5))
     assert 0 < p.context_size == p.max_context < 262144   # the budget binds, not the model's limit
     assert p.max_context % 64 == 0                        # aligned to the KV block boundary
     assert p.args["max_kv_size"] == p.context_size
     # an ask under the budget is respected; one over it is clamped
     assert build(s, Settings(memory_limit_gb=100, context_size=100)).context_size == 100
-    assert build(s, Settings(memory_limit_gb=3.0, context_size=1000000)).context_size \
+    assert build(s, Settings(memory_limit_gb=3.5, context_size=1000000)).context_size \
         == p.max_context
 
 

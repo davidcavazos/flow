@@ -52,7 +52,8 @@ HELP = {
     "checkpoints_dir": "where the disk tier lives",
     "checkpoints_system_prompt": "keep the shared system-prompt checkpoint on disk",
     "threads": "store read lanes",
-    "coalesce_reads": "merge contiguous expert misses into one read",
+    "coalesce_reads": "merge contiguous expert misses into one read; off, every miss is its own "
+                      "preadv on its own lane, which measures faster -- the lanes are the depth",
     "store_cache": "let the OS page cache serve streamed reads; the arena stays the primary cache",
     "store_readahead": "enable kernel readahead for streamed reads",
     "logging_level": "how much the engine reports: none | error | warning | info | debug",
@@ -85,7 +86,7 @@ class Settings:
     # generation
     context_size: Optional[int] = None
     max_tokens: int = 65768
-    prefill_read_ahead: int = 2
+    prefill_read_ahead: int = 4
     prefill_batch_size: Optional[int] = None
     seed: Optional[int] = 0
     temperature: Optional[float] = None
@@ -108,7 +109,7 @@ class Settings:
     checkpoints_system_prompt: bool = True
     # store read knobs
     threads: int = 8
-    coalesce_reads: bool = True
+    coalesce_reads: bool = False
     store_cache: bool = True        # OS page cache (UBC) as a second tier under the arena
     store_readahead: bool = False   # kernel readahead for streamed reads
     # reporting

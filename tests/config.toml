@@ -1,0 +1,28 @@
+# The settings every test resolves against, instead of ~/.flow/config.toml -- a user's own file
+# must not be able to change what a test asserts. Keys left out take flow's default, so this pins
+# the values that would otherwise come from whoever's machine is running the suite. TOML has no
+# null: an unset setting is simply absent.
+memory_limit_gb = 8.0
+memory_limit_headroom_mb = 1024
+pool_block_size_mb = 256.0
+ngram_cache_gb = 0.0
+min_slots = 16
+max_tokens = 65768
+prefill_read_ahead = 4
+seed = 0
+kv_bits = 8
+kv_group_size = 64
+quantized_kv_start = 0
+mtp = "auto"
+mtp_drafts = 2
+vision = "auto"
+checkpoints = 5
+checkpoints_interval = 2048
+checkpoints_disk_gb = 0.0
+checkpoints_system_prompt = true
+threads = 8
+coalesce_reads = false
+store_cache = true
+store_readahead = false
+logging_level = "info"
+metrics = false

@@ -12,8 +12,19 @@ a shell that already gave more keeps it.
 """
 
 import resource
+from pathlib import Path
 
 import pytest
+
+# the settings every test resolves against, so a user's ~/.flow/config.toml cannot change an assert
+CONFIG = Path(__file__).parent / "config.toml"
+
+
+@pytest.fixture(autouse=True)
+def _flow_config(monkeypatch):
+    """Point flow's config at tests/config.toml for every test."""
+    from flow import settings
+    monkeypatch.setattr(settings, "CONFIG_PATH", CONFIG)
 
 # macOS defaults to 256; a single PLE model load needs ~130 and the list only grows
 _NOFILE = 8192
