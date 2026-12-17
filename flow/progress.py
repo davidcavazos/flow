@@ -20,7 +20,10 @@ from .util import brief, human_seconds, say, tok_s
 # the run the bar belongs to: name, context size, what the request brought and what the cache
 # served, and the tokens the prefix cache already had
 run = {"name": "", "ctx": 0, "prefix": 0, "request": 0, "cached": 0, "lookup": None,
-       "announced": False, "top": 0.0}
+       "announced": False, "top": 0.0, "top_prefill": 0.0}
+
+# the last prefill batch's boundary, for the per-batch rate: (tokens done, wall clock)
+_batch = None
 
 # the decode line is rewritten in place on a terminal: width of what is currently shown, so the
 # next update can pad over the tail of a longer one. Zero means no decode line is on screen.
@@ -32,8 +35,11 @@ def start(name: str, context_size: int, batch_size: int) -> None:
     global _shown
     _shown = 0
     install()
+    global _batch
+    _batch = None
     run.update(name=name, ctx=int(context_size or 0), prefix=0, request=0, cached=0,
-               lookup=None, announced=False, batch=int(batch_size or 0), top=0.0)
+               lookup=None, announced=False, batch=int(batch_size or 0), top=0.0,
+               top_prefill=0.0)
 
 
 def note_prefix(tokens: int) -> None:
@@ -92,7 +98,23 @@ def install() -> None:
 class Bar(_tqdm):
     """mlx-vlm's prefill bar: progress, average tok/s, total time, ETA, context usage."""
 
+    def update(self, n=1, *a, **kw):
+        """One prefill batch done. The per-batch rate is the ceiling the average is held against: the
+        average carries the first batch's compile warmup and the trailing short batch, neither of
+        which is what the model sustains."""
+        global _batch
+        out = super().update(n, *a, **kw)
+        now = time.perf_counter()
+        if _batch is not None:
+            tokens, took = self.n - _batch[0], now - _batch[1]
+            if tokens > 0 and took > 0:
+                run["top_prefill"] = max(run["top_prefill"], tokens / took)
+        _batch = (self.n, now)
+        return out
+
     def __init__(self, *args, **kw):
+        global _batch
+        _batch = (0, time.perf_counter())     # so the first batch has a boundary to measure against
         announce_prefill(kw.get("total"))
         kw.update(
             desc="",

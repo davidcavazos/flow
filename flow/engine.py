@@ -173,7 +173,8 @@ def report_prefill(prompt_tokens: int, cached: int, seconds: float, stores: dict
     progress.clear_bar()
     computed = max(prompt_tokens - cached, 0)
     rate = computed / seconds if seconds else 0.0
-    log.info(f"        avg {rate:.1f} tok/s, "
+    top = progress.run.get("top_prefill") or 0.0
+    log.info(f"        avg {rate:.1f} tok/s, top {top:.1f} tok/s, "
              f"{human_count(computed)} tokens in {human_seconds(seconds)}")
     for line in cache_lines(stores, seconds, computed):
         log.info(line)

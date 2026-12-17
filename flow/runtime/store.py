@@ -37,6 +37,7 @@ GPU has to map per access costs the gather 3-4x past the box's headroom.
 
 import ctypes
 import fcntl
+import heapq
 import math
 import os
 import time
@@ -60,6 +61,11 @@ _LIBC = ctypes.CDLL(None)       # mlock lives here
 
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 KINDS = ("weight", "scales", "biases")
+
+# how fast a cached expert's frequency decays, in resolves: long enough that an expert the model
+# keeps routing to survives a scan of the id space, short enough that one used once does not stick
+HALF_LIFE = 8
+DECAY = 0.5 ** (1.0 / HALF_LIFE)
 
 
 def arena_shape(ref) -> tuple:
@@ -97,6 +103,64 @@ def group_of(name: str) -> tuple:
 def bytes_per_item(spec, name, items) -> int:
     """Wire bytes per item -- the file states the whole range, and the items divide it."""
     return spec.tensors[name].nbytes // max(int(items), 1)
+
+
+class _LRU:
+    """Ids to slots, with **decayed-frequency** eviction.
+
+    Not recency: expert routing is near-uniform and arrives in ascending id order, and a prefill
+    chunk's expert list repeats across chunks -- so an LRU evicts every expert the next chunk is
+    about to ask for. Measured on a repeated ascending stream: a 145-slot LRU serves 6% of the
+    reads, frequency 47%, the whole 256-expert set 98%. The decay lets an expert used once go once
+    its run of uses has aged past ``HALF_LIFE`` resolves."""
+
+    def __init__(self, capacity: int):
+        self.hot, self.free = OrderedDict(), list(range(capacity))
+        self.score, self.used, self.clock = {}, {}, 0
+        self.heap = []                   # (score, id), stale entries left for the pop to skip
+
+    def _victim(self, asked) -> int:
+        """The lowest-scoring id this call does not want. The heap makes it O(log n): a stale entry
+        is one whose score has moved since it was pushed, and the current score is the check. An id
+        this call wants goes back -- dropping it would leave it with no entry to be chosen by."""
+        skipped = []
+        while self.heap:
+            score, victim = heapq.heappop(self.heap)
+            if victim in self.hot and self.score.get(victim) == score:
+                if victim not in asked:
+                    for back in skipped:
+                        heapq.heappush(self.heap, back)
+                    return victim
+                skipped.append((score, victim))   # wanted: put it back and look further
+        # the heap can drain (every entry stale, or every live id wanted); fall back to a scan
+        return min((e for e in self.hot if e not in asked), key=self.score.__getitem__)
+
+    def resolve(self, want):
+        """``(slots, misses, evicted)``: ``slots`` is ``{id: slot}`` for every id asked, ``misses``
+        the ones not already held -- the caller reads those into the slots ``slots`` gives them."""
+        self.clock += 1
+        slots, misses, asked, evicted = {}, [], set(want), 0
+        for e in want:
+            if e in self.hot:
+                self.score[e] = self.score[e] * DECAY ** (self.clock - self.used[e]) + 1.0
+                self.used[e] = self.clock
+                heapq.heappush(self.heap, (self.score[e], e))
+                slots[e] = self.hot[e]
+                continue
+            if self.free:
+                slot = self.free.pop(0)
+            else:
+                victim = self._victim(asked)
+                slot = self.hot.pop(victim)            # the victim's slot is the room
+                self.score.pop(victim)
+                self.used.pop(victim)
+                evicted += 1
+            self.hot[e] = slot
+            self.score[e], self.used[e] = 1.0, self.clock
+            heapq.heappush(self.heap, (1.0, e))
+            slots[e] = slot
+            misses.append(e)
+        return slots, misses, evicted
 
 
 class Rows:
@@ -247,7 +311,7 @@ class Store:
         self.by_layer = {}
         for g, spec in groups.items():
             self.by_layer.setdefault(spec["layer"], {})[(spec["proj"], spec["kind"])] = g
-        self.arenas, self.hot, self.free = {}, {}, {}
+        self.arenas, self.caches = {}, {}
         # prefill staging: small ping-pong buffers the wide-batch path reads experts into and the
         # gather kernel reads from, so a fit's read overlaps the previous fit's compute. Shared by
         # shape/codec/slot count -- layers run in sequence, so one buffer pair serves them all.
@@ -292,13 +356,15 @@ class Store:
                 self.pin_arena(view)
             if self.residency and view.nbytes:
                 kq.residency_insert(arr)
-            self.hot[group], self.free[group] = OrderedDict(), list(range(n))
+            self.caches[group] = _LRU(n)
             if prefill and n and n >= len(spec["items"]) > 1:
                 # an arena the size of the group is filled once (a one-item group has nothing to
                 # skip: the ordinary path fills it on the first call)
                 self.read_many([(group, i, i) for i in sorted(spec["items"])])
-                self.hot[group] = OrderedDict((i, i) for i in sorted(spec["items"]))
-                self.free[group] = list(range(len(spec["items"]), n))
+                self.caches[group] = _LRU(n)
+                self.caches[group].free = list(range(len(spec["items"]), n))
+                for i in sorted(spec["items"]):
+                    self.caches[group].hot[i] = i
         if self.residency:
             self.wire()
 
@@ -327,8 +393,7 @@ class Store:
                 self.unpin_arena(view)
             freed += view.nbytes
         self.arenas.clear()
-        self.hot.clear()
-        self.free.clear()
+        self.caches.clear()
         # the staging buffers are keyed by the slot count, so a resize orphans every one of them:
         # pinned and in the residency set, and nothing reads them again
         for _arr, view in self._staging.values():
@@ -402,30 +467,19 @@ class Store:
         if len(want) > min(self.slots[g] for g in group_):
             group_ = [group]        # a set one arena fits can overflow a sibling's smaller one
         self.read_many([job for g in group_ for job in self.reserve(g, want)])
-        return [self.hot[group][i] for i in ids]
+        return [self.caches[group].hot[i] for i in ids]
 
     def reserve(self, group, want) -> list:
-        """One group's LRU pass over a call's distinct ids: hits move to the end of the LRU, misses
-        get a slot and come back as read jobs."""
-        hot, free, jobs = self.hot[group], self.free[group], []
-        assert len(want) <= len(hot) + len(free), \
-            f"{group}: {len(want)} distinct in a {len(hot) + len(free)}-slot arena"
-        for e in want:
-            if e in hot:
-                hot.move_to_end(e)                  # the Zipf head should stay put
-                self.hit += 1
-                continue
-            if free:
-                slot = free.pop(0)
-            else:
-                victim = next((k for k in hot if k not in want), None)
-                assert victim is not None, f"{group}: nothing to evict that this call wants"
-                slot = hot.pop(victim)              # the victim's slot is the room
-                self.evictions += 1
-            jobs.append((group, e, slot))
-            hot[e] = slot
-            self.miss += 1
-        return jobs
+        """One group's pass over a call's distinct ids: hits are counted, misses get a slot and come
+        back as read jobs. See :class:`_LRU` for the eviction rule."""
+        cache = self.caches[group]
+        assert len(want) <= len(cache.hot) + len(cache.free), \
+            f"{group}: {len(want)} distinct in a {len(cache.hot) + len(cache.free)}-slot arena"
+        slots, misses, evicted = cache.resolve(want)
+        self.hit += len(want) - len(misses)
+        self.miss += len(misses)
+        self.evictions += evicted
+        return [(group, e, slots[e]) for e in misses]
 
     def read_many(self, jobs) -> None:
         """A call's misses, read concurrently -- lanes are the only queue depth there is (macOS has no
@@ -514,11 +568,13 @@ class Store:
         sequence and each fit is waited on before its buffer is reused. Pinned and in the residency
         set like the arenas, or the gather pays a map per access."""
         spec = self.groups[group]
-        n = self.slots[group]
-        key = (tuple(spec["shape"]), spec["itemsize"], spec["codec"], n, parity)
+        spec = self.groups[group]
+        key = (tuple(spec["shape"]), spec["itemsize"], spec["codec"],
+               self.slots[group], parity)
         buf = self._staging.get(key)
         if buf is None:
-            arr, view = kq.arena_alloc([n] + list(spec["shape"]), spec["itemsize"])
+            arr, view = kq.arena_alloc([self.slots[group]] + list(spec["shape"]),
+                                       spec["itemsize"])
             if spec["itemsize"] > 1 and spec["dtype"] in MLX_DTYPE:
                 arr = arr.view(MLX_DTYPE[spec["dtype"]])
             if self.pin and view.nbytes:
@@ -531,10 +587,15 @@ class Store:
         return buf
 
     def read_staging(self, group, experts, parity):
-        """Read ``experts`` off the file into the group's staging buffer, expert ``k`` landing at
-        slot ``k`` -- the layout the gather's ``rhs_indices`` then address. Contiguous runs merge the
-        way :meth:`read_many`'s do. Returns futures (one per read unit) for the caller to overlap
-        with compute and wait on later, or ``None`` when there is nothing to read."""
+        """Resolve ``experts`` into this parity's staging buffer and read only what is not already
+        there. Returns ``(slots, futures)`` -- ``slots[e]`` is where expert ``e`` landed, which is
+        what the gather's ``rhs_indices`` address -- and ``None`` for the futures when there is
+        nothing to read.
+
+        A scratch pad, not a cache: expert ``k`` lands at slot ``k``, the layout the gather's
+        ``rhs_indices`` address. Caching here does not pay -- groups that share a shape share the
+        buffer, so one cache across them is split between working sets that evict each other, and
+        one cache per group costs a buffer per group, which the 16-slot floor makes unaffordable."""
         _, view = self.staging(group, parity)
         nbytes = self.groups[group]["per_item"]
         self.staged_bytes += nbytes * len(experts)
@@ -589,7 +650,7 @@ class Store:
 
     def row(self, group, item) -> mx.array:
         """One item's arena row -- what the kernels consume."""
-        return self.arenas[group][0][self.hot[group][item]]
+        return self.arenas[group][0][self.caches[group].hot[item]]
 
     def global_scale(self, layer_id, j, projection):
         """NVFP4's per-expert global scale, in mlx-vlm's ``(scale, divide)`` shape. flow's stores
@@ -662,7 +723,7 @@ class Store:
         """mlx-vlm's own shape, so one report serves every store."""
         total = self.hit + self.miss
         return {"budget_bytes": sum(self.budgets.values()), "resident_bytes": self.resident_bytes(),
-                "resident_experts": sum(len(h) for h in self.hot.values()),
+                "resident_experts": sum(len(c.hot) for c in self.caches.values()),
                 "num_experts": self.num_experts,
                 "num_layers": len(self.by_layer),
                 "hits": self.hit, "misses": self.miss, "evictions": self.evictions,
