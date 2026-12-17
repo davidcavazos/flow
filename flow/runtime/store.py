@@ -256,6 +256,10 @@ class Store:
         self.hit = self.miss = self.bytes_read = self.resolves = self.evictions = 0
         self.shrinks = self.shrink_bytes = 0
         self.shrink_seconds = 0.0
+        # host drains (one per layer resolve), fits the arena could not hold, the bytes read
+        # through staging, and the widest expert set one call asked for -- the four that say *why*
+        # a phase stalled, not just how long
+        self.syncs = self.fits = self.staged_bytes = self.peak_set = 0
         # wall time in the two phases that stop the model: the SSD reads, and the D2H sync that
         # drains the GPU queue to bring a layer's routing ids to the host. Both are stalls --
         # nothing computes while they run -- and the split between them is what localizes a
@@ -376,6 +380,7 @@ class Store:
         t0 = time.perf_counter()
         ids = mx.array(indices).reshape(-1).tolist()
         self.host_seconds += time.perf_counter() - t0
+        self.syncs += 1
         self.ids_memo = (indices, ids)
         return ids
 
@@ -392,6 +397,7 @@ class Store:
             self.read_many([(group, e, i) for i, e in enumerate(want)])
             return list(range(len(want)))           # slot == position in the call
         want = list(dict.fromkeys(want))
+        self.peak_set = max(self.peak_set, len(want))
         group_ = self.layer[group] if self.layer_resolve else [group]
         if len(want) > min(self.slots[g] for g in group_):
             group_ = [group]        # a set one arena fits can overflow a sibling's smaller one
@@ -531,6 +537,8 @@ class Store:
         with compute and wait on later, or ``None`` when there is nothing to read."""
         _, view = self.staging(group, parity)
         nbytes = self.groups[group]["per_item"]
+        self.staged_bytes += nbytes * len(experts)
+        self.peak_set = max(self.peak_set, len(set(experts)))
         by_file = {}
         for pos, e in enumerate(experts):
             f, offset, _ = self.groups[group]["items"][e]
@@ -662,6 +670,10 @@ class Store:
                 "resolves": self.resolves, "bytes_read": self.bytes_read,
                 "read_seconds": self.read_seconds, "host_seconds": self.host_seconds,
                 "shrinks": self.shrinks, "shrink_bytes": self.shrink_bytes,
-                "shrink_seconds": self.shrink_seconds}
+                "shrink_seconds": self.shrink_seconds,
+                "syncs": self.syncs, "fits": self.fits, "staged_bytes": self.staged_bytes,
+                "peak_set": self.peak_set,
+                "arena_slots": min(self.slots.values()) if self.slots else 0,
+                "arena_items": max((len(sp["items"]) for sp in self.groups.values()), default=0)}
 
 

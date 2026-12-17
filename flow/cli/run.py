@@ -7,7 +7,7 @@ data.
 
 import sys
 
-from flow import log, progress
+from flow import engine, log, progress
 from flow.engine import Metrics
 from flow.inspect import inspect
 from flow.plan import PlanError
@@ -31,6 +31,7 @@ def add(sub, name):
 def run(args) -> int:
     settings = resolve(request=typed(args), model=args.model)
     log.set_level(settings.logging_level)
+    engine.set_detail(settings.metrics)
     log.set_gray(True)                  # everything on stderr is gray; the answer alone is not
     try:
         spec = inspect(args.model)

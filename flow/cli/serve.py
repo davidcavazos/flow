@@ -32,7 +32,10 @@ def run(args) -> int:
         print(models, file=sys.stderr)
         return 1
     # the level is global for the server: the command line over the config's top level
-    log.set_level(resolve(request=typed(args), config_path=config_path).logging_level)
+    settings = resolve(request=typed(args), config_path=config_path)
+    log.set_level(settings.logging_level)
+    from flow import engine
+    engine.set_detail(settings.metrics)
     from flow.server.app import app_for
     import uvicorn
     if args.plan:

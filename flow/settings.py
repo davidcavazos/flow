@@ -56,6 +56,8 @@ HELP = {
     "store_cache": "let the OS page cache serve streamed reads; the arena stays the primary cache",
     "store_readahead": "enable kernel readahead for streamed reads",
     "logging_level": "how much the engine reports: none | error | warning | info | debug",
+    "metrics": "the full cache line -- absolute read bytes, read rate, evictions, misses per "
+               "token, sync count and arena fit; the default line carries the bottleneck only",
     "enable_thinking": "ask the template for a thinking block",
     "thinking_mode": "enabled | disabled | adaptive",
     "reasoning_effort": "the thinking level to hand the template",
@@ -111,6 +113,7 @@ class Settings:
     store_readahead: bool = False   # kernel readahead for streamed reads
     # reporting
     logging_level: str = "info"
+    metrics: bool = False
     # thinking: the chat template reads these; None is the model's own default
     enable_thinking: Optional[bool] = None
     thinking_mode: Optional[str] = None

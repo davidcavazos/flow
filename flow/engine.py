@@ -45,6 +45,7 @@ class Metrics:
     batches: int = 0                      # prefill chunks the prompt was cut into
     top_rate: float = 0.0                 # the fastest single token, in tok/s
     peak_memory: int = 0                  # peak MLX memory for the turn
+    compiles: int = 0                     # kernel shapes compiled this turn (each is a recompile)
     stopped: bool = False                 # KeyboardInterrupt: what streamed is the answer
     cancelled: bool = False               # the caller's cancel flag stopped the run
     finish_reason: str = ""               # mlx-vlm's last one: "stop", "length", "cancelled"
@@ -66,6 +67,8 @@ class Metrics:
             fields.append(f"cpu {100 * self.decode_cpu / max(self.decode_seconds, 1e-9):.0f}%")
         if self.peak_memory:
             fields.append(f"peak {human_bytes(self.peak_memory)}")
+        if self.compiles and DETAIL:
+            fields.append(f"{self.compiles} compiles")
         if calls:
             fields.append(f"{calls} tool calls")
         context = self.prompt_tokens + self.tokens - 1
@@ -77,13 +80,43 @@ class Metrics:
         return dict(self.__dict__)
 
 
-def cache_lines(stores: dict, seconds: float) -> list:
-    """One line per cache that served a phase: the hit rate, the thrash, what the phase stalled on
-    and what it bought. The stall is split -- SSD reads, the D2H sync that drains the GPU queue for
-    a layer's routing ids, and a resize -- because the three have different causes and one number
-    for them cannot say which grew. The read rate is the bytes over the time the reads took, not
-    over the phase: that is what tells a read path that got slow from one that was only busy."""
+DETAIL = False                 # ``--metrics``: the full cache line, see :func:`cache_lines`
+
+# the stall that dominates a phase, and the knob that moves it. A percentage says how much time was
+# lost; this says what to turn.
+KNOBS = {"read": "threads, coalesce_reads, max_expert_cache_gb",
+         "sync": "the per-layer routing drain",
+         "resize": "pool_block_size_mb",
+         "compute": "prefill_batch_size"}
+
+
+def set_detail(on: bool) -> None:
+    """Turn the verbose cache line on. Set once from the resolved settings, beside the log level."""
+    global DETAIL
+    DETAIL = bool(on)
+
+
+def _stall(s: dict, seconds: float) -> list:
+    """``[(share, name)]`` for the three stalls, largest first. The split is SSD reads, the D2H sync
+    that drains the GPU queue for a layer's routing ids, and a cache resize -- three different
+    causes, and one number for them cannot say which grew."""
+    out = [(s.get(k, 0.0) / seconds, name)
+           for k, name in (("read_seconds", "read"), ("host_seconds", "sync"),
+                           ("shrink_seconds", "resize"))]
+    return sorted(((share, name) for share, name in out if share > 0.005), reverse=True)
+
+
+def cache_lines(stores: dict, seconds: float, tokens: int = 0, detail: Optional[bool] = None) -> list:
+    """One line per cache that served a phase: the hit rate, what the phase stalled on, and the
+    per-token streaming cost.
+
+    ``tokens`` normalizes the read volume -- the number that says whether a phase was expensive
+    because the prompt was long or because the cache was missing. ``detail`` (``--metrics``) adds
+    the absolute bytes, the read rate, evictions, misses per token, the sync count and the arena's
+    fit against the call's expert set: the diagnostics for a run that is already known to be slow.
+    """
     from .util import human_bytes, parts
+    detail = DETAIL if detail is None else detail
     lines = []
     for kind in sorted(stores or {}):
         s = stores[kind]
@@ -91,18 +124,45 @@ def cache_lines(stores: dict, seconds: float) -> list:
         if not calls and not s["bytes_read"]:
             continue
         hits = 100 * s["hits"] // calls if calls else 0
-        read_s, host_s = s.get("read_seconds", 0.0), s.get("host_seconds", 0.0)
-        shrink_s = s.get("shrink_seconds", 0.0)
-        stalled = [f"{100 * t / seconds:.0f}% {name}"
-                   for t, name in ((read_s, "read"), (host_s, "sync"), (shrink_s, "resize"))
-                   if t and seconds]
-        rate = s["bytes_read"] / read_s if read_s else 0
-        lines.append("        " + parts(
-            f"{kind} {hits}% hits",
-            f"{s['evictions'] / seconds:.0f}/s evictions" if seconds else "",
-            ", ".join(stalled),
-            parts(f"{human_bytes(s['bytes_read'])} read", f"{human_bytes(rate)}/s of reads")))
+        stalled = _stall(s, seconds) if seconds else []
+        idle = 100 * max(seconds - sum(t * seconds for t, _ in stalled), 0.0) / seconds \
+            if seconds else 0
+        fields = [f"{kind} {hits}% hits",
+                  ", ".join(f"{100 * t:.0f}% {n}" for t, n in stalled),
+                  f"{idle:.0f}% compute"]
+        if tokens:
+            fields.append(f"{human_bytes(s['bytes_read'] / tokens)}/tok")
+        if detail:
+            rate = s["bytes_read"] / s["read_seconds"] if s.get("read_seconds") else 0
+            fields += [parts(f"{human_bytes(s['bytes_read'])} read",
+                             f"{human_bytes(rate)}/s of reads"),
+                       f"{s['evictions'] / seconds:.0f}/s evictions" if seconds else "",
+                       f"{s['misses'] / tokens:.1f} miss/tok" if tokens else ""]
+            if s.get("syncs"):
+                fields.append(f"{s['syncs']} syncs @ "
+                              f"{s.get('host_seconds', 0.0) / s['syncs'] * 1e3:.1f} ms")
+            if s.get("fits"):
+                fields.append(f"{s['fits']} fits, {human_bytes(s.get('staged_bytes', 0))} staged")
+            if s.get("arena_items"):
+                fields.append(f"arena {s.get('arena_slots', 0)}/{s['arena_items']}"
+                              + (f", peak set {s['peak_set']}" if s.get("peak_set") else ""))
+        lines.append("        " + parts(*[f for f in fields if f]))
     return lines
+
+
+def bottleneck(stores: dict, seconds: float) -> str:
+    """What this run stalled on, and the knob that moves it -- one line, for a run that is slow and
+    whose cause is not obvious from the lines above."""
+    totals = {}
+    for s in (stores or {}).values():
+        for key, name in (("read_seconds", "read"), ("host_seconds", "sync"),
+                          ("shrink_seconds", "resize")):
+            totals[name] = totals.get(name, 0.0) + s.get(key, 0.0)
+    stalled = sorted(((v / seconds, k) for k, v in totals.items() if v), reverse=True)
+    if not stalled or stalled[0][0] < 0.05:
+        return ""
+    share, name = stalled[0]
+    return f"bottleneck: {name} {100 * share:.0f}% -- {KNOBS[name]}"
 
 
 def report_prefill(prompt_tokens: int, cached: int, seconds: float, stores: dict) -> None:
@@ -115,13 +175,21 @@ def report_prefill(prompt_tokens: int, cached: int, seconds: float, stores: dict
     rate = computed / seconds if seconds else 0.0
     log.info(f"        avg {rate:.1f} tok/s, "
              f"{human_count(computed)} tokens in {human_seconds(seconds)}")
-    for line in cache_lines(stores, seconds):
+    for line in cache_lines(stores, seconds, computed):
         log.info(line)
+    if (line := bottleneck(stores, seconds)):
+        log.info("        " + line)
+
+
+# counters that describe the store's shape, not its activity: a phase reports them as they are,
+# not as a difference (a difference of two equal counts is zero, which says nothing)
+STATIC = ("arena_slots", "arena_items", "peak_set")
 
 
 def _diff(store: dict, base: dict) -> dict:
     """One store's counters minus another's -- the phase between two snapshots."""
-    return {kind: {k: v - base.get(kind, {}).get(k, 0) for k, v in s.items()}
+    return {kind: {k: (v if k in STATIC else v - base.get(kind, {}).get(k, 0))
+                   for k, v in s.items()}
             for kind, s in store.items()}
 
 
@@ -132,6 +200,9 @@ def _store_counters(stores: dict) -> dict:
         s = dict(store.stats()) if hasattr(store, "stats") else {}
         out[kind] = {k: int(s.get(k) or 0)
                      for k in ("hits", "misses", "resolves", "bytes_read", "evictions")}
+        out[kind].update({k: int(s.get(k) or 0)
+                          for k in ("syncs", "fits", "staged_bytes", "arena_slots",
+                                    "arena_items", "peak_set")})
         out[kind].update({k: float(s.get(k) or 0.0)
                           for k in ("read_seconds", "host_seconds", "shrink_seconds")})
     return out
@@ -248,6 +319,8 @@ class Model:
         start, first, out, stopped = time.perf_counter(), None, [], False
         cached, reason, top = 0, "", 0.0
         snap, prefill_stores = {}, {}
+        from .runtime import leaves
+        shapes_at_start = len(leaves.SHAPES)
         snap_cpu = cpu_seconds()          # the CPU the prefill burns, kept out of the decode's
         batch = int(args.get("prefill_step_size") or 2048)
         window = deque(maxlen=WINDOW)   # the fastest WINDOW-token stretch: one gap is noise
@@ -293,6 +366,7 @@ class Model:
             batches=-(-n_prompt // batch),
             top_rate=top,
             peak_memory=mx.get_peak_memory(),
+            compiles=len(leaves.SHAPES) - shapes_at_start,
             # prefill is the prompt through the first token, decode is everything after it
             decode_seconds=elapsed - prefill_s,
             decode_cpu=cpu_seconds() - snap_cpu,

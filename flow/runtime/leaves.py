@@ -42,12 +42,18 @@ def _seg(x, slots, weight, scales, bias, codec, x_rows):
 SEG = mx.compile(_seg)
 
 
+# the compiled kernels cache on shape: a new row count is a recompile, and a streaming prefill
+# hands every fit a different one. Counted, because it is a cost no cache knob touches.
+SHAPES = set()
+
+
 def matmul(x, slots, weight, scales, bias, codec, x_rows):
     """A gathered matmul over wire bytes: one GEMM per expert segment when the call is wide enough
     to tile and its slots ascend, one matvec per row otherwise. ``slots`` and ``x_rows`` are host
     lists -- the slot order is the kernel's precondition, and reading it off the GPU would sync.
     """
     rows, width = len(slots), x.shape[-1]
+    SHAPES.add((rows, width, tuple(weight.shape)))
     x = x.reshape(-1, width)
     if (rows > 1 and all(a <= b for a, b in zip(slots, slots[1:]))
             and rows >= SEG_MIN_ROWS_PER_EXPERT * weight.shape[0]
@@ -129,6 +135,7 @@ class StreamingSwitch(KQuantSwitchLinear):
         read are the same; only where they land and when they are read change, and the rows stay in
         the asked order."""
         ids = self.store.host_ids(indices)
+        self.store.fits += 1
         shape = mx.array(indices).shape
         xflat = x.reshape(-1, x.shape[-1])
         # which activation row each pair uses: one per pair when the call handed us sorted rows,

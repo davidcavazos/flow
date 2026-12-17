@@ -179,8 +179,11 @@ class Counter:
 
     def finish(self, metrics) -> None:
         """The decode summary: the final count line, the caches that served decode, and the tail."""
-        from .engine import cache_lines
+        from . import engine
         decode(metrics.tokens, metrics.decode_seconds, metrics.top_rate, final=True)
-        for line in cache_lines(metrics.decode_stores, metrics.decode_seconds):
+        tokens = max(metrics.tokens - 1, 0)
+        for line in engine.cache_lines(metrics.decode_stores, metrics.decode_seconds, tokens):
             log.info(line)
+        if (line := engine.bottleneck(metrics.decode_stores, metrics.decode_seconds)):
+            log.info("        " + line)
         log.info(metrics.tail())

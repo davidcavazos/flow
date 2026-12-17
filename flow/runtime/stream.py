@@ -377,7 +377,10 @@ def stats(store) -> dict:
             "read_seconds": float(s.get("read_seconds") or 0.0),
             "host_seconds": float(s.get("host_seconds") or 0.0),
             "shrinks": s.get("shrinks", 0), "shrink_bytes": s.get("shrink_bytes", 0),
-            "shrink_seconds": float(s.get("shrink_seconds") or 0.0)}
+            "shrink_seconds": float(s.get("shrink_seconds") or 0.0),
+            "syncs": s.get("syncs", 0), "fits": s.get("fits", 0),
+            "staged_bytes": s.get("staged_bytes", 0), "peak_set": s.get("peak_set", 0),
+            "arena_slots": s.get("arena_slots", 0), "arena_items": s.get("arena_items", 0)}
 
 
 def setup(model, spec, settings: dict, leaves=None) -> dict:
