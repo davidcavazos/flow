@@ -111,9 +111,10 @@ class ModelPlan:
         # under. The chunk is per turn, so the batch a turn actually used is in its own report.
         act = stream.prefill_act(spec, values)
         batch = stream.prefill_batch(spec, values)
-        share = values.get("expert_cache_share")
-        out.append(f"        cache/chunk: share {share} -> {human_bytes(e_max)} cache, "
-                   f"{batch}-token chunk ({human_bytes(act)} of activations, "
+        split = (f"share {values.get('expert_cache_share')} -> {human_bytes(e_max)} cache, "
+                 if set_size else "")          # a dense model has no cache to split off
+        out.append(f"        cache/chunk: {split}{batch}-token chunk "
+                   f"({human_bytes(act)} of activations, "
                    f"{human_bytes(stream.act_per_token(spec))}/token)")
         plateau = stream.plateau(spec, values)
         policy = str(values.get("cache_for_prefill", Settings().cache_for_prefill))

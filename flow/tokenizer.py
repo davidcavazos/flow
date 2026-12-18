@@ -12,6 +12,7 @@ tokens. The backend (a ``tokenizers.Tokenizer``) answers for itself where it can
 """
 
 import datetime
+import json
 from types import SimpleNamespace
 
 import jinja2
@@ -97,6 +98,10 @@ class Tokenizer:
 
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs) -> str:
         env = jinja2.Environment(undefined=jinja2.StrictUndefined, extensions=[Generation])
+        # jinja's own tojson sorts keys and escapes HTML; transformers' does neither, and the
+        # models are trained on the unsorted form -- a tool schema rendered in the wrong order
+        # reads as a different prompt
+        env.filters["tojson"] = lambda value, **kw: json.dumps(value, ensure_ascii=False, **kw)
         env.globals["raise_exception"] = lambda message: (_ for _ in ()).throw(ValueError(message))
         env.globals["strftime"] = lambda format, date=None: (date or datetime.datetime.now()) \
             .strftime(format)

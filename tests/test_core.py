@@ -10,6 +10,7 @@ import pytest
 from flow.plan import ModelPlan, PlanError, build
 from flow.settings import Settings, resolve
 from flow.spec import ModelSpec, Slice, TensorRef
+from flow.tokenizer import Tokenizer
 
 CONFIG = {"num_hidden_layers": 2, "num_experts": 256, "num_experts_per_tok": 8,
           "hidden_size": 1024, "vocab_size": 1000, "max_position_embeddings": 4096}
@@ -143,3 +144,15 @@ def test_spec_round_trip_keeps_the_tensors_and_the_verdict():
 def test_slice_round_trip():
     sl = Slice(name="n", target="t", ops=(("reorder", 0),), rows=3)
     assert Slice.from_dict(sl.to_dict()) == sl
+
+# -- the chat template ----------------------------------------------------------
+
+def test_a_tool_schema_renders_in_the_order_it_was_given():
+    """jinja's own tojson sorts keys and escapes HTML; transformers' does neither, and the models
+    are trained on the plain form -- a schema in the wrong order reads as a different prompt."""
+    tok = Tokenizer(None, {"chat_template": "{{ tools[0] | tojson }}"})
+    tool = {"type": "function",
+            "function": {"name": "bash", "parameters": {"type": "object", "required": ["cmd"]}}}
+    out = tok.render([{"role": "user", "content": "x"}], tools=[tool])
+    assert out == '{"type": "function", "function": {"name": "bash", ' \
+                  '"parameters": {"type": "object", "required": ["cmd"]}}}'
