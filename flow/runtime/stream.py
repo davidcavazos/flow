@@ -378,11 +378,10 @@ COPY_BANDWIDTH = 2e10
 # the share of the expert set a cache of a given size serves: measured 16% at 12% of the set, 27%
 # at 17%, 38% at 24% -- routing repeats, so a cache serves a little more than its share.
 HIT_SHARE = 1.5
-# drop only when the wider chunk beats keeping the cache by this much. Calibrated against the
-# measurements, not derived: the price is an upper bound -- it assumes the read per token falls as
-# the set over the chunk, and measured it does not -- so the margin carries what the model gets
-# wrong. It reproduces every measured case: a cold cache drops (+6% at 8 GB), a warm one keeps
-# (+6% at 8 GB, +5% at 6 GB, +2% at 10 GB for keeping).
+# the slack on the resize's own cost -- the part of the price the model gets wrong. It gates the
+# resize, not the whole prefill: multiplying the entire cost instead made the resize almost
+# impossible to justify, and the measurements say it should fire (10 GB, share 0.4: the resize gives
+# batch 2387 at ~222 tok/s against batch 1494 at ~205).
 DROP_MARGIN = 1.8
 # the decode tokens a rebuilt cache misses while it warms, priced at one expert's wire bytes each
 WARMUP_TOKENS = 64
@@ -408,11 +407,16 @@ def plateau(spec, settings: dict) -> int:
                minimum(spec, settings).get("expert", 0))
 
 
-def _prefill_seconds(prompt_tokens: int, batch: int, set_size: float, hit: float) -> float:
-    """What one prefill costs at this chunk width and hit rate: every chunk reads what the cache
-    does not hold and copies what it does, so the read and the copy are priced separately."""
-    chunks = prompt_tokens / max(batch, 1)
-    return chunks * set_size * ((1 - hit) / READ_BANDWIDTH + hit / COPY_BANDWIDTH)
+def _traffic(cache: int, set_size: float) -> float:
+    """Seconds of memory traffic per byte of the expert set, at this cache size: a resident expert is
+    copied, a miss is read, and the two cost different amounts."""
+    hit = min(1.0, HIT_SHARE * cache / set_size) if set_size else 0.0
+    return (1 - hit) / READ_BANDWIDTH + hit / COPY_BANDWIDTH
+
+
+def _prefill_seconds(prompt_tokens: int, batch: int, set_size: float, cache: int) -> float:
+    """What one prefill costs at this chunk width and cache size."""
+    return prompt_tokens / max(batch, 1) * set_size * _traffic(cache, set_size)
 
 
 def plan_prefill(spec, settings: dict, prompt_tokens: int, params: dict) -> dict:
@@ -445,12 +449,11 @@ def plan_prefill(spec, settings: dict, prompt_tokens: int, params: dict) -> dict
     # its own reservation back, so counting it twice would charge the drop for memory it frees
     fits = max((params["raw"] - target - kv) // act_per_token(spec), 1)
     if mode == "drop" or (fits > base and _prefill_seconds(
-            prompt_tokens, base, set_size, min(1.0, HIT_SHARE * params["e_max"] / set_size))
-            > (_prefill_seconds(prompt_tokens, fits, set_size,
-                                min(1.0, HIT_SHARE * target / set_size))
+            prompt_tokens, base, set_size, params["e_max"])
+            > (_prefill_seconds(prompt_tokens, fits, set_size, target)
                + ((params["e_max"] - target)
                   + WARMUP_TOKENS * set_size / (spec.summary()["experts"] or 1))
-               / READ_BANDWIDTH) * DROP_MARGIN):
+               / READ_BANDWIDTH * DROP_MARGIN)):
         return {"batch": max(fits, base) if mode == "drop" else fits, "cache": target,
                 "rebuild": max(target, budget_at(params, prompt_tokens)),
                 "why": "cache_for_prefill drop" if mode == "drop"
@@ -459,19 +462,33 @@ def plan_prefill(spec, settings: dict, prompt_tokens: int, params: dict) -> dict
             "why": "the cache serves the prefill; the chunk does not pay for losing it"}
 
 
-def resize_at(spec, settings: dict, params: dict, ceiling: int) -> int:
-    """The smallest prompt length at which ``auto`` drops the cache, or 0 when it never does.
+def resize_at(spec, settings: dict, params: dict) -> int:
+    """The prompt length at which the resize starts paying, or 0 when it never does.
 
-    Scanned, not bisected: the decision is not monotone in the token count. A longer prompt saves
-    more from the wider chunk, but its KV eats the room the wider chunk needs, so past some length
-    the resize stops paying and the cache stays. The first length that drops is the number worth
-    quoting -- below it the resize is not worth its warmup."""
-    n = 64
-    while n <= ceiling:
-        if plan_prefill(spec, settings, n, params)["cache"]:
-            return n
-        n *= 4
-    return 0
+    Solved from the price rather than searched for. Both sides are linear in the token count, so the
+    resize pays once ``N > W / gap``, where ``W`` is the resize's own cost and ``gap`` is what the
+    wider chunk saves per token. ``gap`` depends on the KV at ``N`` -- the context eats the room the
+    wider chunk needs -- so the two are solved together, which converges in a couple of steps.
+
+    An estimate: the price is already an upper bound on the saving, and the real numbers move with
+    the hardware. It is here to say which side of the line a prompt is on, not to be exact."""
+    set_size, base = params["set_size"], prefill_batch(spec, settings)
+    target = min(params["e_max"], plateau(spec, settings))
+    experts = spec.summary()["experts"] or 1
+    warmup = ((params["e_max"] - target)
+              + WARMUP_TOKENS * set_size / experts) / READ_BANDWIDTH * DROP_MARGIN
+    n = 1
+    for _ in range(4):                        # the KV at N changes the room, so iterate to a fixpoint
+        fits = max((params["raw"] - target - params["per_token"] * n)
+                   // act_per_token(spec), 1)
+        if fits <= base:
+            return 0
+        gap = set_size * (_traffic(params["e_max"], set_size) / base
+                          - _traffic(target, set_size) / fits)
+        if gap <= 0:
+            return 0
+        n = int(math.ceil(warmup / gap))
+    return n
 
 
 def pool_params(spec, settings: dict) -> dict:

@@ -117,8 +117,7 @@ class ModelPlan:
                    f"{human_bytes(stream.act_per_token(spec))}/token)")
         plateau = stream.plateau(spec, values)
         policy = str(values.get("cache_for_prefill", Settings().cache_for_prefill))
-        at = stream.resize_at(spec, values, stream.pool_params(spec, values),
-                              max(self.max_context, 1))
+        at = stream.resize_at(spec, values, stream.pool_params(spec, values))
         out.append(f"        long-prompt resize: {policy}" + (
             f" -- drops to {human_bytes(plateau)} for a {human_count(at)}+ token prompt, "
             f"rebuilds after" if at and policy != "keep" else
