@@ -587,21 +587,35 @@ class Store:
         return buf
 
     def read_staging(self, group, experts, parity):
-        """Resolve ``experts`` into this parity's staging buffer and read only what is not already
-        there. Returns ``(slots, futures)`` -- ``slots[e]`` is where expert ``e`` landed, which is
-        what the gather's ``rhs_indices`` address -- and ``None`` for the futures when there is
-        nothing to read.
+        """Resolve ``experts`` into this parity's staging buffer, reading only the ones the arena
+        does not already hold. Returns ``(slots, futures)`` -- ``slots[e]`` is where expert ``e``
+        landed, which is what the gather's ``rhs_indices`` address -- and ``None`` for the futures
+        when there is nothing to read.
 
-        A scratch pad, not a cache: expert ``k`` lands at slot ``k``, the layout the gather's
-        ``rhs_indices`` address. Caching here does not pay -- groups that share a shape share the
+        A resident expert is **copied** out of the arena into its staging slot, not re-read: the
+        arena is what decode filled, and a copy is RAM against an SSD read. The slot layout is
+        unchanged -- expert ``k`` lands at slot ``k`` -- so the gather and its ``rhs_indices`` do
+        not know the difference.
+
+        The staging buffer stays a scratch pad, not a cache: groups that share a shape share the
         buffer, so one cache across them is split between working sets that evict each other, and
-        one cache per group costs a buffer per group, which the 16-slot floor makes unaffordable."""
+        one cache per group costs a buffer per group, which the 16-slot floor makes unaffordable.
+        The arena is the cache; this only declines to re-read what it holds."""
         _, view = self.staging(group, parity)
         nbytes = self.groups[group]["per_item"]
         self.staged_bytes += nbytes * len(experts)
         self.peak_set = max(self.peak_set, len(set(experts)))
+        cache, (_, arena) = self.caches.get(group), self.arenas[group]
+        held = cache.hot if cache is not None else {}
         by_file = {}
         for pos, e in enumerate(experts):
+            slot = held.get(e)
+            if slot is not None:                 # resident: copy it, do not read it
+                view[pos * nbytes:(pos + 1) * nbytes] = \
+                    arena[slot * nbytes:(slot + 1) * nbytes]
+                self.hit += 1
+                continue
+            self.miss += 1
             f, offset, _ = self.groups[group]["items"][e]
             by_file.setdefault(f, []).append((offset, view[pos * nbytes:(pos + 1) * nbytes]))
         units = []
@@ -664,6 +678,13 @@ class Store:
     def resident_bytes(self) -> int:
         """What the arenas hold -- the same arithmetic the plan uses, so the two cannot disagree."""
         return sum(slots * per for slots, per in self.plan.values())
+
+    def cached_bytes(self) -> int:
+        """What the arenas actually hold, as experts -- not what they are allocated to hold. The
+        wide path copies a resident expert instead of re-reading it, so this is what dropping the
+        cache costs a prefill: nothing on a cold cache, which is the first turn of a session."""
+        return sum(len(cache.hot) * self.groups[g]["per_item"]
+                   for g, cache in self.caches.items())
 
     @property
     def budget(self) -> int:

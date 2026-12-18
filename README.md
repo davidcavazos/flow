@@ -117,6 +117,11 @@ rebuild, `keep` never does, `drop` always does. `--expert-cache-cycles` (default
 cycles of experts the rebuild holds; below one cycle the cache evicts what it is about to read. The
 batch a turn ran is on its own prefill line, and a drop, rebuild or resize is logged at warning.
 
+The wide prefill path copies a resident expert out of the arena instead of re-reading it from SSD,
+so the cache serves prefill too: a warm cache is worth keeping (+6% at an 8 GB limit), and a cold
+one -- the first turn of a session -- costs nothing to drop for a wider chunk (+6% there). `auto`
+prices that per turn; `keep` and `drop` force it.
+
 ### Logging
 
 The engine reports through one mechanism, gated by a level: `none`, `error`, `warning`, `info`

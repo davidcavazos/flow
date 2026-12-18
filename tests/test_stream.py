@@ -175,6 +175,21 @@ def test_the_prefill_plan_drops_the_cache_only_when_the_wider_chunk_pays():
         is not None
 
 
+def test_a_warm_cache_is_worth_keeping_and_a_cold_one_is_not():
+    """The wide path copies a resident expert instead of re-reading it, so a cache the prefill can
+    use costs nothing to keep -- and dropping it to widen the chunk gives up those hits. A cold
+    cache (the first turn of a session) has none to give up, so the chunk wins there."""
+    s = spec({EXPERTS.name: "expert"})
+    base = {"min_slots": 16, "memory_limit_gb": 1.0, "pool_block_size_mb": 1,
+            "prefill_read_ahead": 0}
+    params = stream.pool_params(s, base)
+    cold = stream.plan_prefill(s, base, 20000, params, 0)
+    warm = stream.plan_prefill(s, base, 20000, params, params["e_max"])
+    assert cold["cache"] is not None, cold["why"]
+    assert warm["cache"] is None, warm["why"]
+    assert warm["batch"] < cold["batch"]
+
+
 def test_an_unknown_cache_for_prefill_is_a_typo_and_says_so():
     s = spec({EXPERTS.name: "expert"})
     params = stream.pool_params(s, {"min_slots": 16, "memory_limit_gb": 0.1})

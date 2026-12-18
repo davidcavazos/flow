@@ -364,14 +364,18 @@ def prefill_batch(spec, settings: dict) -> int:
 # 5-7.6 GB/s; a constant, because the decision is made before the prefill starts and cannot wait
 # for a measurement.
 READ_BANDWIDTH = 6e9
-# drop the cache only when the prefill time the wider chunk saves beats the rebuild by this much.
-# The price below is an upper bound, not a prediction: it assumes the read per token falls as the
-# set over the chunk, and measured it does not -- a 16k prompt reads 438.6 GB at batch 344 and
-# 439.2 GB at batch 587, the same bytes per token either way. What the wider chunk actually buys is
-# amortizing the per-chunk overhead, and it grows with the pool: +1% at a 6 GB limit, +6% at 8 GB,
-# +9% at 10 GB (16k prompt, 104.4 -> 105.4, 164.5 -> 173.9, 196.5 -> 213.8 tok/s). So the margin is
-# set to keep the drop off short prompts, where the rebuild is the whole story.
-DROP_MARGIN = 1.5
+# what copying a resident expert out of the arena costs per second, against reading it from SSD.
+# A copy is RAM against flash, which is the whole reason :meth:`Store.read_staging` copies.
+COPY_BANDWIDTH = 2e10
+# the share of the expert set a cache of a given size serves: measured 16% at 12% of the set, 27%
+# at 17%, 38% at 24% -- routing repeats, so a cache serves a little more than its share.
+HIT_SHARE = 1.5
+# drop only when the wider chunk beats keeping the cache by this much. Calibrated against the
+# measurements, not derived: the price is an upper bound -- it assumes the read per token falls as
+# the set over the chunk, and measured it does not -- so the margin carries what the model gets
+# wrong. It reproduces every measured case: a cold cache drops (+6% at 8 GB), a warm one keeps
+# (+6% at 8 GB, +5% at 6 GB, +2% at 10 GB for keeping).
+DROP_MARGIN = 1.8
 # the decode tokens a rebuilt cache misses while it warms, priced at one expert's wire bytes each
 WARMUP_TOKENS = 64
 
@@ -396,18 +400,26 @@ def plateau(spec, settings: dict) -> int:
                minimum(spec, settings).get("expert", 0))
 
 
-def plan_prefill(spec, settings: dict, prompt_tokens: int, params: dict) -> dict:
+def _prefill_seconds(prompt_tokens: int, batch: int, set_size: float, hit: float) -> float:
+    """What one prefill costs at this chunk width and hit rate: every chunk reads what the cache
+    does not hold and copies what it does, so the read and the copy are priced separately."""
+    chunks = prompt_tokens / max(batch, 1)
+    return chunks * set_size * ((1 - hit) / READ_BANDWIDTH + hit / COPY_BANDWIDTH)
+
+
+def plan_prefill(spec, settings: dict, prompt_tokens: int, params: dict,
+                 resident: int = 0) -> dict:
     """One turn's prefill: ``{batch, cache, rebuild, why}``, from ``pool_params``' fixed numbers --
-    arithmetic only, so a turn cannot recompute the spec's sizes.
+    arithmetic only, so a turn cannot recompute the spec's sizes. ``resident`` is what the expert
+    cache holds now, which is what decides whether dropping it costs any hits.
 
-    The expert cache is a **decode** lever, not a prefill one: routing is near-uniform (the top 128
-    of 256 experts are 52.9% of staging reads, against 50% for uniform), so the arena's size barely
-    moves the prefill hit rate. What it holds is memory, and memory is what a wide chunk needs --
-    and the read per token is the expert set over the chunk, so the chunk is the prefill lever.
+    Dropping the cache buys a wider chunk and costs the hits it was serving: the wide path copies
+    residents out of the arena instead of re-reading them (:meth:`Store.read_staging`), so a warm
+    cache is worth more to a prefill than it used to be. A **cold** cache (the first turn of a
+    session) costs nothing to drop, and the chunk wins; a warm one does not, and the cache stays.
 
-    So: size the widest chunk the pool allows once the cache is resized away, and pay for the
-    rebuild only when the prefill time saved beats it (:data:`DROP_MARGIN`). ``cache`` is the budget
-    to resize to before the prefill (None keeps it), ``rebuild`` the budget to give back after.
+    ``cache`` is the budget to resize to before the prefill (None keeps it), ``rebuild`` the budget
+    to give back after.
     """
     mode = str(settings.get("cache_for_prefill", Settings().cache_for_prefill)).strip().lower()
     if mode not in ("auto", "keep", "drop"):
@@ -424,17 +436,19 @@ def plan_prefill(spec, settings: dict, prompt_tokens: int, params: dict) -> dict
     # what the chunk can take is the pool before the base chunk's reservation: a wider chunk gives
     # its own reservation back, so counting it twice would charge the drop for memory it frees
     fits = max((params["raw"] - target - kv) // act_per_token(spec), 1)
-    if mode == "drop" or (fits > base
-                          and prompt_tokens * set_size / READ_BANDWIDTH
-                          * (1 / base - 1 / fits)
-                          > ((params["e_max"] - target)
-                             + WARMUP_TOKENS * set_size / (spec.summary()["experts"] or 1))
-                          / READ_BANDWIDTH * DROP_MARGIN):
+    if mode == "drop" or (fits > base and _prefill_seconds(
+            prompt_tokens, base, set_size, min(1.0, HIT_SHARE * resident / set_size))
+            > (_prefill_seconds(prompt_tokens, fits, set_size,
+                                min(1.0, HIT_SHARE * target / set_size))
+               + ((params["e_max"] - target)
+                  + WARMUP_TOKENS * set_size / (spec.summary()["experts"] or 1))
+               / READ_BANDWIDTH) * DROP_MARGIN):
         return {"batch": max(fits, base) if mode == "drop" else fits, "cache": target,
                 "rebuild": max(target, budget_at(params, prompt_tokens)),
-                "why": "cache_for_prefill drop" if mode == "drop" else "the chunk pays for the rebuild"}
+                "why": "cache_for_prefill drop" if mode == "drop"
+                else "the wider chunk costs no hits and pays for the rebuild"}
     return {"batch": base, "cache": None, "rebuild": None,
-            "why": "the rebuild costs more than the chunk saves"}
+            "why": "the cache serves the prefill; the chunk does not pay for losing it"}
 
 
 def pool_params(spec, settings: dict) -> dict:
