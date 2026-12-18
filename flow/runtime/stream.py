@@ -334,16 +334,22 @@ def budget_at(params: dict, ctx: int) -> int:
     return max(e_max - k * params["block"], params["floor"])
 
 
-def prefill_batch(spec, settings: dict) -> int:
-    """The prefill chunk size. ``prefill_batch_size`` set -> that; None -> half the pool spent on
-    activations, the other half left for the KV; no limit -> 2048. The activations a chunk allocates
-    are the one cost the budget cannot pin down (they depend on what mlx allocates per step), so the
-    per-token estimate is rough -- best effort, and ``--prefill-batch-size`` overrides it.
+# the chunk's width, bounded at both ends. 64 is below one call's worth of routing; 4096 is where
+# the measured throughput curve flattens (16k prompt: 2048 -> ~180, 3072 -> ~185 tok/s), so past it
+# the chunk buys nothing and only costs activations.
+BATCH_MIN, BATCH_MAX = 64, 4096
 
-    Half, not all: :func:`pool` reserves what the chunk costs, so a chunk sized from the whole pool
-    would leave the KV nothing -- which for a dense model, whose pool is all KV, means no context at
-    all. Bigger is faster (the read per token is the expert set over the chunk), so this is a floor
-    to raise by hand once the plan's activation line says it fits."""
+
+def prefill_batch(spec, settings: dict) -> int:
+    """The prefill chunk size. ``prefill_batch_size`` set -> that; None -> the share of the room
+    :data:`Settings.expert_cache_share` leaves the cache, which takes the rest; no limit -> 2048.
+    The activations a chunk allocates are the one cost the budget cannot pin down (they depend on
+    what mlx allocates per step), so the per-token estimate is rough -- best effort, and
+    ``--prefill-batch-size`` overrides it.
+
+    The split is a measured trade, not a guess: over an 8x cache range decode moves +13-25% and
+    prefill -45 to -70%, so the balanced point sits well below half, and the knob is there to move
+    it either way. A dense model has no cache to give, so its room is split as it was."""
     asked = settings.get("prefill_batch_size")
     if asked:
         return int(asked)
@@ -352,12 +358,14 @@ def prefill_batch(spec, settings: dict) -> int:
         return 2048
     per_token = act_per_token(spec)
     # what the chunk can take is the pool less what the run cannot give up: the expert cache's floor
-    # (a call routes top_k of them, so it needs slots even at zero budget) and one block of KV. The
-    # rest is split, half to the chunk and half to the context it leaves.
+    # (a call routes top_k of them, so it needs slots even at zero budget) and one block of KV.
+    share = min(max(float(settings.get("expert_cache_share",
+                                       Settings().expert_cache_share) or 0.0), 0.0), 1.0)
     held = (minimum(spec, settings).get("expert", 0)
             + (block_bytes(settings) if sizes(spec).get("expert", 0) else 0))
-    headroom = max((_pool_raw(spec, settings) or 0) - held, 0) // 2
-    return max(64, min(2048, headroom // per_token))
+    room = max((_pool_raw(spec, settings) or 0) - held, 0)
+    chunk = room * (1 - share) if sizes(spec).get("expert", 0) else room // 2
+    return max(BATCH_MIN, min(BATCH_MAX, int(chunk // per_token)))
 
 
 # the SSD read bandwidth the per-turn drop arithmetic prices against, in bytes per second. Measured
@@ -407,16 +415,16 @@ def _prefill_seconds(prompt_tokens: int, batch: int, set_size: float, hit: float
     return chunks * set_size * ((1 - hit) / READ_BANDWIDTH + hit / COPY_BANDWIDTH)
 
 
-def plan_prefill(spec, settings: dict, prompt_tokens: int, params: dict,
-                 resident: int = 0) -> dict:
+def plan_prefill(spec, settings: dict, prompt_tokens: int, params: dict) -> dict:
     """One turn's prefill: ``{batch, cache, rebuild, why}``, from ``pool_params``' fixed numbers --
-    arithmetic only, so a turn cannot recompute the spec's sizes. ``resident`` is what the expert
-    cache holds now, which is what decides whether dropping it costs any hits.
+    arithmetic only, so a turn cannot recompute the spec's sizes.
 
-    Dropping the cache buys a wider chunk and costs the hits it was serving: the wide path copies
-    residents out of the arena instead of re-reading them (:meth:`Store.read_staging`), so a warm
-    cache is worth more to a prefill than it used to be. A **cold** cache (the first turn of a
-    session) costs nothing to drop, and the chunk wins; a warm one does not, and the cache stays.
+    Dropping the cache buys a wider chunk and costs what the cache was serving: the wide path copies
+    residents out of the arena instead of re-reading them (:meth:`Store.read_staging`), and a resize
+    empties it, so the prefill starts cold either way. It is worth it when the prompt is long enough
+    that the chunk's saving beats the resize and the warmup that follows -- minutes-long prefills,
+    where the warmup is noise; seconds-long ones, where it is the whole story. The token count is
+    known before the prefill starts, so the decision is arithmetic, not a guess.
 
     ``cache`` is the budget to resize to before the prefill (None keeps it), ``rebuild`` the budget
     to give back after.
@@ -437,7 +445,7 @@ def plan_prefill(spec, settings: dict, prompt_tokens: int, params: dict,
     # its own reservation back, so counting it twice would charge the drop for memory it frees
     fits = max((params["raw"] - target - kv) // act_per_token(spec), 1)
     if mode == "drop" or (fits > base and _prefill_seconds(
-            prompt_tokens, base, set_size, min(1.0, HIT_SHARE * resident / set_size))
+            prompt_tokens, base, set_size, min(1.0, HIT_SHARE * params["e_max"] / set_size))
             > (_prefill_seconds(prompt_tokens, fits, set_size,
                                 min(1.0, HIT_SHARE * target / set_size))
                + ((params["e_max"] - target)
@@ -449,6 +457,21 @@ def plan_prefill(spec, settings: dict, prompt_tokens: int, params: dict,
                 else "the wider chunk costs no hits and pays for the rebuild"}
     return {"batch": base, "cache": None, "rebuild": None,
             "why": "the cache serves the prefill; the chunk does not pay for losing it"}
+
+
+def resize_at(spec, settings: dict, params: dict, ceiling: int) -> int:
+    """The smallest prompt length at which ``auto`` drops the cache, or 0 when it never does.
+
+    Scanned, not bisected: the decision is not monotone in the token count. A longer prompt saves
+    more from the wider chunk, but its KV eats the room the wider chunk needs, so past some length
+    the resize stops paying and the cache stays. The first length that drops is the number worth
+    quoting -- below it the resize is not worth its warmup."""
+    n = 64
+    while n <= ceiling:
+        if plan_prefill(spec, settings, n, params)["cache"]:
+            return n
+        n *= 4
+    return 0
 
 
 def pool_params(spec, settings: dict) -> dict:

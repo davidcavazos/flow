@@ -256,11 +256,8 @@ class Model:
             return {"batch": int(self.args.get("prefill_step_size") or 2048),
                     "cache": None, "rebuild": None, "why": "no settings"}
         store = self.stores.get("expert")
-        # what the cache holds now is what dropping it would cost: the wide path copies residents
-        # instead of re-reading them, so a warm cache is worth keeping
-        resident = store.cached_bytes() if store is not None else 0
         plan = stream.plan_prefill(self.spec, self.settings.to_dict(), prompt_tokens,
-                                   self._params(), resident)
+                                   self._params())
         self.args["prefill_step_size"] = plan["batch"]
         self.rebuild_cache = plan["rebuild"]
         if plan["cache"] is not None and store is not None and store.budget > plan["cache"]:

@@ -106,17 +106,24 @@ class ModelPlan:
         out.append(f"        checkpoints {human_bytes(chk)} ({marks}), "
                    f"{human_bytes(chk // marks)}/checkpoint")
 
-        # the chunk is not free: its activations are the one cost the file cannot state, and they
-        # are what makes a large prefill_batch_size trade against the expert cache
+        # the cache and the chunk split one room, so the plan states the split and what it produces:
+        # the share asked for, the cache and chunk it resolves to, and the policy a long prompt runs
+        # under. The chunk is per turn, so the batch a turn actually used is in its own report.
         act = stream.prefill_act(spec, values)
-        out.append(f"        prefill_batch_size {stream.prefill_batch(spec, values)}, "
-                   f"{human_bytes(act)} of activations "
-                   f"({human_bytes(stream.act_per_token(spec))}/token)")
-        # the cache's part in a prefill: the policy, and the size it is rebuilt to. The chunk is
-        # per turn, so this line states the policy -- the batch a turn runs is in its own report
-        out.append(f"        cache_for_prefill {values.get('cache_for_prefill')}, "
-                   f"expert_cache_cycles {values.get('expert_cache_cycles')}, "
-                   f"{human_bytes(stream.plateau(spec, values))} to rebuild to")
+        batch = stream.prefill_batch(spec, values)
+        share = values.get("expert_cache_share")
+        out.append(f"        cache/chunk: share {share} -> {human_bytes(e_max)} cache, "
+                   f"{batch}-token chunk ({human_bytes(act)} of activations, "
+                   f"{human_bytes(stream.act_per_token(spec))}/token)")
+        plateau = stream.plateau(spec, values)
+        policy = str(values.get("cache_for_prefill", Settings().cache_for_prefill))
+        at = stream.resize_at(spec, values, stream.pool_params(spec, values),
+                              max(self.max_context, 1))
+        out.append(f"        long-prompt resize: {policy}" + (
+            f" -- drops to {human_bytes(plateau)} for a {human_count(at)}+ token prompt, "
+            f"rebuilds after" if at and policy != "keep" else
+            (" -- never pays for the resize" if policy == "auto" else
+             f" -- forced, rebuilds to {human_bytes(plateau)}")))
         # and the read-ahead pipeline stages a buffer per read kept in flight, out of the same pool
         ahead = int(values.get("prefill_read_ahead", Settings().prefill_read_ahead))
         stage = stream.staging_bytes(spec, values)

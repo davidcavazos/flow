@@ -118,9 +118,18 @@ cycles of experts the rebuild holds; below one cycle the cache evicts what it is
 batch a turn ran is on its own prefill line, and a drop, rebuild or resize is logged at warning.
 
 The wide prefill path copies a resident expert out of the arena instead of re-reading it from SSD,
-so the cache serves prefill too: a warm cache is worth keeping (+6% at an 8 GB limit), and a cold
-one -- the first turn of a session -- costs nothing to drop for a wider chunk (+6% there). `auto`
-prices that per turn; `keep` and `drop` force it.
+so the cache serves prefill too.
+
+`--expert-cache-share` (default 0.4) is the cache's share of the pool's room; the prefill chunk takes
+the rest. Measured over an 8x cache range, decode moves +13-25% and prefill -45 to -70%, so prefill
+is the more sensitive side and the balanced default sits below half: lower favours prefill, higher
+favours decode. The cache's floor is hard -- a call routes `top_k` experts, so it needs slots at any
+share.
+
+A long prompt resizes the cache away for the duration of the prefill and rebuilds it after, because
+the resize empties it and the prefill starts cold either way -- what it buys is the wider chunk.
+`auto` prices that per turn against the prompt's token count; `keep` and `drop` force it. It only
+fires when the cache is large enough that resizing it away actually buys width.
 
 ### Logging
 

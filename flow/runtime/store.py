@@ -679,13 +679,6 @@ class Store:
         """What the arenas hold -- the same arithmetic the plan uses, so the two cannot disagree."""
         return sum(slots * per for slots, per in self.plan.values())
 
-    def cached_bytes(self) -> int:
-        """What the arenas actually hold, as experts -- not what they are allocated to hold. The
-        wide path copies a resident expert instead of re-reading it, so this is what dropping the
-        cache costs a prefill: nothing on a cold cache, which is the first turn of a session."""
-        return sum(len(cache.hot) * self.groups[g]["per_item"]
-                   for g, cache in self.caches.items())
-
     @property
     def budget(self) -> int:
         """The cache's current total budget -- every group holds the same number, which

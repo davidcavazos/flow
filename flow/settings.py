@@ -39,6 +39,10 @@ HELP = {
                          "needs",
     "expert_cache_cycles": "token cycles of experts the cache holds when it is rebuilt after a "
                            "prefill; below one cycle it evicts what it is about to read",
+    "expert_cache_share": "the share of the expert/context pool's room the expert cache takes, 0-1; "
+                          "the prefill chunk takes the rest. Decode is nearly flat across the cache "
+                          "size (+13-25%% over an 8x range) and prefill is steep (-45 to -70%%), so "
+                          "lower favours prefill and higher favours decode",
     "prefill_read_ahead": "expert reads kept in flight during prefill (0 = synchronous); a deeper "
                           "pipeline hides more SSD latency behind compute -- measure for your box",
     "seed": "rng seed",
@@ -98,6 +102,9 @@ class Settings:
     # what the cache is for
     cache_for_prefill: str = "auto"
     expert_cache_cycles: float = 1.0
+    # the cache/chunk split of the pool's room: measured, prefill is ~3x more sensitive to it than
+    # decode, so the balanced point sits well below half
+    expert_cache_share: float = 0.4
     seed: Optional[int] = 0
     temperature: Optional[float] = None
     top_p: Optional[float] = None

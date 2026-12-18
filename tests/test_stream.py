@@ -159,35 +159,53 @@ def test_the_prefill_plan_drops_the_cache_only_when_the_wider_chunk_pays():
     hit rate -- but its memory is what a wide chunk needs. So the plan prices the wider chunk
     against the rebuild, and only a long prompt pays for it."""
     s = spec({EXPERTS.name: "expert"})
-    base = {"min_slots": 16, "memory_limit_gb": 1.0, "pool_block_size_mb": 1,
+    base = {"min_slots": 16, "memory_limit_gb": 4.0, "pool_block_size_mb": 1,
             "prefill_read_ahead": 0}
     params = stream.pool_params(s, base)
     short = stream.plan_prefill(s, base, 64, params)
-    long = stream.plan_prefill(s, base, 20000, params)
+    long = stream.plan_prefill(s, base, 200000, params)
     assert short["cache"] is None and short["batch"] == stream.prefill_batch(s, base)
     assert long["cache"] is not None and long["batch"] > short["batch"]
     # the rebuild is what the pool allows at this context, and never below the plateau
     assert long["rebuild"] >= stream.plateau(s, base)
     # and both modes override the arithmetic
-    assert stream.plan_prefill(s, {**base, "cache_for_prefill": "keep"}, 20000, params)["cache"] \
+    assert stream.plan_prefill(s, {**base, "cache_for_prefill": "keep"}, 200000, params)["cache"] \
         is None
     assert stream.plan_prefill(s, {**base, "cache_for_prefill": "drop"}, 64, params)["cache"] \
         is not None
 
 
-def test_a_warm_cache_is_worth_keeping_and_a_cold_one_is_not():
-    """The wide path copies a resident expert instead of re-reading it, so a cache the prefill can
-    use costs nothing to keep -- and dropping it to widen the chunk gives up those hits. A cold
-    cache (the first turn of a session) has none to give up, so the chunk wins there."""
+def test_the_cache_chunk_split_moves_the_chunk_and_never_below_the_floor():
+    """``expert_cache_share`` is the cache's share of the room; the chunk takes the rest. Prefill is
+    measured ~3x more sensitive to it than decode, so the balanced default sits below half. The
+    cache's floor is hard: a share that asks for less still gets the routable minimum."""
     s = spec({EXPERTS.name: "expert"})
-    base = {"min_slots": 16, "memory_limit_gb": 1.0, "pool_block_size_mb": 1,
+    base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1,
+            "prefill_read_ahead": 0}
+    floor = stream.minimum(s, base)["expert"]
+    chunks = {share: stream.prefill_batch(s, {**base, "expert_cache_share": share})
+              for share in (0.0, 0.4, 0.8)}
+    assert chunks[0.0] > chunks[0.4] > chunks[0.8]        # more cache, smaller chunk
+    assert chunks[0.8] >= stream.BATCH_MIN
+    # and the cache the share leaves is never below the floor
+    for share in (0.0, 0.4, 0.8, 1.0):
+        settings = {**base, "expert_cache_share": share}
+        assert stream.expert_cache_max(s, settings) >= floor
+
+
+def test_a_resize_is_worth_it_only_when_the_prompt_is_long():
+    """A resize empties the cache, so the prefill starts cold either way; what it buys is the wider
+    chunk. Minutes-long prefills pay for it, seconds-long ones do not -- the token count is known
+    before the prefill starts, so this is arithmetic."""
+    s = spec({EXPERTS.name: "expert"})
+    base = {"min_slots": 16, "memory_limit_gb": 4.0, "pool_block_size_mb": 1,
             "prefill_read_ahead": 0}
     params = stream.pool_params(s, base)
-    cold = stream.plan_prefill(s, base, 20000, params, 0)
-    warm = stream.plan_prefill(s, base, 20000, params, params["e_max"])
-    assert cold["cache"] is not None, cold["why"]
-    assert warm["cache"] is None, warm["why"]
-    assert warm["batch"] < cold["batch"]
+    short = stream.plan_prefill(s, base, 200, params)
+    long = stream.plan_prefill(s, base, 200000, params)
+    assert short["cache"] is None, short["why"]
+    assert long["cache"] is not None, long["why"]
+    assert long["batch"] > short["batch"]
 
 
 def test_an_unknown_cache_for_prefill_is_a_typo_and_says_so():
