@@ -46,6 +46,8 @@ class Metrics:
     top_rate: float = 0.0                 # the fastest single token, in tok/s
     peak_memory: int = 0                  # peak MLX memory for the turn
     compiles: int = 0                     # kernel shapes compiled this turn (each is a recompile)
+    prefill_compiles: int = 0             # ... of them during prefill, and during decode
+    decode_compiles: int = 0
     stopped: bool = False                 # KeyboardInterrupt: what streamed is the answer
     cancelled: bool = False               # the caller's cancel flag stopped the run
     finish_reason: str = ""               # mlx-vlm's last one: "stop", "length", "cancelled"
@@ -67,8 +69,9 @@ class Metrics:
             fields.append(f"cpu {100 * self.decode_cpu / max(self.decode_seconds, 1e-9):.0f}%")
         if self.peak_memory:
             fields.append(f"peak {human_bytes(self.peak_memory)}")
-        if self.compiles and DETAIL:
-            fields.append(f"{self.compiles} compiles")
+        if self.compiles:
+            fields.append(f"{self.compiles} compiles "
+                          f"({self.prefill_compiles} prefill, {self.decode_compiles} decode)")
         if calls:
             fields.append(f"{calls} tool calls")
         context = self.prompt_tokens + self.tokens - 1
@@ -166,10 +169,11 @@ def bottleneck(stores: dict, seconds: float) -> str:
 
 
 def report_prefill(prompt_tokens: int, cached: int, seconds: float, stores: dict,
-                   batch: int = 0) -> None:
+                   batch: int = 0, compiles: int = 0) -> None:
     """The prefill summary, as soon as prefill ends, under the section's header: what it computed
     -- the tokens the cache did not serve -- and the caches that served it. The batch is here
-    because it is per turn now, so the plan's line no longer says what ran."""
+    because it is per turn now, so the plan's line no longer says what ran, and the compiles with
+    it: a kernel shape that has to be compiled again is a cost no cache knob touches."""
     from . import log, progress
     from .util import human_count, human_seconds
     progress.clear_bar()
@@ -177,7 +181,8 @@ def report_prefill(prompt_tokens: int, cached: int, seconds: float, stores: dict
     rate = computed / seconds if seconds else 0.0
     top = progress.run.get("top_prefill") or 0.0
     log.info(f"        avg {rate:.1f} tok/s, top {top:.1f} tok/s, "
-             f"{human_count(computed)} tokens in {human_seconds(seconds)}, batch {batch}")
+             f"{human_count(computed)} tokens in {human_seconds(seconds)}, batch {batch}, "
+             f"{compiles} compiles")
     for line in cache_lines(stores, seconds, computed):
         log.info(line)
     if (line := bottleneck(stores, seconds)):
@@ -377,6 +382,7 @@ class Model:
         shapes_at_start = len(leaves.SHAPES)
         snap_cpu = cpu_seconds()          # the CPU the prefill burns, kept out of the decode's
         batch = int(plan["batch"])
+        prefill_compiles = 0
         window = deque(maxlen=WINDOW)   # the fastest WINDOW-token stretch: one gap is noise
         try:
             for chunk in stream_generate(net, tok, prompt, **args):
@@ -386,8 +392,10 @@ class Model:
                     snap = _store_counters(self.stores)
                     prefill_stores = _diff(snap, self.last_snap)
                     self.last_snap = snap
+                    prefill_compiles = len(leaves.SHAPES) - shapes_at_start
                     report_prefill(n_prompt, int(getattr(chunk, "cached_tokens", 0) or 0),
-                                   now - start, prefill_stores, plan["batch"])
+                                   now - start, prefill_stores, plan["batch"],
+                                   prefill_compiles)
                     self._rebuild_cache(n_prompt)
                 window.append(now)
                 if len(window) == WINDOW:
@@ -422,6 +430,8 @@ class Model:
             top_rate=top,
             peak_memory=mx.get_peak_memory(),
             compiles=len(leaves.SHAPES) - shapes_at_start,
+            prefill_compiles=prefill_compiles,
+            decode_compiles=len(leaves.SHAPES) - shapes_at_start - prefill_compiles,
             # prefill is the prompt through the first token, decode is everything after it
             decode_seconds=elapsed - prefill_s,
             decode_cpu=cpu_seconds() - snap_cpu,

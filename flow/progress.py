@@ -204,6 +204,12 @@ class Counter:
         from . import engine
         decode(metrics.tokens, metrics.decode_seconds, metrics.top_rate, final=True)
         tokens = max(metrics.tokens - 1, 0)
+        if metrics.decode_compiles:
+            # a shape compiled during decode is one the prefill did not teach the kernel: each is a
+            # recompile, and the count says how much of the turn went to building graphs
+            log.info(f"        {metrics.decode_compiles} compiles during decode"
+                     + (f", {metrics.decode_compiles / max(tokens, 1):.1f} per token"
+                        if tokens else ""))
         for line in engine.cache_lines(metrics.decode_stores, metrics.decode_seconds, tokens):
             log.info(line)
         if (line := engine.bottleneck(metrics.decode_stores, metrics.decode_seconds)):
