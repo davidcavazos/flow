@@ -110,7 +110,13 @@ class ModelPlan:
         # are what makes a large prefill_batch_size trade against the expert cache
         act = stream.prefill_act(spec, values)
         out.append(f"        prefill_batch_size {stream.prefill_batch(spec, values)}, "
-                   f"{human_bytes(act)} of activations")
+                   f"{human_bytes(act)} of activations "
+                   f"({human_bytes(stream.act_per_token(spec))}/token)")
+        # the cache's part in a prefill: the policy, and the size it is rebuilt to. The chunk is
+        # per turn, so this line states the policy -- the batch a turn runs is in its own report
+        out.append(f"        cache_for_prefill {values.get('cache_for_prefill')}, "
+                   f"expert_cache_cycles {values.get('expert_cache_cycles')}, "
+                   f"{human_bytes(stream.plateau(spec, values))} to rebuild to")
         # and the read-ahead pipeline stages a buffer per read kept in flight, out of the same pool
         ahead = int(values.get("prefill_read_ahead", Settings().prefill_read_ahead))
         stage = stream.staging_bytes(spec, values)

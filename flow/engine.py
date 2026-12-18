@@ -165,9 +165,11 @@ def bottleneck(stores: dict, seconds: float) -> str:
     return f"bottleneck: {name} {100 * share:.0f}% -- {KNOBS[name]}"
 
 
-def report_prefill(prompt_tokens: int, cached: int, seconds: float, stores: dict) -> None:
+def report_prefill(prompt_tokens: int, cached: int, seconds: float, stores: dict,
+                   batch: int = 0) -> None:
     """The prefill summary, as soon as prefill ends, under the section's header: what it computed
-    -- the tokens the cache did not serve -- and the caches that served it."""
+    -- the tokens the cache did not serve -- and the caches that served it. The batch is here
+    because it is per turn now, so the plan's line no longer says what ran."""
     from . import log, progress
     from .util import human_count, human_seconds
     progress.clear_bar()
@@ -175,7 +177,7 @@ def report_prefill(prompt_tokens: int, cached: int, seconds: float, stores: dict
     rate = computed / seconds if seconds else 0.0
     top = progress.run.get("top_prefill") or 0.0
     log.info(f"        avg {rate:.1f} tok/s, top {top:.1f} tok/s, "
-             f"{human_count(computed)} tokens in {human_seconds(seconds)}")
+             f"{human_count(computed)} tokens in {human_seconds(seconds)}, batch {batch}")
     for line in cache_lines(stores, seconds, computed):
         log.info(line)
     if (line := bottleneck(stores, seconds)):
@@ -229,6 +231,51 @@ class Model:
     drafter_kind: str = "mtp"
     drafter_keep: object = None          # what the drafter's weights look at
     pool_params: object = None           # the expert/context pool's fixed numbers, computed lazily
+    rebuild_cache: object = None         # the expert cache to give back after this turn's prefill
+
+    def _params(self) -> dict:
+        """The pool's fixed numbers, computed once per model."""
+        from .runtime import stream
+        if self.pool_params is None:
+            self.pool_params = stream.pool_params(self.spec, self.settings.to_dict())
+        return self.pool_params
+
+    def _plan_turn(self, prompt_tokens: int) -> dict:
+        """This turn's prefill: the chunk size, and the expert cache resized out of its way when the
+        wider chunk pays for the rebuild (:func:`flow.runtime.stream.plan_prefill`). The chunk is
+        passed to mlx-vlm as a per-call override, and the resize is the store's."""
+        from . import log
+        from .runtime import stream
+        from .util import human_bytes
+        if self.settings is None:
+            return {"batch": int(self.args.get("prefill_step_size") or 2048),
+                    "cache": None, "rebuild": None, "why": "no settings"}
+        plan = stream.plan_prefill(self.spec, self.settings.to_dict(), prompt_tokens, self._params())
+        self.args["prefill_step_size"] = plan["batch"]
+        store = self.stores.get("expert")
+        self.rebuild_cache = plan["rebuild"]
+        if plan["cache"] is not None and store is not None and store.budget > plan["cache"]:
+            log.warning(f"expert cache {human_bytes(store.budget)} -> "
+                        f"{human_bytes(plan['cache'])} for a {plan['batch']}-token prefill "
+                        f"({plan['why']}); rebuilt after it")
+            store.resize(plan["cache"])
+        return plan
+
+    def _rebuild_cache(self, ctx: int) -> None:
+        """Give the expert cache back after a prefill resized it away: decode is what the cache is
+        for, and it warms as the run goes on. Rebuilt to what the pool allows at this context, and
+        never below the plateau -- below one token cycle it serves nothing."""
+        from . import log
+        from .runtime import stream
+        from .util import human_bytes
+        target, self.rebuild_cache = self.rebuild_cache, None
+        store = self.stores.get("expert")
+        if target is None or store is None or store.budget >= target:
+            return
+        target = max(target, stream.budget_at(self._params(), ctx))
+        log.warning(f"expert cache rebuilt {human_bytes(store.budget)} -> {human_bytes(target)} "
+                    f"for decode")
+        store.resize(target)
 
     def _shrink_expert_cache(self, ctx: int) -> None:
         """Keep the expert cache inside the pool as the context grows: when the KV at ``ctx`` has
@@ -236,14 +283,16 @@ class Model:
         allocating fresh and empty -- it warms as the run goes on). Shrinks only: a shorter context
         does not grow it back. The pool numbers are fixed for the run, so per token this is
         arithmetic; the resize itself is the store's."""
+        from . import log
         from .runtime import stream
+        from .util import human_bytes
         store = self.stores.get("expert")
         if store is None or self.settings is None:
             return
-        if self.pool_params is None:
-            self.pool_params = stream.pool_params(self.spec, self.settings.to_dict())
-        target = stream.budget_at(self.pool_params, ctx)
+        target = stream.budget_at(self._params(), ctx)
         if target < store.budget:
+            log.info(f"expert cache {human_bytes(store.budget)} -> {human_bytes(target)}: the "
+                     f"context at {ctx} tokens leaves no more room")
             store.resize(target)
 
     def generate(self, prompt: str,
@@ -312,9 +361,9 @@ class Model:
         ids = tok(prompt).input_ids
         n_prompt = len(ids) if isinstance(ids, list) or getattr(ids, "ndim", 1) < 2 else len(ids[0])
         progress.note_request(n_prompt)
-        # fit the prompt before prefill starts: the exact token count is known, so one resize here
-        # keeps the whole prefill inside the pool
-        self._shrink_expert_cache(n_prompt)
+        # size this turn's chunk against the pool, and move the expert cache out of its way when the
+        # wider chunk pays for the rebuild: the token count is known before prefill starts
+        plan = self._plan_turn(n_prompt)
         import mlx.core as mx
         mx.reset_peak_memory()        # the peak this report quotes is this turn's
         start, first, out, stopped = time.perf_counter(), None, [], False
@@ -323,7 +372,7 @@ class Model:
         from .runtime import leaves
         shapes_at_start = len(leaves.SHAPES)
         snap_cpu = cpu_seconds()          # the CPU the prefill burns, kept out of the decode's
-        batch = int(args.get("prefill_step_size") or 2048)
+        batch = int(plan["batch"])
         window = deque(maxlen=WINDOW)   # the fastest WINDOW-token stretch: one gap is noise
         try:
             for chunk in stream_generate(net, tok, prompt, **args):
@@ -334,7 +383,8 @@ class Model:
                     prefill_stores = _diff(snap, self.last_snap)
                     self.last_snap = snap
                     report_prefill(n_prompt, int(getattr(chunk, "cached_tokens", 0) or 0),
-                                   now - start, prefill_stores)
+                                   now - start, prefill_stores, plan["batch"])
+                    self._rebuild_cache(n_prompt)
                 window.append(now)
                 if len(window) == WINDOW:
                     top = max(top, (WINDOW - 1) / max(now - window[0], 1e-6))

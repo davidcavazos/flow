@@ -33,6 +33,12 @@ HELP = {
     "context_size": "context size (kv cache), tokens; None = as much as the budget allows",
     "max_tokens": "tokens to generate",
     "prefill_batch_size": "tokens per prefill chunk; None = as large as the budget allows",
+    "cache_for_prefill": "the expert cache during prefill: auto (drop it only when the wider chunk "
+                         "pays for the rebuild) | keep | drop -- prefill routes near-uniformly, so "
+                         "the cache serves it barely at all, and its memory is what a wide chunk "
+                         "needs",
+    "expert_cache_cycles": "token cycles of experts the cache holds when it is rebuilt after a "
+                           "prefill; below one cycle it evicts what it is about to read",
     "prefill_read_ahead": "expert reads kept in flight during prefill (0 = synchronous); a deeper "
                           "pipeline hides more SSD latency behind compute -- measure for your box",
     "seed": "rng seed",
@@ -88,6 +94,10 @@ class Settings:
     max_tokens: int = 65768
     prefill_read_ahead: int = 4
     prefill_batch_size: Optional[int] = None
+    # the expert cache's part in a prefill: its memory is what a wide chunk needs, and decode is
+    # what the cache is for
+    cache_for_prefill: str = "auto"
+    expert_cache_cycles: float = 1.0
     seed: Optional[int] = 0
     temperature: Optional[float] = None
     top_p: Optional[float] = None

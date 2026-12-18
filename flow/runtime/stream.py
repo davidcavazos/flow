@@ -38,18 +38,61 @@ from . import experts, partition, store
 
 _capped: set = set()          # expert-cache ceilings already warned about, so the warning is once
 
-# the transient activations a prefill chunk allocates, per token per hidden dim. Measured on a
-# 40-layer MoE at hidden 2048: ~2 MB per token of batch, rising linearly to ~1024 and then flat as
-# mlx reuses the buffers -- so this over-states a large chunk, which is the safe direction for a
-# budget. It is the one cost the file cannot state, and the reason a large prefill_batch_size is
-# not free.
-PREFILL_ACT_PER_HIDDEN = 1024
+# what an activation element costs: f32, because the activations take the parameters' dtype, not
+# the weights' quantized one
+ACT_BYTES = 4
+
+
+def act_per_token(spec) -> int:
+    """What one prefill token allocates at its peak, in bytes -- derived from the config.
+
+    The peak is the **widest layer's** live intermediates, not the sum over layers: mlx frees each
+    layer's tensors before the next and serves the next from the same cached buffers, so the layer
+    count does not enter (measured: resetting the peak before every layer of a 40-layer model
+    reports zero for all of them). Two terms:
+
+    * the **linear-attention state history** -- the gated-delta-net kernel declares a
+      ``(batch, steps, Hv, Dv, Dk)`` output, one recurrent state per token of the chunk, so
+      ``Hv*Dv*Dk`` elements per token. On a hybrid this dominates everything else.
+    * the **working set** of the widest block: attention's projections and output, a dense MLP's
+      gate/up/silu, or an MoE block's, whose routed copies multiply the block by ``top_k``. One at
+      a time, so the largest, not the sum.
+
+    Two terms a training-workspace formula would add and mlx-vlm does not pay: the attention score
+    matrix is never materialized (:func:`mx.fast.scaled_dot_product_attention` is fused, so there is
+    no ``S^2`` term), and the logits are one token per chunk (``logits_to_keep=1`), so the
+    vocabulary does not scale with the chunk.
+
+    Measured against four checkpoints -- peak difference against the batch, one chunk per run --
+    this is 0.8-2.6x of the measurement. The flat ``1024 bytes per hidden dim`` it replaces was
+    1.3-14.7x, and 15x too large on a plain dense model, which spent the difference on context.
+    Under-reserving is the dangerous direction (mlx thrashes, then swaps), so the slack belongs to
+    ``memory_limit_headroom_mb``, not to a fudge factor here.
+    """
+    def cfg(key) -> int:
+        value = spec._cfg(key)
+        if value is None:
+            value = (spec._list(key) or [0])[0]       # a per-layer list: its first entry
+        return int(value or 0)
+
+    hidden = cfg("hidden_size") or 1
+    heads = cfg("num_attention_heads") or 1
+    head = cfg("head_dim") or hidden // heads
+    kv_heads = cfg("num_key_value_heads") or heads
+    top_k = max(1, cfg("num_experts_per_tok"))
+    mlp = cfg("moe_intermediate_size") or cfg("intermediate_size")
+
+    working = max(heads * head + 2 * kv_heads * head + 2 * hidden,   # q, k, v, the output
+                  top_k * (hidden + 3 * mlp) + hidden)               # gate, up, silu, routed
+    state = (cfg("linear_num_value_heads") * cfg("linear_value_head_dim")
+             * cfg("linear_key_head_dim"))
+    # a config too thin to read charges a few hidden-width tensors, not nothing
+    return max((working + state) * ACT_BYTES, 8 * hidden * ACT_BYTES)
 
 
 def prefill_act(spec, settings: dict) -> int:
-    """The activations the prefill chunk allocates, in bytes: its tokens x the hidden size."""
-    hidden = spec.summary()["hidden"] or 1
-    return prefill_batch(spec, settings) * hidden * PREFILL_ACT_PER_HIDDEN
+    """The activations the prefill chunk allocates, in bytes: its tokens x what one costs."""
+    return prefill_batch(spec, settings) * act_per_token(spec)
 
 
 def sizes(spec) -> dict:
@@ -307,8 +350,7 @@ def prefill_batch(spec, settings: dict) -> int:
     limit = settings.get("memory_limit_gb")
     if not limit:
         return 2048
-    hidden = spec.summary()["hidden"] or 1
-    per_token = hidden * PREFILL_ACT_PER_HIDDEN
+    per_token = act_per_token(spec)
     # what the chunk can take is the pool less what the run cannot give up: the expert cache's floor
     # (a call routes top_k of them, so it needs slots even at zero budget) and one block of KV. The
     # rest is split, half to the chunk and half to the context it leaves.
@@ -318,11 +360,92 @@ def prefill_batch(spec, settings: dict) -> int:
     return max(64, min(2048, headroom // per_token))
 
 
+# the SSD read bandwidth the per-turn drop arithmetic prices against, in bytes per second. Measured
+# 5-7.6 GB/s; a constant, because the decision is made before the prefill starts and cannot wait
+# for a measurement.
+READ_BANDWIDTH = 6e9
+# drop the cache only when the prefill time the wider chunk saves beats the rebuild by this much.
+# The price below is an upper bound, not a prediction: it assumes the read per token falls as the
+# set over the chunk, and measured it does not -- a 16k prompt reads 438.6 GB at batch 344 and
+# 439.2 GB at batch 587, the same bytes per token either way. What the wider chunk actually buys is
+# amortizing the per-chunk overhead, and it grows with the pool: +1% at a 6 GB limit, +6% at 8 GB,
+# +9% at 10 GB (16k prompt, 104.4 -> 105.4, 164.5 -> 173.9, 196.5 -> 213.8 tok/s). So the margin is
+# set to keep the drop off short prompts, where the rebuild is the whole story.
+DROP_MARGIN = 1.5
+# the decode tokens a rebuilt cache misses while it warms, priced at one expert's wire bytes each
+WARMUP_TOKENS = 64
+
+
+def token_cycle_bytes(spec, settings: dict) -> int:
+    """One token cycle of experts, in bytes: ``min(top_k, n_experts)`` experts' worth of wire bytes.
+    The cache size at which a decode token's experts are all resident; below it a
+    least-recently-used cache evicts precisely what it is about to read next, and the hit rate goes
+    to zero rather than down (bmoe's cliff)."""
+    set_size = sizes(spec).get("expert", 0)
+    n = spec.summary()["experts"] or 1
+    return int(set_size / n * min(spec.top_k(), n))
+
+
+def plateau(spec, settings: dict) -> int:
+    """The cache to rebuild to after a prefill: ``expert_cache_cycles`` token cycles, at least the
+    routable floor. Below one cycle the cache serves nothing, so this is the smallest size worth
+    rebuilding to -- and where the floor is above the cycle, as it is on every model whose
+    ``min_slots`` and ``2*top_k`` agree, the floor is the target."""
+    cycles = float(settings.get("expert_cache_cycles", Settings().expert_cache_cycles) or 1.0)
+    return max(int(token_cycle_bytes(spec, settings) * cycles),
+               minimum(spec, settings).get("expert", 0))
+
+
+def plan_prefill(spec, settings: dict, prompt_tokens: int, params: dict) -> dict:
+    """One turn's prefill: ``{batch, cache, rebuild, why}``, from ``pool_params``' fixed numbers --
+    arithmetic only, so a turn cannot recompute the spec's sizes.
+
+    The expert cache is a **decode** lever, not a prefill one: routing is near-uniform (the top 128
+    of 256 experts are 52.9% of staging reads, against 50% for uniform), so the arena's size barely
+    moves the prefill hit rate. What it holds is memory, and memory is what a wide chunk needs --
+    and the read per token is the expert set over the chunk, so the chunk is the prefill lever.
+
+    So: size the widest chunk the pool allows once the cache is resized away, and pay for the
+    rebuild only when the prefill time saved beats it (:data:`DROP_MARGIN`). ``cache`` is the budget
+    to resize to before the prefill (None keeps it), ``rebuild`` the budget to give back after.
+    """
+    mode = str(settings.get("cache_for_prefill", Settings().cache_for_prefill)).strip().lower()
+    if mode not in ("auto", "keep", "drop"):
+        raise ValueError(f"cache_for_prefill {mode!r}: auto, keep or drop")
+    base = prefill_batch(spec, settings)
+    set_size, pool_ = params["set_size"], params["raw"]
+    if mode == "keep" or not set_size or pool_ is None:
+        return {"batch": base, "cache": None, "rebuild": None,
+                "why": "no expert cache" if not set_size or pool_ is None else "cache_for_prefill keep"}
+    # the cache is resized to the smallest size that still serves decode: one cycle, at least the
+    # floor. The arena is the staging buffer's size, so this is one fit's worth, not nothing.
+    target = min(params["e_max"], plateau(spec, settings))
+    kv = params["per_token"] * prompt_tokens
+    # what the chunk can take is the pool before the base chunk's reservation: a wider chunk gives
+    # its own reservation back, so counting it twice would charge the drop for memory it frees
+    fits = max((params["raw"] - target - kv) // act_per_token(spec), 1)
+    if mode == "drop" or (fits > base
+                          and prompt_tokens * set_size / READ_BANDWIDTH
+                          * (1 / base - 1 / fits)
+                          > ((params["e_max"] - target)
+                             + WARMUP_TOKENS * set_size / (spec.summary()["experts"] or 1))
+                          / READ_BANDWIDTH * DROP_MARGIN):
+        return {"batch": max(fits, base) if mode == "drop" else fits, "cache": target,
+                "rebuild": max(target, budget_at(params, prompt_tokens)),
+                "why": "cache_for_prefill drop" if mode == "drop" else "the chunk pays for the rebuild"}
+    return {"batch": base, "cache": None, "rebuild": None,
+            "why": "the rebuild costs more than the chunk saves"}
+
+
 def pool_params(spec, settings: dict) -> dict:
     """A run's fixed pool numbers, computed once: the pool, the expert ceiling and floor, the block
     and the per-token KV. The per-token shrink check is then arithmetic against these."""
     p = pool(spec, settings)
-    return {"pool": p - staging_bytes(spec, settings) if p is not None else None,
+    raw = _pool_raw(spec, settings)
+    stage = staging_bytes(spec, settings)
+    return {"pool": p - stage if p is not None else None,
+            # the pool before the base chunk's activation reservation: what a wider chunk can take
+            "raw": raw - stage if raw is not None else None,
             "e_max": expert_cache_max(spec, settings),
             "floor": minimum(spec, settings).get("expert", 0),
             "block": block_bytes(settings), "per_token": per_token(spec, settings),

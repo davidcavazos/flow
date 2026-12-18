@@ -106,6 +106,17 @@ give byte ranges, and the model runs from where it lives.
 flow run my-moe-model "..." --max-expert-cache-gb 4 --ngram-cache-gb 1
 ```
 
+### Per-turn prefill planning
+
+The prefill chunk is sized per turn, against the prompt's token count. A wide chunk is fast, and its
+activations come out of the same pool the expert cache lives in -- so a long prompt resizes the cache
+down for the duration of the prefill and rebuilds it after. The cache is a decode lever, not a
+prefill one (routing is near-uniform, so its size barely moves the prefill hit rate); what it holds
+is memory. `--cache-for-prefill auto` (default) drops it only when the wider chunk pays for the
+rebuild, `keep` never does, `drop` always does. `--expert-cache-cycles` (default 1) is how many token
+cycles of experts the rebuild holds; below one cycle the cache evicts what it is about to read. The
+batch a turn ran is on its own prefill line, and a drop, rebuild or resize is logged at warning.
+
 ### Logging
 
 The engine reports through one mechanism, gated by a level: `none`, `error`, `warning`, `info`
