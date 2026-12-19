@@ -11,10 +11,8 @@ The spec is data: pure queries (sizes, KV arithmetic, summaries) and two surface
 knowledge lives in ``flow/formats/<format>/models/<arch>.py``; this module only names the result.
 """
 
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
 
 
 @dataclass

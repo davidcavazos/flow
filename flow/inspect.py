@@ -10,7 +10,7 @@ from mlx_vlm.utils import get_model_and_args
 from .formats import plugin_for
 from .settings import model_path
 from .spec import ModelSpec
-from .runtime import store, stream
+from .runtime import store
 
 # what mlx-vlm raises when it cannot name a module for a config
 ERRORS = (ValueError, KeyError, ImportError, NotImplementedError, TypeError, AttributeError)
