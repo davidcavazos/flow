@@ -63,28 +63,30 @@ def resolve_models(args):
     room is its ``memory_budget_gb``, capped at that limit."""
     override = typed(args)
     target = str(args.target) if args.target else None
-
-    path = None
-    if target and not target.endswith(".toml") and not CONFIG_PATH.exists():
-        path = target                                   # a path, no config to read
-    elif target and target.endswith(".toml"):
-        path = target
-    elif not target:
+    # a .toml target is the config to read; anything else is a model, served on its own against the
+    # default config for its settings (and against nothing at all when there is no such file)
+    path = target if target and target.endswith(".toml") else None
+    if not target:
         path = str(CONFIG_PATH) if CONFIG_PATH.exists() else None
         if path is None:
             return ("no config: pass a config file or a model, or write ~/.flow/config.toml "
                     "with a [models] table"), 0, None
-    table = models(path)
-    if not table:
+    names = [target] if target else sorted(models(path))
+    if not names:
         return f"{path} has no [models] table -- serve needs at least one model", 0, path
-    names = [target] if (target and not target.endswith(".toml")) else sorted(table)
 
     limit_gb = resolve(request=override, config_path=path).memory_limit_gb
     entries = {}
     for name in names:
+        try:
+            where = model_path(name, path)
+        except FileNotFoundError as e:
+            log.warning(str(e))            # one alias with no file does not take the server down
+            continue
         settings = resolve(request=override, config_path=path, model=name)
-        entries[name] = Entry(name, model_path(name, path),
-                              replace(settings, memory_limit_gb=limit_gb))
+        entries[name] = Entry(name, where, replace(settings, memory_limit_gb=limit_gb))
+    if not entries:
+        return "no model to serve -- every name has no file behind it", 0, path
     return entries, int(limit_gb * 1e9) if limit_gb else None, path
 
 
