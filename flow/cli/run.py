@@ -44,8 +44,7 @@ def run(args) -> int:
         for gap in spec.gaps:
             print(f"- {gap}", file=sys.stderr)
         return 1
-    for line in spec.explain().splitlines():
-        print_metrics(line)
+    print_metrics(spec)
     plan = spec.plan(settings)
     tick("plan")
     for line in plan.explain().splitlines():

@@ -52,7 +52,7 @@ class ModelPlan:
     def explain(self) -> str:
         """What a run would do under these settings: the context, the memory it costs -- the main
         weights, vision, MTP, the n-gram cache, and the expert/context pool with the block it
-        shrinks by -- and the args it runs with. The settings-agnostic half is ``spec.explain()``."""
+        shrinks by -- and the args it runs with. The settings-agnostic half is ``str(spec)``."""
         spec, settings = self.spec, self.settings
         values = settings.to_dict()
         dtype = spec.kv_dtype(settings.kv_bits)

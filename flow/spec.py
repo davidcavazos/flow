@@ -200,32 +200,6 @@ class ModelSpec:
         from .plan import build
         return build(self, settings)
 
-    def explain(self) -> str:
-        """What the model is, settings-agnostic: identity, shape, disk size, and the minimum
-        memory a run needs -- the resident set plus the smallest each cache can be and still
-        route a call."""
-        from . import log
-        from .runtime import stream
-        from .settings import Settings
-        from .util import human_bytes, human_count
-        s = self.summary()
-        name = self.metadata.get("general.name") or self.arch or self.path.stem
-        out = [log.line("model", f"{name} ({self.format})"),
-               f"        {s['layers']} layers, hidden {s['hidden']}, "
-               f"vocab {human_count(s['vocab'])}"]
-        if s["experts"]:
-            out.append(f"        {s['experts']} experts x {s['experts_per_token']}/token")
-        if s["ctx"]:
-            out[-1] += f", context limit {human_count(s['ctx'])}"
-        floors = stream.minimum(self, Settings().to_dict())
-        parts = [f"{human_bytes(self.resident_bytes)} resident"]
-        parts += [f"{human_bytes(floors[k])} {k}" for k in sorted(floors)]
-        out.append(log.line("weights", f"{human_bytes(self.on_disk_bytes)} on disk, "
-                                       f"{human_bytes(self.resident_bytes + sum(floors.values()))} "
-                                       f"minimum to load"))
-        out.append("        " + " + ".join(parts))
-        return "\n".join(out)
-
     def codec_histogram(self) -> dict:
         counts: dict[str, int] = {}
         for ref in self.tensors.values():
@@ -272,8 +246,8 @@ class ModelSpec:
     # -- the human report -----------------------------------------------------------
 
     def __str__(self) -> str:
-        """What ``flow inspect`` prints: the file's facts, the KV arithmetic, the cache floors,
-        and the support verdict. Widths and labels are the CLI's contract -- tests read them."""
+        """The one human report, for ``flow inspect`` and ``flow run`` alike: the file's facts, the
+        KV arithmetic, the cache floors, the minimum a run needs, and the support verdict."""
         from .runtime import stream
         from .settings import Settings
         from .util import human_bytes
@@ -330,14 +304,16 @@ class ModelSpec:
         return out
 
     def _cache_lines(self, line, human_bytes, stream, settings) -> list:
-        """Per kind: the floor a budget is clamped up to -- the least a run can ask for and still
-        route a call -- and the size of the streamable set, which is what a cache costs once the
-        budget covers it."""
-        if not self.stream_kinds:
-            return []
-        sizes, floors = stream.sizes(self), stream.minimum(self, settings.to_dict())
-        return [line("caches", " + ".join(f"{k} {human_bytes(floors[k])} floor to "
-                                          f"{human_bytes(sizes[k])}" for k in sorted(sizes))),
-                line("min memory", f"{human_bytes(self.resident_bytes + sum(floors.values()))}"
-                                   f" -- resident {human_bytes(self.resident_bytes)} "
-                                   f"+ the floors")]
+        """The floor each kind is clamped up to -- the least a run can ask for and still route a
+        call -- the size of its streamable set, and the minimum a run needs: the resident set plus
+        those floors, which for a model with neither is just the resident set."""
+        floors = stream.minimum(self, settings.to_dict())
+        sizes = stream.sizes(self)
+        out = []
+        if sizes:
+            out.append(line("caches", " + ".join(f"{k} {human_bytes(floors[k])} floor to "
+                                                 f"{human_bytes(sizes[k])}" for k in sorted(sizes))))
+        out.append(line("min memory", f"{human_bytes(self.resident_bytes + sum(floors.values()))}"
+                                      f" -- resident {human_bytes(self.resident_bytes)}"
+                                      + (f" + {' + '.join(floors)}" if floors else "")))
+        return out
