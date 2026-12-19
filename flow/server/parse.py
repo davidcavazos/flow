@@ -20,6 +20,24 @@ from .thinking import split_thinking
 from .tools import for_parser, parser_for, wrap
 from .wire import delta
 
+# the markers a half-written call leaves behind when the run is cut short: the qwen family writes
+# its calls as markers, and a call that never closed leaves the markup in the answer
+MARKERS = ("<tool_call>", "</tool_call>", "<tool_call_open>", "<tool_call_close>",
+           "<|tool_call|>", "<|end|>", "<tool_response>", "<tool_response_close>", "<|eot_id|>")
+
+
+def _opens(text: str, module) -> bool:
+    """True when the answer opens a call the run never closed -- the truncated-call case."""
+    starts = [m for m in (getattr(module, "tool_call_start", None), "<function=") if m]
+    closes = [m for m in (getattr(module, "tool_call_end", None), "</function>") if m]
+    return any(m in text for m in starts) and not any(m in text for m in closes)
+
+
+def _cut(text: str) -> str:
+    """The text up to the first markup marker -- what the model wrote before it started a call."""
+    at = min((text.find(m) for m in MARKERS if text.find(m) >= 0), default=-1)
+    return text[:at].strip() if at >= 0 else text.strip()
+
 
 def parse(text: str, tokenizer, tools, prompt: str, settings: dict) -> tuple:
     """``(reasoning, content, calls)`` -- what the model meant, stated the way OpenAI states it.
@@ -42,6 +60,9 @@ def parse(text: str, tokenizer, tools, prompt: str, settings: dict) -> tuple:
         reasoning, content = split_thinking(result.remaining_text or "", start, end, opened,
                                             processor=tokenizer)
         content = strip_protocol_markers(content, module) or None
+    elif _opens(text, module):
+        # a call the run cut short: the markup is not an answer, only the text before it is
+        content = _cut(result.remaining_text or "") or None
     return reasoning, content, result.calls
 
 
