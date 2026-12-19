@@ -320,8 +320,8 @@ class Model:
         from . import log, progress
         from .runtime import checkpoints, stream
 
-        args = {**self.args, **overrides}
         stop = [str(s) for s in (overrides.pop("stop", None) or [])]  # flow's own, not mlx-vlm's
+        args = {**self.args, **overrides}
         if self.apc is not None:
             args.setdefault("apc_manager", self.apc)
         if session is not None:
