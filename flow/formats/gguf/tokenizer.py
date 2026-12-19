@@ -60,6 +60,9 @@ def build_tokenizer(spec):
     config = {name: meta[f"tokenizer.{key}"] for key, name in CONFIG_KEYS_RENAME.items()
               if f"tokenizer.{key}" in meta}
     kind = tok.get("tokenizer_type", "llama")
+    if kind not in _BACKENDS:
+        raise ValueError(f"tokenizer family {kind!r} is not built "
+                         f"(supported: {', '.join(sorted(_BACKENDS))})")
     backend = _BACKENDS[kind](tok, config, meta)
     _add_special_tokens(backend, tok)
     _add_special_ids(config, tok)
