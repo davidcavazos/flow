@@ -130,6 +130,54 @@ def test_the_stream_parser_wires_the_same_structure():
     assert finish.reason == "tool_calls" and finish.warning == ""
 
 
+def test_a_generation_that_raises_ends_the_stream_with_an_error():
+    # the reader waits on the queue's sentinel; a run that raises before its first token has to
+    # put it there anyway, or the stream never ends
+    import asyncio
+
+    from flow.server import app as appmod
+    from mlx_vlm.server.schemas import ChatRequest
+
+    class Tok:
+        tokenizer = None
+        response_template = None
+        chat_template = TEMPLATE
+
+        def encode(self, text, **kw):
+            return text.split()
+
+        def get_vocab(self):
+            return {}
+
+        def apply_chat_template(self, messages, **kw):
+            return " ".join(m["content"] for m in messages)
+
+    class Boom:
+        spec = SimpleNamespace(path="x")
+        args = {"max_kv_size": 100, "prefill_step_size": 64}
+        tokenizer = Tok()
+        apc = None
+
+        def generate(self, prompt, **kw):
+            raise RuntimeError("boom")
+
+    manager = SimpleNamespace(
+        loaded={"m": Boom()},
+        entries={"m": SimpleNamespace(settings=SimpleNamespace(to_dict=lambda: {}, seed=0))},
+        checkpoints={"m": None})
+    app = appmod.App.__new__(appmod.App)
+    app.m = manager
+    request = ChatRequest(model="m", stream=True,
+                          messages=[{"role": "user", "content": "hi"}])
+
+    async def collect():
+        return [event async for event in app.stream("r", "m", Boom(),
+                                                    manager.entries["m"].settings, request)]
+
+    events = asyncio.run(asyncio.wait_for(collect(), 10))
+    assert "generation failed: boom" in events[-1]
+
+
 def test_usage_is_the_openai_shape():
     metrics = Metrics(prompt_tokens=300, tokens=2, cached_tokens=256)
     assert wire.usage_of([metrics]).model_dump() == {

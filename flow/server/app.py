@@ -182,14 +182,14 @@ class App:
 
         async def drive(kwargs):
             try:
-                answer, metrics = await loop.run_in_executor(
+                return await loop.run_in_executor(
                     WORKERS, self._generate, model, prompt, settings, kwargs, on_token, name,
                     cancel.is_set)
             except Exception as e:            # the client gets an error event, not a closed socket
                 report(name, e)
                 return None, None, e
-            queue.put_nowait(None)            # the reader stops here
-            return answer, metrics, None
+            finally:
+                queue.put_nowait(None)        # the reader stops here, whatever the run returned
 
         chunk = lambda index, message, finish=None: wire.sse(
             wire.chunk(request_id, created, name, message, finish, index))
