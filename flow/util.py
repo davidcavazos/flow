@@ -1,12 +1,10 @@
-"""Byte and time formatting, size parsing, host memory.
+"""Byte and time formatting, and the host's own memory numbers.
 
-Nothing here knows about models or formats. :func:`resolve_size` is the CLI's translation step:
-what a human typed (``500M``, ``4G``, ``80%``) into the integer bytes the API takes.
+Nothing here knows about models or formats.
 """
 
 import hashlib
 import os
-import re
 import resource
 import subprocess
 import sys
@@ -14,23 +12,10 @@ import time
 
 GRAY, RESET = "\033[90m", "\033[0m"
 
-# Plain suffixes are decimal, the way a byte count on a box is quoted; a binary one has to say so.
-UNITS = {"": 1, "B": 1, "K": 1000, "KB": 1000, "M": 1000**2, "MB": 1000**2,
-         "G": 1000**3, "GB": 1000**3, "T": 1000**4, "TB": 1000**4,
-         "Ki": 1024, "KiB": 1024, "Mi": 1024**2, "MiB": 1024**2,
-         "Gi": 1024**3, "GiB": 1024**3, "Ti": 1024**4, "TiB": 1024**4}
-_SIZE = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*([KMGT]i?B?|B)?\s*$", re.IGNORECASE)
-_PERCENT = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*%\s*$")
-
 
 def brief(seconds: float) -> str:
     """A duration's time, in the unit it deserves."""
     return f"{seconds * 1000:.1f}ms" if seconds < 0.2 else human_seconds(seconds)
-
-
-def ctx(used: int, total: int) -> str:
-    """Context usage as ``pct% (used k/total k)``."""
-    return "-" if not total else f"{100 * used // total}% ({used // 1000}k/{total // 1000}k)"
 
 
 def parts(*fields) -> str:
@@ -84,93 +69,6 @@ def human_seconds(s) -> str:
 
 def tok_s(rate: float) -> str:
     return f"{rate:,.0f} tok/s" if rate else "-"
-
-
-def parse_size(text) -> int:
-    """``'500M'``, ``'4G'``, ``'1024MiB'``, ``'12.5'`` -> bytes. No percentages."""
-    if isinstance(text, (int, float)):
-        return int(text)
-    m = _SIZE.match(str(text))
-    if not m:
-        raise ValueError(f"not a size: {text!r}")
-    value, unit = float(m.group(1)), (m.group(2) or "").strip()
-    if unit and unit not in UNITS:
-        raise ValueError(f"unknown unit in {text!r}")
-    return int(value * UNITS[unit or ""])
-
-
-def parse_percent(text) -> float | None:
-    """``'80%'`` -> 0.8, else None."""
-    m = _PERCENT.match(str(text))
-    return float(m.group(1)) / 100.0 if m else None
-
-
-def page_size() -> int:
-    return os.sysconf("SC_PAGE_SIZE")
-
-
-def total_memory_bytes() -> int | None:
-    """What the box has, from ``sysctl hw.memsize``; None where that is unavailable."""
-    return _sysctl_int("hw.memsize")
-
-
-def available_memory_bytes() -> int | None:
-    """What the box could hand over without paging -- what a percentage of memory means.
-
-    ``vm_stat``'s reclaimable pool: free + inactive + speculative + purgeable, times the page size.
-    Wired and compressor pages are what the OS is using, so they stay out. Falls back to total
-    minus wired when ``vm_stat`` will not parse.
-    """
-    pages = _vm_stat()
-    if pages:
-        free = sum(pages.get(k, 0) for k in ("free", "inactive", "speculative", "purgeable"))
-        if free:
-            return free * page_size()
-    total = total_memory_bytes()
-    if total is None:
-        return None
-    wired = _sysctl_int("vm.page_wired_count")           # not a sysctl everywhere; may be None
-    return total - wired * page_size() if wired is not None else total
-
-
-def resolve_size(text, *, of_total: bool = False) -> int:
-    """A plain size, or a percentage of what the host can give (``of_total`` = of what it has)."""
-    percent = parse_percent(text)
-    if percent is None:
-        return parse_size(text)
-    host = total_memory_bytes() if of_total else available_memory_bytes()
-    if host is None:
-        raise ValueError(f"cannot resolve {text!r}: this host's memory is not readable")
-    return int(percent * host)
-
-
-def _sysctl_int(name: str) -> int | None:
-    try:
-        out = subprocess.run(["sysctl", "-n", name], capture_output=True, text=True,
-                             timeout=2).stdout.strip()
-        return int(out) if out else None
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
-
-
-def _vm_stat() -> dict[str, int]:
-    """``vm_stat`` as ``{page_count_name: pages}`` -- keys lowercased, spaces to underscores."""
-    try:
-        out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=2).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
-    pages = {}
-    for line in out.splitlines():
-        if ":" not in line:
-            continue
-        name, _, count = line.partition(":")
-        name = name.strip().lower().replace(" ", "_")
-        count = count.strip().rstrip(".")
-        try:
-            pages[name] = int(count)
-        except ValueError:
-            continue
-    return pages
 
 
 def power_mode() -> str:
