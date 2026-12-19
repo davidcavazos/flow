@@ -159,7 +159,7 @@ The slow suites are marked and kept out of the default run:
 
 ```sh
 pytest -m models      # tiny-random supported-model tests: download, convert to GGUF, load
-pytest -m imports     # the import-order matrix, a subprocess per case
+pytest -m imports     # the patch-order cases, a subprocess per case
 ```
 
 The model tests cache their checkpoints and conversions under `tests/models/`, and they hold many
@@ -193,7 +193,7 @@ streaming plan, and (for the MTP pair) that the drafter's on/off output matches.
 The pipeline is five plain functions, and the tree follows it:
 
 ```txt
-flow/__init__.py   the public API: install, inspect, Settings, ModelSpec, ModelPlan, Model, Metrics
+flow/__init__.py   the public API: inspect, Settings, ModelSpec, ModelPlan, Model, Metrics
 flow/spec.py       ModelSpec — the format-agnostic IR; pure queries, JSON, the human report
 flow/plan.py       ModelPlan — the budget clamps, the ledger, fits, the pre-made args
 flow/engine.py     Model.load / generate / chat, Metrics — the sanctioned side effects
@@ -242,5 +242,5 @@ reply, metrics = model.chat(messages)    # template render + generate
 
 `Settings` resolves request > `[models.NAME]` > `[flow]` top-level > model metadata > flow defaults.
 `ModelSpec`, `ModelPlan`, `Settings` and `Metrics` are dataclasses with `to_dict`/`from_dict` (JSON)
-and `__str__` (the human report the CLI prints). `flow.install()` runs on import — idempotent and
-order-independent; `FLOW_NO_INSTALL=1` opts out.
+and `__str__` (the human report the CLI prints). Importing flow loads nothing but the libraries;
+`flow.install()` puts the patches mlx-vlm needs on at the first `plan.load()`.
