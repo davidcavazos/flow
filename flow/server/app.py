@@ -172,6 +172,7 @@ class App:
                     yield chunk(message)
         except (asyncio.CancelledError, GeneratorExit):
             cancel.set()        # the run stops at its next token or chunk, and says what it has
+            log.info(log.line("cancel", f"{name} -- the client hung up"))
             raise
 
         answer, metrics = await task
