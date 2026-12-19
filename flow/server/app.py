@@ -184,9 +184,9 @@ class App:
         if finish.tail is not None:
             yield chunk(finish.tail)
         if finish.calls:
-            yield chunk(wire.delta(tool_calls=finish.calls), reason)
+            yield chunk(wire.delta(tool_calls=finish.calls))
         log_request(request, name, metrics, finish.all_calls, answer)
-        yield chunk(wire.delta(), reason)
+        yield chunk(wire.delta(), reason)      # the one chunk that closes the stream
         if request.stream_options and request.stream_options.include_usage:
             yield wire.sse(wire.usage_chunk(request_id, created, name, metrics))
         yield wire.DONE
