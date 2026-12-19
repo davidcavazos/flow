@@ -117,6 +117,8 @@ def gen_kwargs(request: ChatRequest) -> dict:
            if field in request.model_fields_set}
     if "logit_bias" in request.model_fields_set and request.logit_bias:
         out["logit_bias"] = {int(k): v for k, v in request.logit_bias.items()}
+    if "stop" in request.model_fields_set and request.stop:   # flow's own: the engine ends on it
+        out["stop"] = request.stop
     if "max_completion_tokens" in request.model_fields_set:   # the Responses-API spelling
         out["max_tokens"] = request.max_completion_tokens
     elif "max_tokens" in request.model_fields_set:

@@ -321,6 +321,7 @@ class Model:
         from .runtime import checkpoints, stream
 
         args = {**self.args, **overrides}
+        stop = [str(s) for s in (overrides.pop("stop", None) or [])]  # flow's own, not mlx-vlm's
         if self.apc is not None:
             args.setdefault("apc_manager", self.apc)
         if session is not None:
@@ -399,6 +400,8 @@ class Model:
                     top = max(top, (WINDOW - 1) / max(now - window[0], 1e-6))
                     progress.run["top"] = top
                 out.append(chunk.text)
+                if stop and any(s in "".join(out) for s in stop):
+                    break                     # a stop sequence: the answer ends before it
                 # decode grows the KV one token at a time: drop the expert cache a block as soon as
                 # the context outgrows the room it leaves
                 self._shrink_expert_cache(n_prompt + len(out))
@@ -441,7 +444,11 @@ class Model:
                     for kind, store in sorted(self.stores.items())} if self.stores else {},
             prefill_stores=prefill_stores,
             decode_stores=_diff(final_snap, snap))
-        return "".join(out), metrics
+        text = "".join(out)
+        if stop:
+            at = min((text.find(s) for s in stop if text.find(s) >= 0), default=-1)
+            text = text[:at] if at >= 0 else text
+        return text, metrics
 
     def chat(self, messages: list,
              on_token: Optional[Callable] = None,
