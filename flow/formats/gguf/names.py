@@ -31,6 +31,7 @@ def build(arch: str, metadata: dict, names: tuple, config: dict,
     table, root = getattr(module, "NAME_MAP", {}), getattr(module, "ROOT_MAP", {})
     prefix, op_table = getattr(module, "PREFIX", ""), getattr(module, "OPS", {})
     reorder, split = getattr(module, "REORDER", {}), getattr(module, "SPLIT", {})
+    swap = getattr(module, "SWAP", {})
     rows_of = getattr(module, "split_rows", lambda _suffix, _config: 0)
     shard_of = getattr(module, "shard_table", None)
     tmap = gguf_map(arch, metadata) if not table and not root else None
@@ -53,6 +54,8 @@ def build(arch: str, metadata: dict, names: tuple, config: dict,
         else:
             path = name
         ops = [op_table[suffix]] if suffix in op_table else []
+        if suffix in swap:
+            ops.append(("deinterleave", config[swap[suffix]]))
         if r > 1 and suffix in reorder:
             axis, hd, front = reorder[suffix]
             hd = config["linear_value_head_dim"] if hd == "vhd" else hd

@@ -1,5 +1,40 @@
 {
-  "qwen3_5": ["gguf", "gguf.checkpoints", "gguf.mtp", "gguf.vision", "mlx", "mlx.checkpoints", "mlx.mtp", "mlx.vision"],
-  "qwen3_5_moe": ["gguf", "gguf.checkpoints", "gguf.mtp", "gguf.vision", "mlx", "mlx.checkpoints", "mlx.mtp", "mlx.vision"],
-  "qwen4_moe": ["gguf", "gguf.checkpoints", "gguf.mtp", "gguf.vision", "mlx", "mlx.checkpoints", "mlx.mtp", "mlx.vision"]
+  "qwen3_5": [
+    "gguf",
+    "gguf.checkpoints",
+    "gguf.mtp",
+    "gguf.vision",
+    "mlx",
+    "mlx.checkpoints",
+    "mlx.mtp",
+    "mlx.vision"
+  ],
+  "qwen3_5_moe": [
+    "gguf",
+    "gguf.checkpoints",
+    "gguf.mtp",
+    "gguf.vision",
+    "mlx",
+    "mlx.checkpoints",
+    "mlx.mtp",
+    "mlx.vision"
+  ],
+  "qwen4_moe": [
+    "gguf",
+    "gguf.checkpoints",
+    "gguf.mtp",
+    "gguf.vision",
+    "mlx",
+    "mlx.checkpoints",
+    "mlx.mtp",
+    "mlx.vision"
+  ],
+  "llama": [
+    "gguf",
+    "gguf.checkpoints",
+    "mlx",
+    "mlx.checkpoints",
+    "no-mtp",
+    "no-vision"
+  ]
 }

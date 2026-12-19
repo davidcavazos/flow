@@ -20,6 +20,10 @@ NAME_MAP = {".attn_q.weight": ".self_attn.q_proj.weight",
             ".ffn_down.weight": ".mlp.down_proj.weight",
             ".ffn_norm.weight": ".post_attention_layernorm.weight"}
 
+# the converter interleaves each head's Q and K rows for its rope kernel (conversion/llama.py,
+# LlamaModel.permute); the tree wants HF's order. Q is split by head count, K by key-head count.
+SWAP = {".attn_q.weight": "num_attention_heads", ".attn_k.weight": "num_key_value_heads"}
+
 ROOT_MAP = {"token_embd.weight": "model.embed_tokens.weight",
             "output_norm.weight": "model.norm.weight",
             "output.weight": "lm_head.weight"}
@@ -36,5 +40,11 @@ def fix_config(config: dict, metadata: dict, names: tuple) -> dict:
         config["head_dim"] = config["hidden_size"] // config["num_attention_heads"]
     theta = metadata.get("llama.rope.freq_base")
     if theta:
+        # mlx-vlm's LlamaConfig reads rope_theta and rope_scaling, not a rope_parameters block
+        config["rope_theta"] = theta
         config["rope_parameters"] = {"rope_type": "default", "rope_theta": theta}
+    # llama.cpp keeps a llama3 rope scaling only as a rope_freqs tensor, at its own defaults
+    if any(n.endswith("rope_freqs.weight") for n in names):
+        config["rope_scaling"] = {"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0,
+                                  "high_freq_factor": 4.0, "original_max_position_embeddings": 8192}
     return config

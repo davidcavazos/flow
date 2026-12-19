@@ -22,7 +22,8 @@ from mlx_kquant.codec_geometry import CODEC_GEOMETRY, GATHER_ONLY_CODECS
 
 from .dtypes import bytes_per_row
 
-__all__ = ["bytes_per_row", "logical_in", "packed_axis", "needs_values",
+__all__ = ["bytes_per_row", "logical_in",
+           "deinterleave_index", "packed_axis", "needs_values",
            "reorder_index", "run_ops", "unstack", "weights_of", "fused_order", "ops_suffix"]
 
 
@@ -45,6 +46,14 @@ def needs_values(ops, codec) -> bool:
     return packed_axis(ops) and codec in GATHER_ONLY_CODECS
 
 
+def deinterleave_index(rows: int, n_head: int) -> list:
+    """The row permutation that undoes llama.cpp's Q/K rope permutation: the converter interleaves
+    each head's two halves (conversion/llama.py, ``LlamaModel.permute``), so undoing it takes every
+    other row of each half."""
+    per, half = rows // n_head, rows // n_head // 2
+    return [h * per + (o % half) * 2 + o // half for h in range(n_head) for o in range(per)]
+
+
 def reorder_index(op) -> list:
     """The permutation a reorder applies to the axis it reorders: the first ``front`` elements
     stay where the converter left them, the rest are tiled per head group."""
@@ -63,6 +72,9 @@ def run_ops(value, ops, quantized=False):
             continue                        # the leaf runs it, on the activation
         if kind == "reshape_last" and value.ndim == 2:
             value = value.reshape(*value.shape, 1)      # mlx's conv layout, a view
+        elif kind == "deinterleave":
+            value = mx.take(value, mx.array(deinterleave_index(value.shape[0], op[1]),
+                                           dtype=mx.int32), axis=0)
         elif kind == "reshape_row":
             # a 1-output Linear: older converters store it flat (N,), master stores (1, N)
             if value.ndim == 1:
