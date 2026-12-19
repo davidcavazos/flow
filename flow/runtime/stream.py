@@ -142,14 +142,9 @@ def ngram_budget(spec, settings: dict) -> int:
 
 
 def vision_loaded(spec, settings: dict) -> bool:
-    """Whether the vision tower loads. ``auto``: the mmproj beside the model; ``on``: forced (the
-    loader raises when there is none); ``off``: never; a PATH: that file."""
-    mode = str(settings.get("vision", Settings().vision)).strip().lower()
-    if mode == "off":
-        return False
-    if mode == "auto":
-        return bool(spec.vision.get("path"))
-    return True                                  # on, or a PATH
+    """Whether the vision tower is asked for. An ``auto`` model with no mmproj beside it has no
+    bytes to count, so this is the setting alone -- :func:`vision_path` resolves the file."""
+    return str(settings.get("vision", Settings().vision)).strip().lower() != "off"
 
 
 def vision_path(spec, settings: dict):

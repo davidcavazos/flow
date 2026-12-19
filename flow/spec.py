@@ -246,8 +246,7 @@ class ModelSpec:
                 "model_type": self.model_type, "metadata": dict(self.metadata),
                 "config": dict(self.config),
                 "tensors": {name: ref.to_dict() for name, ref in self.tensors.items()},
-                "kv": {f"{k}/{v}": self.kv_bytes_per_token(k, v)
-                       for k, v in (("f16", "f16"), ("q8", "q8"), ("q8", "q4"), ("q4", "q4"))},
+                "kv": {f"{k}/{v}": self.kv_bytes_per_token(k, v) for k, v in self.KV_COMBOS},
                 "tokenizer": tok,
                 "on_disk_bytes": self.on_disk_bytes, "resident_bytes": self.resident_bytes,
                 "streamable_bytes": self.streamable_bytes, "streamed": list(self.streamed),
