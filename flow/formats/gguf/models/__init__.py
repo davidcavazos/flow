@@ -31,16 +31,20 @@ fill any of these, all optional:
     False for an architecture the prefix cache cannot serve; ``flow serve`` then runs it without
     checkpoints and says so. An architecture file that sets this says why in a comment.
 
-Everything here is data or a small function; the registry below reads the directory.
+Everything here is data or a small function; :func:`get` reads the directory.
 """
 
 import importlib
-import pkgutil
+from pathlib import Path
 
-ARCHS = {m.name: importlib.import_module(f"{__name__}.{m.name}")
-         for m in pkgutil.iter_modules(__path__)}
+_loaded: dict = {}
 
 
 def get(arch: str):
-    """The module for an architecture, or None."""
-    return ARCHS.get(arch)
+    """The module for an architecture, or None when the directory has no file for it. Imported on
+    first use, one architecture at a time: a file that fails to import breaks its own architecture,
+    not the ones that work."""
+    if arch not in _loaded:
+        path = Path(__path__[0]) / f"{arch}.py"
+        _loaded[arch] = importlib.import_module(f"{__name__}.{arch}") if path.exists() else None
+    return _loaded[arch]
