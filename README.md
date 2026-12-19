@@ -63,7 +63,7 @@ flow run my-model "Tell me a short story"
 An OpenAI-compatible endpoint — `/v1/models` and `/v1/chat/completions`, streaming and tool calls —
 over the same inspect, load, generate path as `flow run`. The target is a config file or a model;
 with no target it is `~/.flow/config.toml`, and that file must name at least one model. Every flag
-beats the config, which beats the defaults. Default port 8000.
+beats the config, which beats the defaults. Default port 8042.
 
 Models load on demand, against the memory limit — the hard number for all loaded models together:
 
@@ -76,9 +76,9 @@ cache lines above. One generation runs at a time.
 
 ```sh
 flow serve                                    # ~/.flow/config.toml
-flow serve ~/.flow/config.toml --port 8000
+flow serve ~/.flow/config.toml --port 8042
 flow serve my-model --memory-limit-gb 8
-curl http://127.0.0.1:8000/v1/chat/completions -d '{"model": "my-model",
+curl http://127.0.0.1:8042/v1/chat/completions -d '{"model": "my-model",
   "messages": [{"role": "user", "content": "What is this project about?"}]}'
 ```
 
