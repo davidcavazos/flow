@@ -119,6 +119,20 @@ def test_the_context_is_resolved_against_the_budget():
         == p.max_context
 
 
+def test_an_expert_the_store_cannot_group_is_a_gap():
+    # no layer in its name, so nothing would ever resolve it -- the model is not supported
+    from flow.inspect import mark_supported, sizes
+
+    # an expert name the planner detects and the store's own regexes do not: no projection to key on
+    stray = TensorRef(name="blk.0.weird.weight", file="x", offset=0, nbytes=4096,
+                      shape=(256, 2048, 1024), dtype="q4_k",
+                      target="model.layers.0.mlp.experts.weight")
+    s = sizes(spec(tensors={stray.name: stray}, stream_kinds={stray.name: "expert"},
+                   resident_bytes=0))
+    mark_supported(s)
+    assert not s.supported and any("no expert group" in g for g in s.gaps)
+
+
 def test_the_spec_plan_method_is_the_module_function():
     s = spec()
     assert s.plan(Settings()).cost == build(s).cost

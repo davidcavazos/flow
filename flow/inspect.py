@@ -9,7 +9,7 @@ from mlx_vlm.utils import get_model_and_args
 from .formats import plugin_for
 from .settings import model_path
 from .spec import ModelSpec
-from .runtime import stream
+from .runtime import store, stream
 
 # what mlx-vlm raises when it cannot name a module for a config
 ERRORS = (ValueError, KeyError, ImportError, NotImplementedError, TypeError, AttributeError)
@@ -57,6 +57,11 @@ def sizes(spec: ModelSpec) -> ModelSpec:
     spec.streamed = sorted(spec.stream_kinds)
     spec.streamable_bytes = sum(spec.tensors[n].nbytes for n in spec.streamed)
     spec.resident_bytes = spec.on_disk_bytes - spec.streamable_bytes
+    # an expert the store cannot group has no layer to land in, so nothing would ever resolve it.
+    # A lookup table falls through the same way and is fine: its rows are the group.
+    for name in spec.streamed:
+        if spec.stream_kinds[name] == "expert" and store.group_of(spec.tensors[name].target)[2] is None:
+            spec.gaps.append(f"{name}: no expert group for it, so the store cannot serve it")
     return spec
 
 
