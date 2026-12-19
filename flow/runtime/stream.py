@@ -602,7 +602,7 @@ def setup(model, spec, settings: dict, leaves=None) -> dict:
     """Put the streaming on the tree the loader built: ``{kind: store}``, empty when nothing streams.
 
     The spec's byte ranges are the whole contract -- nothing is loaded for the store, and nothing is
-    copied. The experts go through mlx-vlm's own partition, patch and report (:mod:`flow.experts`);
+    copied. The experts go through mlx-vlm's own partition, patch and report (:mod:`flow.runtime.experts`);
     the n-gram table goes through the arena store directly, because mlx-vlm has no version of it, and
     its leaves answer through mlx-kquant's kernels.
     """
@@ -639,7 +639,7 @@ def shards_for(model, spec, names: list) -> dict:
       is its own group, so the leaf's offset is zero and the scales/biases groups ride beside it
       when the codec keeps them outside the wire.
 
-    The shards are found by shape -- ``<container>.shards.<j>.weight``, :mod:`flow.plan`'s rule --
+    The shards are found by shape -- ``<container>.shards.<j>.weight``, :mod:`flow.runtime.partition`'s rule --
     because the file's name for the table is not always the tree's path to it."""
     containers = partition.shards([p for p, _ in tree_flatten(model.leaf_modules())])
     assert containers, "the n-gram table streams, but the tree has no sharded embedding for it"

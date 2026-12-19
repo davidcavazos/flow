@@ -6,7 +6,7 @@ them the way llama.cpp does, so the map is a table of file name -> tree path, an
 name), used for an architecture flow has no table for. An architecture with neither has nothing to
 rename: the file already writes the names the tree wants.
 
-The ops are data too -- ``models/<arch>.py`` carries them, ``flow.ops`` runs them. A reorder's
+The ops are data too -- ``models/<arch>.py`` carries them, :mod:`flow.runtime.ops` runs them. A reorder's
 parameters are the tiling the converter used, so they are completed here from the config.
 
 A file can also stack two tensors into one, which is the map in reverse: ``SPLIT`` names the

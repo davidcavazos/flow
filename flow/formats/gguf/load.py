@@ -1,7 +1,7 @@
 """Load a GGUF: the reader (mlx-kquant over the file's bytes) and the format's leaves.
 
-Everything that is not about the file lives in the generic layer: the tree comes from :mod:`flow.tree`,
-the name map's ops run through :func:`flow.ops.weights_of`, the leaf swaps are :mod:`flow.leaves`' and
+Everything that is not about the file lives in the generic layer: the tree comes from :mod:`flow.runtime.tree`,
+the name map's ops run through :func:`flow.runtime.ops.weights_of`, the leaf swaps are :mod:`flow.runtime.leaves`' and
 the streaming is :mod:`flow.runtime.stream`'s. What is left here is the two things only a GGUF can answer --
 where the arrays and their codecs come from, and which leaf classes a ggml codec needs.
 
@@ -43,7 +43,7 @@ def load(spec, options: dict | None = None) -> Model:
 
     # the name map, from the spec -- and the model's own sanitize for the last hop, so the loader and
     # the leaf swaps cannot disagree about where a tensor lands. The MTP block is left out: the
-    # drafter maps it into its own tree (flow.mtp), and the main tree has no modules for it.
+    # drafter maps it into its own tree (flow.runtime.mtp), and the main tree has no modules for it.
     mtp_names = set(spec.mtp.get("names", ()))
     weights, per_tensor, perms = ops.weights_of(
         {ref.name: (ref.target, ref.ops) for ref in spec.tensors.values()

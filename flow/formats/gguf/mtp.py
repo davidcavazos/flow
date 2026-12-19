@@ -77,7 +77,7 @@ def fill(drafter, spec, arrays, codecs) -> tuple:
 
 
 def load(spec, settings, arrays=None, codecs=None):
-    """The plugin's answer to flow.mtp.load: a built, filled drafter."""
+    """The plugin's answer to :func:`flow.runtime.mtp.load`: a built, filled drafter."""
     drafter = mtp.build(spec)
     drafter, keep = fill(drafter, spec, arrays or {}, codecs or {})
     return drafter, mtp.kind_for(spec), keep

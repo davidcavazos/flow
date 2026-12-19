@@ -3,9 +3,9 @@
 mlx-vlm's path is ``plan()`` -> an on-disk repack -> ``ExpertStore`` -> ``patch_model``. The repack is
 the one part flow cannot afford (a model big enough to need streaming would need a second copy on
 disk), so this module keeps the other three and feeds them the file the model came from: mlx-vlm's
-``plan()`` partitions the names, flow's store (:mod:`flow.store`) serves the byte ranges it names,
+``plan()`` partitions the names, flow's store (:mod:`flow.runtime.store`) serves the byte ranges it names,
 and mlx-vlm's ``patch_model`` swaps the switch layers. A GGUF's codecs are mlx-kquant's, so those
-experts answer through flow's own leaves (:mod:`flow.leaves`); the patch path -- ``Switch``, below --
+experts answer through flow's own leaves (:mod:`flow.runtime.leaves`); the patch path -- ``Switch``, below --
 is mlx's affine experts, chunked to the arena because flow's store is arena-bounded and mlx-vlm's
 ``OffloadedSwitchGLU`` resolves a whole call's experts at once.
 

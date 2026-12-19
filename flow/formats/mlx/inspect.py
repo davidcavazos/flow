@@ -48,7 +48,7 @@ def inspect(path) -> ModelSpec:
     if vision_names:
         spec.vision = {"names": vision_names,
                        "bytes": sum(spec.tensors[n].nbytes for n in vision_names)}
-    # The MTP block's tensors are marked here and stream nowhere -- the drafter owns them (flow.mtp)
+    # The MTP block's tensors are marked here and stream nowhere -- the drafter owns them (flow.runtime.mtp)
     mtp_names = sorted(n for n in spec.tensors if n.startswith("mtp."))
     if mtp_names:
         spec.mtp = {"names": mtp_names,

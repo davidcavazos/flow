@@ -236,7 +236,7 @@ class StreamingAffineEmbedding(nn.Module):
 
 
 def install_ngram(model, swaps: dict, store) -> int:
-    """Swap the n-gram table's leaves -- ``{leaf path: swap}`` from :func:`flow.stream.shards_for`.
+    """Swap the n-gram table's leaves -- ``{leaf path: swap}`` from :func:`flow.runtime.stream.shards_for`.
     A codec table (a gguf) answers through mlx-kquant's gather, the file's wire bytes being the
     kernel's own; an affine triple (mlx) gathers packed rows, scales and biases from the store and
     dequantizes with mlx. Keyed on the module path like the rest of the swaps here."""

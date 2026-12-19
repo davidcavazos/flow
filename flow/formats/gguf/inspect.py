@@ -53,7 +53,7 @@ def inspect(path) -> ModelSpec:
                 spec.config["vision_config"] = vision_config
             spec.on_disk_bytes += spec.vision["bytes"]
     # the MTP block is the layers after the decoder stack: an architecture that declares MTP names
-    # them here, and they stream nowhere -- the drafter owns them (flow.mtp)
+    # them here, and they stream nowhere -- the drafter owns them (flow.runtime.mtp)
     if spec.config and (hasattr(module, "MTP_SPECIAL") or hasattr(module, "MTP_SPLIT")):
         n = spec.config.get("num_hidden_layers") or 0
         mtp_names = [name for name in spec.tensors
