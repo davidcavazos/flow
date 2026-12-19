@@ -107,7 +107,10 @@ class App:
 
     async def one(self, request_id, name, model, settings, request):
         """The non-streaming path: one answer, parsed into structure, in one response."""
-        prompt = chat.prompt_of_request(self.tokenizer_of(request), request, settings)
+        try:
+            prompt = chat.prompt_of_request(self.tokenizer_of(request), request, settings)
+        except ValueError as e:            # a request the template cannot serve: the client's fault
+            return wire.error(400, str(e))
         kwargs = {**chat.gen_kwargs(request),
                   **self.checkpoints_of(request, settings, prompt)}
         self.notice(request, name, prompt)
@@ -133,7 +136,11 @@ class App:
 
         A client that hangs up (an aborted request closes the connection) closes this generator --
         the run is told to stop and says so on its way out."""
-        prompt = chat.prompt_of_request(self.tokenizer_of(request), request, settings)
+        try:
+            prompt = chat.prompt_of_request(self.tokenizer_of(request), request, settings)
+        except ValueError as e:
+            yield wire.error_event(str(e))
+            return
         cancel = threading.Event()          # set when the client hangs up
         kwargs = {**chat.gen_kwargs(request),
                   **self.checkpoints_of(request, settings, prompt, cancel.is_set)}

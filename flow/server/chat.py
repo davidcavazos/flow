@@ -13,6 +13,7 @@ from mlx_vlm.prompt_utils import extract_text_from_content, normalize_image_cont
 
 from flow.settings import Settings
 
+from . import tools
 from .mlx import ChatRequest
 
 # the OpenAI request fields that map straight onto mlx-vlm's generate kwargs
@@ -99,10 +100,13 @@ def kwargs_of(request: ChatRequest) -> dict:
 
 
 def prompt_of_request(tokenizer, request: ChatRequest, settings: Settings) -> str:
-    """The rendered prompt for this request: what it sent in ``chat_template_kwargs`` and in
-    ``reasoning_effort`` over what the settings supply."""
+    """The rendered prompt for this request: its ``tool_choice`` decides which tools the template
+    sees, and what it sent in ``chat_template_kwargs`` and ``reasoning_effort`` wins over the
+    settings."""
+    messages, chosen = tools.choice(request.messages, request.tools,
+                                    getattr(request, "tool_choice", None))
     effort = getattr(request, "reasoning_effort", None)
-    return prompt_of(tokenizer, request.messages, request.tools, settings,
+    return prompt_of(tokenizer, messages, chosen, settings,
                      {**kwargs_of(request), **({"reasoning_effort": effort} if effort else {})})
 
 

@@ -79,6 +79,53 @@ def _opener(tools):
         "<function=(?:" + "|".join(re.escape(n) for n in names) + r")>")
 
 
+# -- tool_choice -----------------------------------------------------------------
+
+REQUIRED = ("You must call one of the available functions to answer the user's request. "
+            "Do not answer directly without calling a function.")
+
+
+def choice(messages: list, tools, tool_choice) -> tuple:
+    """``(messages, tools)`` for this request's ``tool_choice``: ``none`` drops the tools, a named
+    function keeps only it, and a forced choice steers the model with an instruction. Adapted from
+    mlx-vlm 0.8.3 (``tools/policy.py``); raises ValueError on a choice that cannot be served."""
+    if tool_choice is None:
+        return messages, tools
+    if hasattr(tool_choice, "model_dump"):
+        tool_choice = tool_choice.model_dump(exclude_none=True)
+    if isinstance(tool_choice, str):
+        if tool_choice == "none":
+            return messages, None
+        if tool_choice == "auto":
+            return messages, tools
+        if tool_choice != "required":
+            raise ValueError(f"unknown tool_choice {tool_choice!r}")
+        if not tools:
+            raise ValueError("tool_choice 'required' needs at least one tool")
+        return _steer(messages, REQUIRED), tools
+    name = (tool_choice.get("function") or {}).get("name")
+    selected = [t for t in tools or [] if (t.get("function") or {}).get("name") == name]
+    if not selected:
+        raise ValueError(f"tool_choice references unknown function {name!r}")
+    return _steer(messages, f"You must call the {name!r} function to answer the user's request. "
+                            "Do not call any other function and do not answer directly."), selected
+
+
+def _steer(messages: list, instruction: str) -> list:
+    """The conversation with the instruction folded into the system message, or appended to the
+    last user message when there is no system turn to fold it into."""
+    out = [dict(m) for m in messages]
+    for message in out:
+        if message.get("role") == "system":
+            message["content"] = f"{message.get('content') or ''}\n\n{instruction}".strip()
+            return out
+    for message in reversed(out):
+        if message.get("role") == "user" and isinstance(message.get("content"), str):
+            message["content"] = f"{message['content']}\n\n{instruction}".strip()
+            return out
+    return [{"role": "system", "content": instruction}, *out]
+
+
 def for_parser(module, tools):
     """The wrapper for this parser, or None -- only the qwen XML format has the bare shape."""
     if module is None or getattr(module, "__name__", "").rsplit(".", 1)[-1] != "qwen3_coder":
