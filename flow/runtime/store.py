@@ -89,9 +89,11 @@ def group_of(name: str) -> tuple:
     for regex in (PEREXPERT_RE, STACKED_FUSED_RE, STACKED_RE):
         m = regex.match(name)
         if m:
-            group = f"layers.{int(m['layer'])}.{m['proj']}.{m['kind']}"
+            # a fused stack names one tensor for two projections, so it has no proj to key on
+            proj = m.groupdict().get("proj")
+            group = f"layers.{m['layer']}.{proj or 'fused'}.{m['kind']}"
             j = m.groupdict().get("j")
-            return group, (int(j) if j is not None else None), int(m["layer"]), m["proj"], m["kind"]
+            return group, (int(j) if j is not None else None), int(m["layer"]), proj, m["kind"]
     m = partition.NGRAM_SHARD_RE.match(name)
     if m:
         # one row shard's tensor: its rows are the group's items, and the layer key ties the

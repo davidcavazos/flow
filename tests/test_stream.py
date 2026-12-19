@@ -8,7 +8,7 @@ because the resident set already counts it.
 
 from pathlib import Path
 
-from flow.runtime import stream
+from flow.runtime import store, stream
 from flow.spec import ModelSpec, TensorRef
 
 CONFIG = {"num_hidden_layers": 2, "num_experts": 256, "num_experts_per_tok": 8,
@@ -225,3 +225,16 @@ def test_a_kind_whose_budget_covers_the_set_is_resident_and_costs_nothing():
     # experts are resident and charged nothing; the n-gram kind streams and is charged what it asked
     assert stream.streaming(s, settings) == {TABLE.name: "ngram"}
     assert stream.caches(s, settings) == {"ngram": int(0.001e9)}
+
+
+def test_a_fused_gate_up_stack_groups_without_a_projection():
+    """An MoE that stores gate and up as one tensor (gemma's spelling) has no projection to key a
+    group on; the group is keyed on the tensor it is, and its items are the experts."""
+    fused = TensorRef(name="blk.0.ffn_gate_up_exps.weight", file="x", offset=0,
+                      nbytes=128 * 1024 * 512, shape=(128, 1024, 512), dtype="q4_0",
+                      target="model.layers.0.mlp.experts.gate_up_proj.weight")
+    s = ModelSpec(path=Path("x"), config=CONFIG, tensors={fused.name: fused},
+                  stream_kinds={fused.name: "expert"})
+    groups = store.groups_of(s, [fused.name], "expert")
+    assert list(groups) == ["layers.0.fused.weight"]
+    assert len(groups["layers.0.fused.weight"]["items"]) == 128
