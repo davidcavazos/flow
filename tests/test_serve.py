@@ -226,6 +226,33 @@ class Counting:
 SETTINGS = {"checkpoints": 5, "prefill_batch_size": 512}
 
 
+def test_a_plan_over_the_server_limit_is_refused_before_anything_is_evicted():
+    # evicting cannot make a model that is over the limit fit, so it is refused where it stands
+    from flow.server.manager import Manager
+
+    class M(Manager):
+        evicted = []
+
+        def evict(self, name):
+            M.evicted.append(name)
+
+        def spec_of(self, entry):
+            from flow.plan import ModelPlan
+            return SimpleNamespace(plan=lambda _s: ModelPlan(
+                spec=None, settings=None, fits=False, cost={}, reason="does not fit"))
+
+    m = M({"big": SimpleNamespace(name="big", path="x",
+                                  settings=SimpleNamespace(memory_limit_headroom_mb=0))},
+          10 * 10**9)
+    m.loaded["small"] = SimpleNamespace(_lru=0.0)
+    try:
+        m.acquire("big")
+        assert False, "should have been refused"
+    except ValueError as e:
+        assert "does not fit" in str(e)
+    assert M.evicted == [] and "small" in m.loaded
+
+
 def test_a_close_marker_the_vocabulary_lacks_finds_no_boundary():
     # an architecture whose template ends a turn differently has to say so, or the conversation
     # silently runs without checkpoints
