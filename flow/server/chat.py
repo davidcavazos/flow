@@ -98,6 +98,14 @@ def kwargs_of(request: ChatRequest) -> dict:
     return getattr(request, "chat_template_kwargs", None) or {}
 
 
+def prompt_of_request(tokenizer, request: ChatRequest, settings: Settings) -> str:
+    """The rendered prompt for this request: what it sent in ``chat_template_kwargs`` and in
+    ``reasoning_effort`` over what the settings supply."""
+    effort = getattr(request, "reasoning_effort", None)
+    return prompt_of(tokenizer, request.messages, request.tools, settings,
+                     {**kwargs_of(request), **({"reasoning_effort": effort} if effort else {})})
+
+
 def prompt_of(tokenizer, messages: list, tools, settings: Settings, extra: Optional[dict] = None) -> str:
     """The rendered prompt: the request's own template settings (``extra``) win over the ones the
     settings file, the command line or the model's default supply. A model with no chat template
