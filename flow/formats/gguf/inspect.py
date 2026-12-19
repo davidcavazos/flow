@@ -47,6 +47,8 @@ def inspect(path) -> ModelSpec:
     mmproj = vision.find(path)
     if mmproj is not None:
         found = vision.facts(mmproj)
+        if found is None:
+            spec.notes.append(f"vision: {mmproj.name} is a tower flow cannot build")
         if found is not None:
             vision_config, spec.vision = found
             if spec.config:

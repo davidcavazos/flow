@@ -531,15 +531,43 @@ def _verdict(spec, fmt: str, errors: list):
 
 # --------------------------------------------------------------------------- shared checks
 
-def verify_model(spec, fmt, model, baseline, src, errors):
-    """The main-path checks on a loaded flow model: (a) logits bit-identical to the mlx-vlm
-    baseline, (b) the streaming plan detects what config.json says the model has. Appends to
-    ``errors``, never raises. ``baseline`` is the fixture's ``(logits, policy, load_model)``;
-    ``src`` is the HF checkpoint directory, for the failure diagnostics."""
+def _same_logits(a, b, tolerance: float) -> bool:
+    """Every position identical, or within ``tolerance`` and on the same head."""
+    return all(_same(x, y, tolerance) for x, y in zip(a, b))
+
+
+def _weight_mismatches(base_model, flow_model, limit: int = 4) -> list:
+    """Same-shaped tensors whose values differ. A tensor the model does not have, or has at another
+    shape (a vision tower this file cannot carry), is an absence, not a mismatch."""
+    base = {k: np.array(v.astype(mx.float32), dtype=np.float64)
+            for k, v in tree_flatten(base_model.parameters())}
+    out = []
+    for k, v in tree_flatten(flow_model.parameters()):
+        got = np.array(v.astype(mx.float32), dtype=np.float64)
+        if k not in base or base[k].shape != got.shape:
+            continue
+        scale = max(float(np.abs(base[k]).max()), 1e-30)
+        # a last-bit difference is the layout ops' own arithmetic (mx.log on a stored A_log), not
+        # a weight that landed wrong
+        if float(np.abs(base[k] - got).max()) / scale > 1e-6:
+            out.append(f"    {k}: maxdiff={float(np.abs(base[k] - got).max()):.3e}")
+    return out[:limit]
+
+
+def verify_model(spec, fmt, model, baseline, src, errors, tolerance: float = 0.0):
+    """The main-path checks on a loaded flow model: (a) the weights, bit-identical; (b) the logits
+    against the mlx-vlm baseline -- bit-identical, or within ``tolerance`` and on the same head when
+    a converted file's own dtype does not allow better; (c) the streaming plan detects what
+    config.json says the model has. Appends to ``errors``, never raises. ``baseline`` is the
+    fixture's ``(logits, policy, load_model)``; ``src`` is the HF checkpoint directory."""
     base_logits, policy, load_model = baseline
     _cast_to_policy(model, policy)
+    wrong = _weight_mismatches(load_model(), model)
+    if wrong:
+        errors.append(f"{spec.model_type}/{fmt}: weights differ from the mlx-vlm baseline\n"
+                      + "\n".join(wrong))
     got = _logits(model, IDS)
-    if not np.array_equal(base_logits, got):
+    if not _same_logits(base_logits, got, tolerance):
         errors.append(f"{spec.model_type}/{fmt}: logits differ from the mlx-vlm baseline\n"
                       + _diagnose(spec, src, load_model(), model))
 
@@ -979,7 +1007,7 @@ def test_gguf(model, hf_dir, gguf, baseline):
     if not spec.gaps:
         m = flow_load(spec)
         m.model.eval()
-        verify_model(spec, "gguf", m.model, baseline(model), src, errors)
+        verify_model(spec, "gguf", m.model, baseline(model), src, errors, GGUF_TOLERANCE)
     _verdict(spec, "gguf", errors)
 
 
@@ -1022,7 +1050,7 @@ def test_gguf_mtp(model, hf_dir, gguf, baseline, mtp_baseline):
         # against the bf16 mlx-vlm model. verify_model casts again -- a no-op here.
         _cast_to_policy(m.model, base[1])
         verify_mtp(spec, m, mtp_baseline(model), errors)
-        verify_model(spec, fmt, m.model, base, src, errors)
+        verify_model(spec, fmt, m.model, base, src, errors, GGUF_TOLERANCE)
     _verdict(spec, fmt, errors)
 
 

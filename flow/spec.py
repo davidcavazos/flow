@@ -23,15 +23,17 @@ class Slice:
     name: str                                 # the name the layout pass sees it under
     target: str                               # its path in the model tree
     ops: tuple = ()                           # the layout ops its own name carries
-    rows: int = 0                             # how many rows it takes, from the front of the stack
+    rows: int = 0                             # how many it takes, from the front of the stack
+    axis: int = 0                             # the axis it is cut from
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "target": self.target, "ops": list(self.ops), "rows": self.rows}
+        return {"name": self.name, "target": self.target, "ops": list(self.ops),
+                "rows": self.rows, "axis": self.axis}
 
     @classmethod
     def from_dict(cls, data: dict) -> "Slice":
         return cls(name=data["name"], target=data["target"], ops=tuple(data.get("ops", ())),
-                   rows=data.get("rows", 0))
+                   rows=data.get("rows", 0), axis=data.get("axis", 0))
 
 
 @dataclass

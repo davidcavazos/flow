@@ -33,6 +33,7 @@ def build(arch: str, metadata: dict, names: tuple, config: dict,
     reorder, split = getattr(module, "REORDER", {}), getattr(module, "SPLIT", {})
     swap = getattr(module, "SWAP", {})
     rows_of = getattr(module, "split_rows", lambda _suffix, _config: 0)
+    axis_of = getattr(module, "split_axis", lambda _suffix: 0)
     shard_of = getattr(module, "shard_table", None)
     tmap = gguf_map(arch, metadata) if not table and not root else None
     aliased = {canon: key for key, (_t, canon) in tmap.mapping.items() if key != canon} \
@@ -81,7 +82,8 @@ def build(arch: str, metadata: dict, names: tuple, config: dict,
         for landing in split[suffix]:
             sliced = name[: -len(suffix)] + landing
             path, ops = resolve(sliced)
-            parts.append(Slice(name=sliced, target=path, ops=ops, rows=rows_of(landing, config)))
+            parts.append(Slice(name=sliced, target=path, ops=ops, rows=rows_of(landing, config),
+                               axis=axis_of(suffix)))
         stacked[name] = tuple(parts)
     source = "flow's table" if (table or root) else \
         f"gguf-py's map ({len(aliased)} aliased)" if tmap else "the file's own names"

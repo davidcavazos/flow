@@ -107,12 +107,15 @@ def unstack(mapping, arrays, codecs, stacked) -> tuple:
             continue
         rows = 0
         for part in parts:
-            arrays[part.name], mapping[part.name] = wire[rows:rows + part.rows], (part.target, part.ops)
+            index = slice(rows, rows + part.rows)
+            arrays[part.name] = (wire[:, index] if part.axis == 1 else wire[index])
+            mapping[part.name] = (part.target, part.ops)
             if codec:
                 codecs[part.name] = codec
             rows += part.rows
-        if rows != wire.shape[0]:
-            raise ValueError(f"{name}: its slices take {rows} rows, the tensor has {wire.shape[0]}")
+        if rows != wire.shape[part.axis]:
+            raise ValueError(f"{name}: its slices take {rows} of {wire.shape[part.axis]} "
+                             f"on axis {part.axis}")
     return mapping, arrays, codecs
 
 

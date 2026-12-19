@@ -78,6 +78,8 @@ def facts(path) -> tuple[dict, dict] | None:
         return None
     if "clip.vision.block_count" not in meta:
         return None
+    if any(key not in meta for key in _CONFIG.values()):
+        return None                    # another family's tower, which flow does not know how to build
     config = {hf: meta[key] for hf, key in _CONFIG.items()}
     config["num_position_embeddings"] = (config["image_size"] // config["patch_size"]) ** 2
     config["deepstack_visual_indexes"] = [

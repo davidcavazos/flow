@@ -126,7 +126,8 @@ def _llama(tok, config, meta):
     return t
 
 
-_BACKENDS = {"gpt2": _gpt2, "llama": _llama}
+# gemma4's vocabulary is a sentencepiece BPE, which _llama builds
+_BACKENDS = {"gpt2": _gpt2, "llama": _llama, "gemma4": _llama}
 
 
 def _add_special_ids(config, tok):

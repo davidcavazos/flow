@@ -50,6 +50,11 @@ def build(arch: str, metadata: dict, names: tuple) -> tuple[dict, str, list]:
             config[hf] = derive(metadata, arch)
         for hf, value in getattr(module, "DEFAULTS", {}).items():
             config.setdefault(hf, value)
+    # a float32 metadata value round-trips as 9.999999974752427e-07 for 1e-06, and an epsilon
+    # that is not the one the checkpoint was trained with is not the same norm
+    for key in ("rms_norm_eps",):
+        if isinstance(config.get(key), float):
+            config[key] = float(f"{config[key]:.6g}")
     config["model_type"] = getattr(module, "MODEL_TYPE", arch)
     config["vocab_size"] = metadata["tokenizer.ggml.tokens"]      # a length: arrays are counts
     config["tie_word_embeddings"] = "output.weight" not in names

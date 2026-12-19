@@ -36,5 +36,12 @@
     "mlx.checkpoints",
     "no-mtp",
     "no-vision"
+  ],
+  "gemma4": [
+    "gguf",
+    "mlx",
+    "mlx.checkpoints",
+    "no-mtp",
+    "no-vision"
   ]
 }
