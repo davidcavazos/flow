@@ -73,6 +73,6 @@ def test_unstack_cuts_the_wire(stacked):
 def test_slices_must_cover_the_tensor():
     _map, sliced, _source = names.build("qwen4exp", {}, STACKED, CONFIG)
     sliced["blk.0.attn_qkv_gate.weight"] = sliced["blk.0.attn_qkv_gate.weight"][:1]
-    with pytest.raises(ValueError, match="rows"):
+    with pytest.raises(ValueError, match="slices take"):
         ops.unstack({"blk.0.attn_qkv_gate.weight": ("", ())},
                     {"blk.0.attn_qkv_gate.weight": mx.zeros((1024, 4), mx.uint8)}, {}, sliced)
