@@ -130,7 +130,7 @@ def test_an_expert_the_store_cannot_group_is_a_gap():
     s = sizes(spec(tensors={stray.name: stray}, stream_kinds={stray.name: "expert"},
                    resident_bytes=0))
     mark_supported(s)
-    assert not s.supported and any("no expert group" in g for g in s.gaps)
+    assert not s.supported and any("no group" in g for g in s.gaps)
 
 
 def test_the_spec_plan_method_is_the_module_function():

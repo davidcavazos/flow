@@ -65,7 +65,9 @@ def detect(spec) -> dict:
     for name, ref in spec.tensors.items():
         if name in mtp:
             continue
-        targets = [ref.target or ref.name] + [s.target for s in ref.slices]
+        if ref.slices:
+            continue                        # a stacked tensor: its slices are the tensors
+        targets = [ref.target or ref.name]
         if has_experts and any(EXPERT_RE.search(t) and "shared_expert" not in t for t in targets):
             kinds[name] = "expert"
         elif has_ngram and any(NGRAM_RE.search(t) for t in targets):

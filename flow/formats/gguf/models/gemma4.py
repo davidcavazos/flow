@@ -52,6 +52,13 @@ ROOT_MAP = {"token_embd.weight": "model.embed_tokens.weight",
 SPLIT = {".ffn_gate_up_exps.weight": [".experts_gate.weight", ".experts_up.weight"]}
 
 
+def _heads(metadata: dict, prefix: str, sliding: bool) -> int:
+    """The key-head count of the first layer whose attention is ``sliding``."""
+    counts = metadata[f"{prefix}.attention.head_count_kv"]
+    pattern = metadata[f"{prefix}.attention.sliding_window_pattern"]
+    return counts[next(i for i, s in enumerate(pattern) if s is sliding)]
+
+
 def split_axis(suffix: str) -> int:
     return 1 if suffix in SPLIT else 0
 
@@ -73,13 +80,13 @@ KEYS = {"num_kv_shared_layers": "attention.shared_kv_layers",
 # keys that need arithmetic: gemma4 alternates sliding and full attention, and the two have
 # different head widths, key counts and rope bases
 DERIVED = {
-    # the key-head count is per layer, alternating with the attention pattern: the first entry is
-    # the sliding layers', the second the full-attention layers'
-    "num_key_value_heads": lambda m, p: m[f"{p}.attention.head_count_kv"][0],
+    # the key-head count is per layer, and follows the attention pattern: the sliding layers' and
+    # the full-attention layers' are read off the first layer of each kind
+    "num_key_value_heads": lambda m, p: _heads(m, p, True),
+    "num_global_key_value_heads": lambda m, p: _heads(m, p, False),
     "enable_moe_block": lambda m, p: bool(m.get(f"{p}.expert_count")),
     "head_dim": lambda m, p: m[f"{p}.attention.key_length_swa"],
     "global_head_dim": lambda m, p: m[f"{p}.attention.key_length"],
-    "num_global_key_value_heads": lambda m, p: m[f"{p}.attention.head_count_kv"][1],
     "layer_types": lambda m, p: ["sliding_attention" if s else "full_attention"
                                  for s in m[f"{p}.attention.sliding_window_pattern"]],
     "rope_parameters": lambda m, p: {

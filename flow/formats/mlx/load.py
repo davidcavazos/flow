@@ -28,7 +28,7 @@ def load(spec, options: dict | None = None) -> Model:
     flat = {name: array for file in sources.values() for name, array in file.items()}
     # only the names the stores own are left out; a kind whose budget covers its whole set stays
     # resident and loads through the ordinary path
-    streamed = set(stream.streaming(spec, options))
+    streamed = set(stream.loader_skip(spec, options))
     resident = {n: a for n, a in flat.items() if n not in streamed}
     # mlx-vlm's load sanitizes before installing -- the model's sanitize stacks the routed experts
     # into their fused modules, offsets the zero-centred norms, and drops the MTP block; skipping it

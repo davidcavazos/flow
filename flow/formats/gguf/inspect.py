@@ -42,6 +42,20 @@ def inspect(path) -> ModelSpec:
     spec.checkpoints = bool(getattr(module, "CHECKPOINTS", True))
     spec.checkpoint_close = getattr(module, "CHECKPOINT_CLOSE", "")
     spec.on_disk_bytes = sum(r.nbytes for r in spec.tensors.values())
+    # a stacked tensor is several tensors in one: its slices are what the tree holds and what the
+    # store serves, so they are entries of their own -- the parent's bytes are counted once above
+    for name, parts in stacked.items():
+        ref = spec.tensors[name]
+        per = ref.nbytes // ref.shape[parts[0].axis]
+        rows = 0
+        for part in parts:
+            shape = list(ref.shape)
+            shape[part.axis] = part.rows
+            spec.tensors[part.name] = TensorRef(
+                name=part.name, file=ref.file, offset=ref.offset + rows * per,
+                nbytes=part.rows * per, shape=tuple(shape), dtype=ref.dtype,
+                target=part.target, ops=part.ops)
+            rows += part.rows
     # the vision tower, when an mmproj file ships beside the model: its config joins the spec's so
     # the tree builds the tower to the file's shape, and its tensors are the tower's weights
     mmproj = vision.find(path)

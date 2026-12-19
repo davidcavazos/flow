@@ -507,6 +507,15 @@ def budgets(spec, settings: dict, ctx: int = 0) -> dict:
     return out
 
 
+def loader_skip(spec, settings: dict) -> list:
+    """The file names the loader leaves out: a stacked tensor's slices are what streams, so its
+    parent leaves too -- loaded, it would sit in memory beside the arena that reads the same bytes.
+    """
+    streaming_ = streaming(spec, settings)
+    return sorted({ref.name for ref in spec.tensors.values()
+                   if ref.name in streaming_ or any(s.name in streaming_ for s in ref.slices)})
+
+
 def streaming(spec, settings: dict) -> dict:
     """``{name: kind}`` for the tensors that will actually stream -- a kind whose budget covers its
     whole set is resident, and goes down the loader's ordinary path."""

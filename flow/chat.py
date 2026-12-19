@@ -12,7 +12,16 @@ from mlx_vlm.prompt_utils import extract_text_from_content, normalize_image_cont
 
 from .settings import Settings
 
-def chat_message_to_prompt(message: dict) -> dict:
+class Message(dict):
+    """A message that answers any key a template reads by index. Some templates read
+    ``message['tool_calls']`` and ``message['tool_responses']`` on every message, and a key the
+    conversation never carried is an empty list to them."""
+
+    def __missing__(self, key):
+        return []
+
+
+def chat_message_to_prompt(message: dict) -> Message:
     """One API message as the chat template expects it: list content folded to text, tool-call
     arguments back to dicts (templates iterate them with ``|items``), and the metadata fields the
     templates read kept."""
@@ -20,7 +29,7 @@ def chat_message_to_prompt(message: dict) -> dict:
     if isinstance(content, list):
         content = (normalize_image_content(content) if message["role"] == "user"
                    else extract_text_from_content(content))
-    msg = {"role": message["role"], "content": content}
+    msg = Message(role=message["role"], content=content)
     if message.get("tool_calls") is not None:
         msg["tool_calls"] = [_call_as_dict(tc) for tc in message["tool_calls"]]
     for field in ("tool_call_id", "name", "reasoning_content"):
@@ -67,12 +76,8 @@ def normalize_instruction_messages(chat_messages: List[dict],
 
 def normalize(messages: list) -> list:
     """The messages as the chat template expects them: instructions folded into the leading system
-    message, tool-call arguments back to dicts, and a ``tool_calls`` field on every assistant
-    message -- the template reads it even on the ones that made no call."""
+    message, and tool-call arguments back to dicts."""
     out = [chat_message_to_prompt(m if isinstance(m, dict) else m.model_dump()) for m in messages]
-    for m in out:
-        if m["role"] == "assistant" and not m.get("tool_calls"):
-            m["tool_calls"] = []
     return normalize_instruction_messages(out)
 
 

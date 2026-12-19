@@ -71,9 +71,12 @@ def sizes(spec: ModelSpec) -> ModelSpec:
                           f"expert count -- the model is planned dense")
     # an expert the store cannot group has no layer to land in, so nothing would ever resolve it.
     # A lookup table falls through the same way and is fine: its rows are the group.
-    for name in spec.streamed:
-        if spec.stream_kinds[name] == "expert" and store.group_of(spec.tensors[name].target)[2] is None:
-            spec.gaps.append(f"{name}: no expert group for it, so the store cannot serve it")
+    ungrouped = sorted(n for n in spec.streamed
+                       if spec.stream_kinds[n] == "expert"
+                       and store.group_of(spec.tensors[n].target)[3] not in store.PROJECTIONS)
+    if ungrouped:
+        spec.gaps.append(f"{len(ungrouped)} expert tensors have no group, so the store cannot "
+                         f"serve them (the first is {ungrouped[0]})")
     return spec
 
 

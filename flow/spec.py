@@ -117,7 +117,7 @@ class ModelSpec:
         return {"layers": self._cfg("num_hidden_layers"), "hidden": self._cfg("hidden_size"),
                 "vocab": self._cfg("vocab_size"), "experts": self._cfg("num_experts") or 0,
                 "experts_per_token": self._cfg("num_experts_per_tok")
-                or self._cfg("num_experts_per_token") or 0,
+                or self._cfg("num_experts_per_token") or self._cfg("top_k_experts") or 0,
                 "ctx": self._cfg("max_position_embeddings")
                 or self._cfg("context_length") or self._cfg("model_max_length")}
 
