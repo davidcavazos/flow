@@ -142,6 +142,12 @@ class Settings:
     # the thinking settings the chat template reads, in template order
     TEMPLATE = ("enable_thinking", "thinking_mode", "reasoning_effort", "preserve_thinking")
 
+    def __str__(self) -> str:
+        """The non-default settings, one ``key = value`` per line -- what the CLI shows."""
+        defaults = Settings()
+        return "\n".join(f"{name} = {value!r}" for name, value in self.to_dict().items()
+                         if value != getattr(defaults, name))
+
     def budget_gb(self) -> Optional[float]:
         """The allocation budget: ``memory_budget_gb`` if set, capped at the limit; else the limit."""
         if self.memory_budget_gb is None:
@@ -171,12 +177,6 @@ def mlx_limit(limit_bytes, headroom_mb):
     if not limit_bytes:
         return None
     return int(limit_bytes + (headroom_mb or 0) * 1e6)
-
-    def __str__(self) -> str:
-        """The non-default settings, one ``key = value`` per line -- what the CLI shows."""
-        defaults = Settings()
-        return "\n".join(f"{name} = {value!r}" for name, value in self.to_dict().items()
-                         if value != getattr(defaults, name))
 
 
 def _known(cls, data: dict) -> dict:
