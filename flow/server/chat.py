@@ -100,8 +100,12 @@ def kwargs_of(request: ChatRequest) -> dict:
 
 def prompt_of(tokenizer, messages: list, tools, settings: Settings, extra: Optional[dict] = None) -> str:
     """The rendered prompt: the request's own template settings (``extra``) win over the ones the
-    settings file, the command line or the model's default supply."""
-    return tokenizer.apply_chat_template(normalize(messages), tools=tools,
+    settings file, the command line or the model's default supply. A model with no chat template
+    gets its last message -- the same fallback :meth:`flow.engine.Model.chat` makes."""
+    normalized = normalize(messages)
+    if not tokenizer.chat_template:
+        return str(normalized[-1].get("content") or "") if normalized else ""
+    return tokenizer.apply_chat_template(normalized, tools=tools,
                                          add_generation_prompt=True, tokenize=False,
                                          **{**template_kwargs(settings), **(extra or {})})
 
