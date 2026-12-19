@@ -53,7 +53,7 @@ def _cut(text: str) -> str:
 
 
 def parse(text: str, tokenizer, tools, prompt: str, settings: dict,
-          structured: bool = False) -> tuple:
+          structured: bool = False, parser: str = None) -> tuple:
     """``(reasoning, content, calls)`` -- what the model meant, stated the way OpenAI states it.
 
     The splitter takes the reasoning (its own field), the parser takes the calls (as data), and what
@@ -61,9 +61,10 @@ def parse(text: str, tokenizer, tools, prompt: str, settings: dict,
     case, so the split is told where the answer starts.
 
     ``structured`` is a grammar-constrained answer: it is all answer, so there is no thinking block
-    to split off -- the grammar starts at the first token.
+    to split off -- the grammar starts at the first token. ``parser`` is a request's ``tool_parser``,
+    which names the parser outright instead of inferring one from the template.
     """
-    module = parser_for(tokenizer)
+    module = parser_for(tokenizer, parser)
     text = wrap(text, module, tools)      # bare calls take the wrapped form
     start, end = settings.get("thinking_start_token"), settings.get("thinking_end_token")
     opened = not structured and prompt_has_open_thinking(prompt, settings.get("enable_thinking"),
@@ -103,8 +104,8 @@ class StreamParser:
     OpenAI deltas. Streaming is stateful by nature; the state is the point of this class, and its
     job is narrow: :meth:`feed` for the next delta, :meth:`finish` for the tail."""
 
-    def __init__(self, tokenizer, tools, prompt: str, kwargs: dict):
-        self.module = parser_for(tokenizer)
+    def __init__(self, tokenizer, tools, prompt: str, kwargs: dict, parser: str = None):
+        self.module = parser_for(tokenizer, parser)
         self.tools = tools
         start, end = kwargs.get("thinking_start_token"), kwargs.get("thinking_end_token")
         # a grammar-constrained answer is all answer: the grammar starts at the first token, so

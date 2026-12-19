@@ -60,9 +60,10 @@ def parser_module(name: str):
     return load_tool_module(name)
 
 
-def parser_for(tokenizer):
-    """The tool parser for this tokenizer's chat template, or None if it has no format."""
-    name = infer_tool_parser(tokenizer.chat_template)
+def parser_for(tokenizer, override=None):
+    """The tool parser for this tokenizer's chat template, or None if it has no format. A request's
+    ``tool_parser`` names one outright, when it carries one."""
+    name = infer_tool_parser(tokenizer.chat_template, override)
     return parser_module(name) if name else None
 
 

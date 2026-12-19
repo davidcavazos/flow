@@ -153,11 +153,13 @@ class ModelPlan:
 
 
 # the knobs that reach mlx-vlm's generate, straight from settings -- a bit width of 16 is flow's
-# spelling of an unquantized cache, and mlx-vlm wants that as no opinion at all
+# spelling of an unquantized cache, and mlx-vlm wants that as no opinion at all. The template-only
+# thinking settings (thinking_mode, reasoning_effort, preserve_thinking) are not here: generate
+# drops them, and the chat surface hands them to the template.
 _MXL_KNOBS = ("kv_bits", "kv_key_bits", "kv_value_bits", "kv_group_size", "kv_quant_scheme",
               "quantized_kv_start", "enable_thinking", "thinking_start_token",
-              "thinking_end_token", "thinking_mode", "thinking_budget", "preserve_thinking",
-              "reasoning_effort", "temperature", "top_p", "top_k", "min_p")
+              "thinking_end_token", "thinking_budget",
+              "temperature", "top_p", "top_k", "min_p")
 
 
 def build(spec: ModelSpec, settings: Optional[Settings] = None) -> ModelPlan:

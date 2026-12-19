@@ -79,6 +79,11 @@ class App:
     def tokenizer_of(self, request):
         return self.m.loaded[request.model].tokenizer
 
+    @staticmethod
+    def parser_of(request):
+        """The tool parser this request asks for, or None to infer one from the template."""
+        return getattr(request, "tool_parser", None)
+
     def generate_of(self, request, settings) -> dict:
         """What reaches generate for this request: its own knobs, and the grammar its
         ``response_format`` asks for."""
@@ -116,7 +121,8 @@ class App:
         bounds = sorted(getattr(manager, "flow_keep", ()) or ()) if manager else []
         log.debug(log.line("debug", "generate -- " + str({
             "prompt_chars": len(prompt), "tools": len(request.tools or []),
-            "parser": tools.infer_tool_parser(self.tokenizer_of(request).chat_template) or "-",
+            "parser": tools.infer_tool_parser(self.tokenizer_of(request).chat_template,
+                                              self.parser_of(request)) or "-",
             "checkpoints": "on" if manager else "off", "bounds": bounds,
             "knobs": {k: v for k, v in sorted(kwargs.items()) if k != "apc_manager"}})))
 
@@ -143,7 +149,8 @@ class App:
                 return failure(name, e)
             reasoning, content, calls = parse.parse(answer, model.tokenizer, request.tools, prompt,
                                                     settings.to_dict(),
-                                                    structured=bool(kwargs.get("logits_processors")))
+                                                    structured=bool(kwargs.get("logits_processors")),
+                                                    parser=self.parser_of(request))
             log_request(request, name, metrics, calls, answer)
             choices.append(ChatChoice(
                 index=index,
@@ -195,7 +202,8 @@ class App:
             wire.chunk(request_id, created, name, message, finish, index))
         for index in range(choices_of(request)):
             kwargs = seeded(kwargs, settings, index)
-            parser = parse.StreamParser(model.tokenizer, request.tools, prompt, kwargs)
+            parser = parse.StreamParser(model.tokenizer, request.tools, prompt, kwargs,
+                                        parser=self.parser_of(request))
             yield chunk(index, wire.delta())
             task = asyncio.create_task(drive(kwargs))
             try:
