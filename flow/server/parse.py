@@ -26,11 +26,24 @@ MARKERS = ("<tool_call>", "</tool_call>", "<tool_call_open>", "<tool_call_close>
            "<|tool_call|>", "<|end|>", "<tool_response>", "<tool_response_close>", "<|eot_id|>")
 
 
+def _openers(module) -> tuple:
+    return tuple(m for m in (getattr(module, "tool_call_start", None), "<function=") if m)
+
+
+def _closures(module) -> tuple:
+    return tuple(m for m in (getattr(module, "tool_call_end", None), "</function>") if m)
+
+
+def _match(text: str, markers: tuple):
+    """``(where, length)`` for the first of ``markers`` in ``text``, or None."""
+    hits = [(text.index(m), len(m)) for m in markers if m in text]
+    return min(hits) if hits else None
+
+
 def _opens(text: str, module) -> bool:
-    """True when the answer opens a call the run never closed -- the truncated-call case."""
-    starts = [m for m in (getattr(module, "tool_call_start", None), "<function=") if m]
-    closes = [m for m in (getattr(module, "tool_call_end", None), "</function>") if m]
-    return any(m in text for m in starts) and not any(m in text for m in closes)
+    """True when the text opens a call that has not closed -- one still being written, or one the
+    run cut short."""
+    return _match(text, _openers(module)) is not None and _match(text, _closures(module)) is None
 
 
 def _cut(text: str) -> str:
@@ -108,17 +121,40 @@ class StreamParser:
                    if self.module else (None, None))
         self.visible = ToolCallStreamState(*markers)         # strips call spans from the answer
         self.think_visible = ToolCallStreamState(*markers)   # and from the reasoning
+        self.held = ""                     # a call the run has not finished writing yet
 
     def feed(self, text: str, last: bool = False) -> Optional[ChatMessage]:
         """One chunk -> the delta it produces, or None when nothing visible changed."""
         if self.rewriter is not None:
             text = self.rewriter.feed(text, last=last)
+        text = self._hold(text)
         piece = self.thinking.feed(text, last=last)
         fragments = self.calls.feed(text) if self.calls else []
         message = delta(content=self.visible.feed(piece.content, last=last),
                         reasoning=self.think_visible.feed(piece.reasoning, last=last),
                         tool_calls=fragments or None)
         return message if message.model_dump(exclude_none=True, exclude={"role"}) else None
+
+    def _hold(self, text: str) -> str:
+        """The chunk's answer text, with a call the run has not finished held back.
+
+        A call is not answer text: the client would see its markup, and a run cut short would leave
+        it there for good. Text from an opener is held until the call closes, then dropped -- the
+        same as :func:`parse` does with the whole answer at once.
+        """
+        if self.module is None:
+            return text
+        buf = self.held + text
+        if not self.held:
+            if not _opens(buf, self.module):
+                return buf
+            self.held = buf[_match(buf, _openers(self.module))[0]:]
+            return buf[:len(buf) - len(self.held)]
+        closed = _match(buf, _closures(self.module))
+        if closed is None:                    # the call is still being written
+            return ""
+        self.held = ""
+        return buf[closed[0] + closed[1]:]
 
     def finish(self, answer: str) -> StreamFinish:
         """The end of the stream: flush the state, then final-parse the whole answer the same
