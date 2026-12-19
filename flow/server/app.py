@@ -189,9 +189,10 @@ class App:
 
         async def drive(kwargs):
             try:
-                return await loop.run_in_executor(
+                answer, metrics = await loop.run_in_executor(
                     WORKERS, self._generate, model, prompt, settings, kwargs, on_token, name,
                     cancel.is_set)
+                return answer, metrics, None
             except Exception as e:            # the client gets an error event, not a closed socket
                 report(name, e)
                 return None, None, e

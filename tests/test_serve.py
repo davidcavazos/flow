@@ -32,6 +32,15 @@ class Tok:
     def __init__(self, template=TEMPLATE):
         self.chat_template = template
 
+    def encode(self, text, **kw):
+        return text.split()
+
+    def get_vocab(self):
+        return {}
+
+    def apply_chat_template(self, messages, **kw):
+        return " ".join(m["content"] for m in messages)
+
 
 def test_the_answer_is_split_into_its_parts():
     text = ("The user wants the file read.\n"
@@ -130,27 +139,52 @@ def test_the_stream_parser_wires_the_same_structure():
     assert finish.reason == "tool_calls" and finish.warning == ""
 
 
-def test_a_generation_that_raises_ends_the_stream_with_an_error():
-    # the reader waits on the queue's sentinel; a run that raises before its first token has to
-    # put it there anyway, or the stream never ends
+def _stream(model, request):
+    """One streaming request against a stub manager, as a list of SSE events."""
     import asyncio
 
     from flow.server import app as appmod
+
+    manager = SimpleNamespace(
+        loaded={"m": model},
+        entries={"m": SimpleNamespace(settings=SimpleNamespace(to_dict=lambda: {}, seed=0))},
+        checkpoints={"m": None})
+    app = appmod.App.__new__(appmod.App)
+    app.m = manager
+
+    async def collect():
+        return [event async for event in app.stream("r", "m", model,
+                                                    manager.entries["m"].settings, request)]
+
+    return asyncio.run(asyncio.wait_for(collect(), 10))
+
+
+def test_a_stream_that_succeeds_closes_with_its_answer():
+    from flow.server import app as appmod
     from mlx_vlm.server.schemas import ChatRequest
 
-    class Tok:
-        tokenizer = None
-        response_template = None
-        chat_template = TEMPLATE
+    class Ok:
+        spec = SimpleNamespace(path="x")
+        args = {"max_kv_size": 100, "prefill_step_size": 64}
+        tokenizer = Tok()
+        apc = None
 
-        def encode(self, text, **kw):
-            return text.split()
+        def generate(self, prompt, on_token=None, **kw):
+            on_token("hello", True)
+            from flow.engine import Metrics
+            return "hello", Metrics(tokens=1)
 
-        def get_vocab(self):
-            return {}
+    events = _stream(Ok(), ChatRequest(model="m", stream=True,
+                                       messages=[{"role": "user", "content": "hi"}]))
+    assert "hello" in "".join(events)
+    assert events[-1].startswith("data: [DONE]")
 
-        def apply_chat_template(self, messages, **kw):
-            return " ".join(m["content"] for m in messages)
+
+def test_a_generation_that_raises_ends_the_stream_with_an_error():
+    # the reader waits on the queue's sentinel; a run that raises before its first token has to
+    # put it there anyway, or the stream never ends
+    from flow.server import app as appmod
+    from mlx_vlm.server.schemas import ChatRequest
 
     class Boom:
         spec = SimpleNamespace(path="x")
@@ -161,20 +195,8 @@ def test_a_generation_that_raises_ends_the_stream_with_an_error():
         def generate(self, prompt, **kw):
             raise RuntimeError("boom")
 
-    manager = SimpleNamespace(
-        loaded={"m": Boom()},
-        entries={"m": SimpleNamespace(settings=SimpleNamespace(to_dict=lambda: {}, seed=0))},
-        checkpoints={"m": None})
-    app = appmod.App.__new__(appmod.App)
-    app.m = manager
-    request = ChatRequest(model="m", stream=True,
-                          messages=[{"role": "user", "content": "hi"}])
-
-    async def collect():
-        return [event async for event in app.stream("r", "m", Boom(),
-                                                    manager.entries["m"].settings, request)]
-
-    events = asyncio.run(asyncio.wait_for(collect(), 10))
+    events = _stream(Boom(), ChatRequest(model="m", stream=True,
+                                         messages=[{"role": "user", "content": "hi"}]))
     assert "generation failed: boom" in events[-1]
 
 
