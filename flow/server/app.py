@@ -197,7 +197,9 @@ class App:
                 report(name, e)
                 return None, None, e
             finally:
-                queue.put_nowait(None)        # the reader stops here, whatever the run returned
+                # through the loop's own queue, not directly: a token the worker thread scheduled
+                # ahead of this must be read before the sentinel, or the last one is lost
+                loop.call_soon_threadsafe(queue.put_nowait, None)
 
         chunk = lambda index, message, finish=None: wire.sse(
             wire.chunk(request_id, created, name, message, finish, index))
