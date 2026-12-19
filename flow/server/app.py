@@ -20,6 +20,7 @@ import asyncio
 import threading
 import time
 import traceback
+from typing import Optional
 from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
@@ -95,9 +96,19 @@ class App:
                                    session=self.m.sessions[request.model], cancel=cancel)
         return {"apc_manager": run}
 
-    def notice(self, request, name: str, prompt: str) -> None:
+    def notice(self, request, name: str, prompt: str) -> int:
         """One line when a request lands: which model, and how many tokens it brings."""
-        log.info(log.line("req", f"{name} -- {count(self.tokenizer_of(request), prompt)} tok in"))
+        tokens = count(self.tokenizer_of(request), prompt)
+        log.info(log.line("req", f"{name} -- {tokens} tok in"))
+        return tokens
+
+    def over_context(self, model, prompt: str, tokens: int) -> Optional[str]:
+        """Why a prompt cannot be served, or None. The context the model was planned with is a hard
+        limit -- the KV grows past it only by ignoring it -- so a prompt over it is refused before
+        the run starts, not discovered halfway through."""
+        limit = int((model.args or {}).get("max_kv_size") or 0)
+        return None if not limit or tokens <= limit else (
+            f"{tokens} tokens in, over the {limit}-token context this model runs with")
 
     def debug(self, request, name: str, prompt: str, kwargs: dict) -> None:
         """What actually reaches generate -- shown at debug level."""
@@ -119,7 +130,9 @@ class App:
                       **self.checkpoints_of(request, settings, prompt)}
         except ValueError as e:            # a request that cannot be served: the client's fault
             return wire.error(400, str(e))
-        self.notice(request, name, prompt)
+        tokens = self.notice(request, name, prompt)
+        if (why := self.over_context(model, prompt, tokens)):
+            return wire.error(400, why)
         self.debug(request, name, prompt, kwargs)
         choices, ran = [], []
         for index in range(choices_of(request)):
@@ -156,7 +169,10 @@ class App:
         except ValueError as e:
             yield wire.error_event(str(e))
             return
-        self.notice(request, name, prompt)
+        tokens = self.notice(request, name, prompt)
+        if (why := self.over_context(model, prompt, tokens)):
+            yield wire.error_event(why)
+            return
         self.debug(request, name, prompt, kwargs)
         created = int(time.time())
         loop, queue, ran = asyncio.get_running_loop(), asyncio.Queue(), []
