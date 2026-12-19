@@ -10,6 +10,9 @@ top of the shape the generic path derives for any architecture.
 # GGUF builder names
 MODEL_TYPE = "qwen3_5"
 
+# the marker the template ends every turn with -- the boundary a checkpoint is taken at
+CHECKPOINT_CLOSE = "<|im_end|>"
+
 # file suffix -> mlx-vlm module path, for the numbered per-layer tensors
 NAME_MAP = {
     ".attn_q.weight": ".self_attn.q_proj.weight",

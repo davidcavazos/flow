@@ -65,7 +65,9 @@ def view_for(manager, tokenizer, prompt: str, settings: dict,
     """One request's view of the manager: the boundaries this prompt proves it needs, the subset the
     disk tier keeps, the conversation's cache and the caller's cancel flag. The server builds one per
     request; a test drives the same path, so the two cannot drift apart."""
-    bounds = boundaries(tokenizer, prompt, settings) if manager is not None else []
+    bounds = (boundaries(tokenizer, prompt, settings,
+                         getattr(manager, "flow_close", DEFAULT_CLOSE))
+              if manager is not None else [])
     run = Run(manager)
     run.flow_keep = set(bounds)
     run.flow_disk = disk_set(bounds, settings)
@@ -265,6 +267,7 @@ def manager_for(settings: dict, model, name: str = "") -> object:
     manager.exact_cache_min_tokens = 1        # flow decides which boundaries are worth storing
     manager.flow_keep = set()                 # the boundaries of the request now running
     manager.flow_cancel = None                # and its cancel flag (see flow.server.app)
+    manager.flow_close = getattr(arch, "CHECKPOINT_CLOSE", DEFAULT_CLOSE)
     record(manager, name)
     if disk_gb or shared:                   # the filter decides what the tier is allowed to keep
         manager.disk = DiskFilter(manager.disk, manager)
@@ -330,8 +333,14 @@ def report(name: str, manager) -> None:
     manager.disk.set_write_callbacks(on_write, on_failure)
 
 
-# the marker the template writes at the end of every message, built so this file stays printable
+# The marker the template writes at the end of every message, built so this file stays printable.
+# It is the qwen family's; an architecture whose template closes a turn differently says so with
+# CHECKPOINT_CLOSE in its own file under flow/formats/gguf/models/.
 CLOSE = chr(60) + "|im_end|" + chr(62)
+DEFAULT_CLOSE = CLOSE
+
+# the markers already complained about once, so the warning is not per request
+_warned: set = set()
 
 
 def disk_set(bounds: list, settings: dict) -> set:
@@ -342,12 +351,23 @@ def disk_set(bounds: list, settings: dict) -> set:
     return set(bounds)
 
 
-def boundaries(tok, prompt: str, settings: dict) -> list:
+def boundaries(tok, prompt: str, settings: dict, close: str = DEFAULT_CLOSE) -> list:
     """Token positions to checkpoint: the end of every message but the newest. The ids decide --
     one close marker per message, in order -- because the boundary has to be a position in the
-    stream the model is fed, and re-encoding a prefix of the text does not always give one."""
+    stream the model is fed, and re-encoding a prefix of the text does not always give one.
+
+    ``close`` is the marker this architecture's template ends a turn with. A marker the vocabulary
+    does not carry finds no boundary at all, and a conversation would silently run without
+    checkpoints -- so it says so once."""
     ids = list(tok.encode(prompt, add_special_tokens=False))
-    marker, newline = tok.get_vocab().get(CLOSE, tok.eos_token_id), newline_id(tok)
+    vocab = tok.get_vocab()
+    if close not in vocab:
+        if close not in _warned:
+            _warned.add(close)
+            log.warning(log.line("chk", f"no checkpoint boundary: {close!r} is not in this "
+                                        f"tokenizer's vocabulary"))
+        return []
+    marker, newline = vocab[close], newline_id(tok)
     out = [i + 2 for i, t in enumerate(ids) if t == marker and ids[i + 1:i + 2] == [newline]]
     return out[:-1]                           # the newest turn has nothing after it
 

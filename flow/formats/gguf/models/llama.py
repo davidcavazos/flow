@@ -4,6 +4,9 @@ the builder derives for any architecture, plus what only llama's files need."""
 # what the file cannot state, at the values llama has always used
 DEFAULTS = {"hidden_act": "silu", "rms_norm_eps": 1e-6}
 
+# llama 3's turn end; llama 2's is "</s>", which no file flow serves states
+CHECKPOINT_CLOSE = "<|eot_id|>"
+
 # file name -> mlx-vlm tree path
 NAME_MAP = {".attn_q.weight": ".self_attn.q_proj.weight",
             ".attn_k.weight": ".self_attn.k_proj.weight",

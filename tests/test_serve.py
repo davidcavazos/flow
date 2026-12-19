@@ -226,6 +226,15 @@ class Counting:
 SETTINGS = {"checkpoints": 5, "prefill_batch_size": 512}
 
 
+def test_a_close_marker_the_vocabulary_lacks_finds_no_boundary():
+    # an architecture whose template ends a turn differently has to say so, or the conversation
+    # silently runs without checkpoints
+    messages = [{"role": "user", "content": "a b"}, {"role": "user", "content": "c"}]
+    rendered = "".join(f"{m['role']}\n{m['content']}{CLOSE_MARK}\n" for m in messages)
+    assert checkpoints.boundaries(Counting(), rendered, SETTINGS, CLOSE_MARK) == [6]
+    assert checkpoints.boundaries(Counting(), rendered, SETTINGS, "no-such-marker") == []
+
+
 def rendered(messages) -> str:
     return "".join(f"{m['role']}\n{m['content']}{CLOSE_MARK}\n" for m in messages)
 

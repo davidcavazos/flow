@@ -102,6 +102,8 @@ NAME_MAP = qwen35moe.NAME_MAP | {
 }
 
 # the final hyper-connection mixer is the last op before the head -- there is no model.norm
+CHECKPOINT_CLOSE = qwen35moe.CHECKPOINT_CLOSE
+
 ROOT_MAP = qwen35moe.ROOT_MAP | {
     "output_hc_down.weight": "model.hyper_connection_mixer.input_mix_weight_down.weight",
     "output_hc_up.weight": "model.hyper_connection_mixer.input_mix_weight_up.weight",
