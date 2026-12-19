@@ -1,28 +1,19 @@
-"""The streaming budgets: what can live on SSD, and what the caller allowed each kind to keep.
+"""The streaming budgets: what may live on SSD, and what each kind is allowed to keep.
 
-Both formats answer the same question the same way: the spec names the streamable tensors and the
-budget each answers to (``expert``, ``ngram``), and the caller's flags set the budgets. The stores
-read these numbers, so nothing format-specific happens past the spec.
+The spec names the streamable tensors and the budget each answers to (``expert``, ``ngram``); the
+caller's flags set the budgets; the stores read these numbers. Nothing here is format-specific.
 
-A budget is clamped at both ends. Under the floor -- the smallest set a call can route through, since
-a call routes ``top_k`` of a stack and needs somewhere to land them -- it is raised to the floor, so
-zero means the floor and not nothing. Over the size of the set it is lowered to the set, and a budget
-covers the set is full residency: nothing streams, and the budget allocates nothing it will not
-use. A negative budget asks for full residency outright. (mlx-vlm reads its own zero as full
-residency; flow's zero is the floor, so the clamp happens here, before mlx-vlm sees the number.)
+A budget is clamped at both ends: up to the floor (a call routes ``top_k`` of a stack and needs
+slots to land them in, so zero means the floor, not nothing) and down to the size of the set (a
+budget that covers it is full residency, and allocates nothing it will not use). A negative budget
+asks for full residency outright.
 
-The expert budget is a **pool**: the memory limit leaves a share for the expert cache and the KV
-together (after the resident set, the hybrid layers' constant state and the n-gram cache), and the
-expert cache takes whatever the context has not used yet. It starts at its ceiling -- the ask
-(``max_expert_cache_gb``) or the pool, less one block of context the run always keeps -- and shrinks
-by ``pool_block_size_mb`` blocks as the context grows, so the two stay inside the pool. The n-gram
-budget is fixed by its flag. :func:`pool_params` gives a run's fixed pool numbers once, so the
-per-token shrink check is arithmetic.
+The expert budget is a pool: the memory limit less the resident set, the hybrid layers' state, the
+n-gram cache and the prefill chunk's activations, shared by the expert cache and the KV. The cache
+starts at its ceiling and shrinks by ``pool_block_size_mb`` blocks as the context grows.
+:func:`pool_params` fixes those numbers once per run, so the per-token check is arithmetic.
 
-One definition, used by the stores, the run guard, the server's ledger and ``flow inspect``, so the
-four cannot disagree. Which names may stream at all is the spec's decision
-(:meth:`flow.spec.ModelSpec.plan_streams`, format-agnostic); what actually streams is decided here,
-against the budgets.
+One definition for the stores, the run guard, the server's ledger and ``flow inspect``.
 """
 
 import math
