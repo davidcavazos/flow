@@ -477,6 +477,8 @@ def load(spec: ModelSpec, settings: Optional[Settings] = None) -> Model:
     if not spec.supported:
         raise Unsupported(f"{spec.path} is not supported: "
                           + "; ".join(spec.gaps or ["no reason given"]))
+    from . import install
+    install()                            # before the tree is built, so the patches land first
     values = settings.to_dict()
     budget = settings.budget_gb()
     if budget:
