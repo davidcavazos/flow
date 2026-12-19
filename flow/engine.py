@@ -413,6 +413,8 @@ class Model:
         finally:
             if cancel is not None:
                 backend.stopping_criteria = criteria
+            if not out and self.rebuild_cache is not None:
+                self._rebuild_cache(n_prompt)   # the run died in prefill: give the cache back
         final_snap = _store_counters(self.stores)
         self.last_snap = final_snap
         elapsed = time.perf_counter() - start
