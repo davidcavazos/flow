@@ -372,6 +372,13 @@ class Store:
         """A leaf that caches one of this store's arenas; it is refreshed on :meth:`resize`."""
         self.consumers.append(consumer)
 
+    def close(self) -> None:
+        """Release the file handles. The arenas go with the model; an int fd is not garbage
+        collected, so an evicted store would hold its files open until the process ends."""
+        for fd in self.fds.values():
+            os.close(fd)
+        self.fds.clear()
+
     def unpin_arena(self, view) -> None:
         """munlock one arena -- the inverse of :meth:`pin_arena`."""
         import numpy as np

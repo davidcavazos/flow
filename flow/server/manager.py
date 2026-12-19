@@ -122,11 +122,13 @@ class Manager:
 
     def evict(self, name: str) -> None:
         """Drop a model: its checkpoints go first, then the references, then mlx's arenas."""
-        self.loaded.pop(name, None)
+        model = self.loaded.pop(name, None)
         self.sessions.pop(name, None)
         manager = self.checkpoints.pop(name, None)
         if manager is not None:
             manager.clear()
+        for store in (model.stores.values() if model else ()):
+            store.close()
         gc_collect()
         mx.clear_cache()
         log.info(log.line("evict", f"{name} [{hsize(self.used())} / {hsize(self.limit)}]"))
