@@ -170,15 +170,22 @@ def vision_path(spec, settings: dict):
 
 def experts_resident(spec, settings: dict) -> bool:
     """Whether the experts are fully resident -- no expert cache streaming, so MTP drafts fast. A
-    dense model has no expert cache. Measured with MTP left out of the resident, because this is
-    what decides whether MTP loads (and so must not depend on the answer)."""
+    dense model has no expert cache.
+
+    Weighing the pool this way rather than through :func:`pool` is what keeps the MTP decision from
+    being circular: the pool's resident set depends on this answer, and the prefill reserve it
+    subtracts depends on the pool. Both are left out -- an estimate a few hundred MB rough on a
+    decision that is already a coarse one."""
     set_size = sizes(spec).get("expert", 0)
     if not set_size:
         return True
-    resident = (spec.resident_bytes
-                - (0 if vision_loaded(spec, settings) else spec.vision.get("bytes", 0))
-                - spec.mtp.get("bytes", 0))
-    return expert_cache_max(spec, settings, resident) >= set_size
+    if minimum(spec, settings).get("expert", 0) >= set_size:
+        return True                            # the floor alone covers the set
+    asked = settings.get("max_expert_cache_gb")
+    pool_ = _pool_raw(spec, settings, _resident_excluding(spec, settings, mtp=False))
+    if pool_ is None:
+        return asked is None or float(asked) * 1e9 >= set_size
+    return max(pool_ - block_bytes(settings), 0) >= set_size
 
 
 def mtp_loaded(spec, settings: dict) -> bool:
@@ -196,13 +203,19 @@ def mtp_loaded(spec, settings: dict) -> bool:
     return True                                  # a PATH
 
 
+def _resident_excluding(spec, settings: dict, mtp: bool) -> int:
+    """The resident set with the vision tower out when it is not loaded, and the MTP drafter's bytes
+    out when ``mtp`` says so."""
+    return (spec.resident_bytes
+            - (0 if vision_loaded(spec, settings) else spec.vision.get("bytes", 0))
+            - (0 if mtp else spec.mtp.get("bytes", 0)))
+
+
 def resident_loaded(spec, settings: dict) -> int:
     """The resident bytes actually loaded: the spec's resident set minus the vision tower and MTP
     drafter the settings leave out. The pool and the cost count this, not ``resident_bytes``, so a
     run that does not load them is not charged for them."""
-    return (spec.resident_bytes
-            - (0 if vision_loaded(spec, settings) else spec.vision.get("bytes", 0))
-            - (0 if mtp_loaded(spec, settings) else spec.mtp.get("bytes", 0)))
+    return _resident_excluding(spec, settings, mtp_loaded(spec, settings))
 
 
 def checkpoint_bytes(spec, settings: dict) -> int:
@@ -226,12 +239,6 @@ def _pool_raw(spec, settings: dict, resident: Optional[int] = None):
             - ngram_budget(spec, settings) - checkpoint_bytes(spec, settings))
 
 
-# are we already inside a pool? :func:`prefill_act` sizes a chunk from the pool, and the pool's
-# resident set goes through the MTP decision, which measures the pool -- so the two would recurse.
-# Inside that excursion the reservation is skipped: the MTP decision does not need it.
-_in_pool = False
-
-
 def pool(spec, settings: dict, resident: Optional[int] = None):
     """The expert/context pool: what the memory limit leaves for the expert cache and the KV
     together, after the resident set (vision and MTP counted only when loaded), the hybrid layers'
@@ -243,15 +250,8 @@ def pool(spec, settings: dict, resident: Optional[int] = None):
     The activations are reserved here rather than borrowed during prefill: taking them from the
     expert cache and giving them back would mean freeing and reallocating every arena per turn, and
     the cache would then be empty at the start of every prefill -- the one moment it is used."""
-    global _in_pool
     p = _pool_raw(spec, settings, resident)
-    if p is None or _in_pool:
-        return p
-    _in_pool = True
-    try:
-        return max(p - prefill_act(spec, settings), 0)
-    finally:
-        _in_pool = False
+    return None if p is None else max(p - prefill_act(spec, settings), 0)
 
 
 def staging_bytes(spec, settings: dict) -> int:
