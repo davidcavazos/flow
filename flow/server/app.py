@@ -121,7 +121,7 @@ class App:
         return JSONResponse(ChatResponse(
             id=request_id, created=int(time.time()), model=name,
             choices=[ChatChoice(index=0, message=message,
-                                finish_reason="tool_calls" if calls else "stop")],
+                                finish_reason=finish_of(metrics, calls))],
             usage=wire.usage(metrics)).model_dump())
 
     async def stream(self, request_id, name, model, settings, request):
@@ -175,15 +175,16 @@ class App:
             yield wire.error_event(f"generation failed: {failed[0]}")
             return
         finish = parser.finish(answer)
+        reason = finish_of(metrics, finish.calls)
         if finish.warning:
             log.warning(log.line("warn", f"{name} -- tool call parse failed, "
                                          f"what was sent stands ({finish.warning})"))
         if finish.tail is not None:
             yield chunk(finish.tail)
         if finish.calls:
-            yield chunk(wire.delta(tool_calls=finish.calls), finish.reason)
+            yield chunk(wire.delta(tool_calls=finish.calls), reason)
         log_request(request, name, metrics, finish.all_calls, answer)
-        yield chunk(wire.delta(), finish.reason)
+        yield chunk(wire.delta(), reason)
         if request.stream_options and request.stream_options.include_usage:
             yield wire.sse(wire.usage_chunk(request_id, created, name, metrics))
         yield wire.DONE
@@ -223,6 +224,14 @@ def log_request(request, name: str, metrics, calls: list, answer: str = "") -> N
         log.info(log.line("cancel", name))
     if calls:
         log.info(log.line("calls", f"{name} -- {len(calls)} tool calls"))
+
+
+def finish_of(metrics, calls: list) -> str:
+    """The choice's finish reason: a call, or what stopped the run -- a run cut short by
+    ``max_tokens`` says so, it does not pass for a finished answer."""
+    if calls:
+        return "tool_calls"
+    return "length" if metrics.finish_reason == "length" else "stop"
 
 
 def failure(name: str, e: Exception) -> JSONResponse:
