@@ -2,6 +2,7 @@
 mlx-vlm -- the module it would build and the tokenizer it would use. Nothing is loaded."""
 
 import json
+import re
 from pathlib import Path
 
 from mlx_vlm.utils import get_model_and_args
@@ -16,6 +17,10 @@ ERRORS = (ValueError, KeyError, ImportError, NotImplementedError, TypeError, Att
 
 # the architectures and formats tested end-to-end (tests/test_supported_models.py): HF model_type -> formats
 SUPPORTED_MODELS = json.loads((Path(__file__).parent / "supported_models.json").read_text())
+
+# a tensor name that spells a routed expert, in either spelling: what detection reads the config
+# for, and what this checks the config actually stated
+LOOSE_EXPERT_RE = re.compile(r"experts?\b|exps\b|switch_mlp|switch_glu")
 
 
 def inspect(model) -> ModelSpec:
@@ -57,6 +62,13 @@ def sizes(spec: ModelSpec) -> ModelSpec:
     spec.streamed = sorted(spec.stream_kinds)
     spec.streamable_bytes = sum(spec.tensors[n].nbytes for n in spec.streamed)
     spec.resident_bytes = spec.on_disk_bytes - spec.streamable_bytes
+    unstated = [n for n, ref in spec.tensors.items()
+                if "expert" not in candidates.get(n, "") and LOOSE_EXPERT_RE.search(ref.name)]
+    if unstated and not spec.summary()["experts"]:
+        # detection reads the expert count off the config; an architecture whose file does not map
+        # it would be planned dense, so say so rather than call an MoE dense in silence
+        spec.notes.append(f"{len(unstated)} tensors look like experts, and the config states no "
+                          f"expert count -- the model is planned dense")
     # an expert the store cannot group has no layer to land in, so nothing would ever resolve it.
     # A lookup table falls through the same way and is fine: its rows are the group.
     for name in spec.streamed:
