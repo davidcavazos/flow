@@ -176,6 +176,7 @@ flow/server/       the OpenAI endpoint — app.py (the App and its routes, the s
                    + mlx.py (the one place mlx-vlm's server surface is touched)
 flow/cli/          the commands — argparse, the progress bar, the log level
 flow/log.py        the engine's one side effect: level-gated reporting (none/error/warning/info/debug)
+flow/chat.py       messages -> prompt: the normalization every template expects
 flow/tokenizer.py  format-agnostic tokenizer interface
 flow/util.py       bytes, seconds, host memory, the log line's formatting helpers
 ```

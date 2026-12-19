@@ -454,15 +454,10 @@ class Model:
              on_token: Optional[Callable] = None,
              cancel: Optional[Callable] = None,
              **overrides) -> tuple:
-        """``(answer, Metrics)`` for chat messages: the template renders, ``generate`` runs. The
-        caller normalizes the messages (see :mod:`flow.server.app`); parsing the answer is above
-        this layer, not in it."""
-        tok = self.tokenizer
-        template = {key: value for key in Settings.TEMPLATE
-                    if self.settings and (value := getattr(self.settings, key)) is not None}
-        prompt = (tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=False,
-                                          **template)
-                  if tok.chat_template else str(messages[-1].get("content", messages[-1])))
+        """``(answer, Metrics)`` for chat messages: :func:`flow.chat.render` builds the prompt,
+        ``generate`` runs it. Parsing the answer is above this layer, not in it."""
+        from .chat import render
+        prompt = render(self.tokenizer, messages, None, self.settings)
         return self.generate(prompt, on_token=on_token, cancel=cancel, **overrides)
 
 
