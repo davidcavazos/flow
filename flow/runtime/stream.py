@@ -565,9 +565,14 @@ def context_size(spec, settings: dict) -> int:
 
 
 def cost(spec, settings: dict) -> dict:
-    """What loading this model would add: weights, the store's arenas, the KV at this model's
-    context size and cache width. The expert cache is counted at the resolved context, so the arenas
-    and the KV together stay inside the pool. All of it config-derived -- nothing has to load."""
+    """What a run holds in memory at once, and so what the fit check weighs: the resident weights,
+    the store's arenas, the KV at this model's context size and cache width, and the prefill
+    chunk's activations -- transient, but present on every prefill, and large enough on a wide
+    batch to matter. The expert cache is counted at the resolved context, so the arenas and the KV
+    together stay inside the pool. All of it config-derived -- nothing has to load.
+
+    The staging buffers and the conversation's marks are left out: both are small next to the
+    activation reserve, and :func:`staging_bytes` and :func:`checkpoint_bytes` report them."""
     ctx = context_size(spec, settings)
     sizes_, streaming_ = sizes(spec), set(streaming(spec, settings).values())
     # a kind whose budget covers its set is resident: its bytes ride with the weights, not an arena
@@ -575,12 +580,9 @@ def cost(spec, settings: dict) -> dict:
         + sum(s for k, s in sizes_.items() if k not in streaming_)
     arenas = sum(b for k, b in budgets(spec, settings, ctx).items() if k in streaming_)
     kv = per_token(spec, settings) * ctx + spec.kv_state_bytes()
-    staging = staging_bytes(spec, settings)
-    checkpoints = checkpoint_bytes(spec, settings)
     act = prefill_act(spec, settings)
-    return {"weights": weights, "arenas": arenas, "kv": kv, "staging": staging,
-            "checkpoints": checkpoints, "prefill": act,
-            "total": weights + arenas + kv + staging + checkpoints + act}
+    return {"weights": weights, "arenas": arenas, "kv": kv, "prefill": act,
+            "total": weights + arenas + kv + act}
 
 
 def stats(store) -> dict:

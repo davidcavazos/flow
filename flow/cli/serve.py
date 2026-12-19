@@ -106,7 +106,7 @@ def plan(models, limit, args) -> None:
             continue
         cost = p.cost
         parts = " + ".join(f"{k} {human_bytes(cost[k])}"
-                           for k in ("weights", "arenas", "kv", "checkpoints"))
+                           for k in ("weights", "arenas", "kv", "prefill"))
         print(f"       {name:22} {entry.path} -- {parts} = {human_bytes(cost['total'])}, "
               f"ctx {p.context_size} of max {p.max_context}, "
               f"kv {spec.kv_dtype(entry.settings.kv_bits)}", file=sys.stderr)
