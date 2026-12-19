@@ -14,10 +14,13 @@ and n-gram embedding tables stream from SSD, with an LRU cache holding the hotte
 ## Setup
 
 ```sh
-python -m venv .venv
+./install.sh            # creates .venv, installs, then force-upgrades mlx-vlm
 source .venv/bin/activate
-pip install -e ".[dev]"
 ```
+
+`install.sh` is the two-step install the pinned dependency conflict needs: mlx-kquant pins
+`mlx==0.32.3` and mlx-vlm asks for a newer one, so the resolver downgrades mlx-vlm and the script
+upgrades it again with `--no-deps`.
 
 ## Commands
 
@@ -164,9 +167,10 @@ open files — runs are parallel by default (`-n auto`; each worker is its own p
 open-file budget is per worker; see `tests/conftest.py`). The GGUF conversion downloads the llama.cpp
 converter into `tests/models/` on first use and needs torch; without torch those tests skip.
 
-Each model test checks its entry in `flow/supported_models.json` (HF `model_type` → capabilities:
-`mlx`, `gguf`, `mlx.mtp`, `gguf.mtp`, `mlx.vision`, `gguf.vision`, or the `no-mtp` / `no-vision`
-entry when the model itself lacks that block — no entry at all means flow does not support it).
+Each model test checks its entry in `flow/supported_models.json` (HF `model_type` → the formats and
+features tested for it: `gguf`, `mlx`, and the `.mtp` / `.vision` / `.checkpoints` suffixes).
+`flow inspect` uses it only to mark an untested combination — a model with no entry still loads,
+with a note saying it is untested.
 
 ### One model at a time
 
@@ -196,7 +200,8 @@ flow/engine.py     Model.load / generate / chat, Metrics — the sanctioned side
 flow/settings.py   Settings, the resolution chain, the config file, the CLI flag table
 flow/inspect.py    the dispatch: path -> ModelSpec, then the mlx-vlm check
 flow/formats/      one package per format (gguf/, mlx/): fills a ModelSpec, nothing else
-flow/runtime/      private to the load path: store, experts, leaves, mtp, checkpoints, ops, tree
+flow/runtime/      private to the load path: stream (the budgets), store, experts, leaves, mtp,
+                   checkpoints, session, ops, tree, partition, dtypes
 flow/server/       the OpenAI endpoint — app.py (the App and its routes, the side effects) over
                    chat/parse/tools/thinking/wire (pure transformations) + manager (load, evict)
                    + mlx.py (the one place mlx-vlm's server surface is touched)
