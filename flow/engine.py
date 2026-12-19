@@ -342,7 +342,7 @@ class Model:
         criteria = getattr(backend, "stopping_criteria", None)
         if cancel is not None and criteria is not None:
             backend.stopping_criteria = lambda token: bool(criteria(token)) or cancel()
-        seed = self.settings.seed if self.settings else None
+        seed = overrides.get("seed", self.settings.seed if self.settings else None)
         if seed is not None:
             import mlx.core as mx
             mx.random.seed(int(seed))

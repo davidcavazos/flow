@@ -22,25 +22,28 @@ def delta(*, content=None, reasoning=None, tool_calls=None) -> ChatMessage:
 
 
 def chunk(request_id: str, created: int, model: str, message: ChatMessage,
-          finish: str = None) -> ChatStreamChunk:
-    """One SSE chunk: a delta, and optionally the finish reason that closes the stream."""
+          finish: str = None, index: int = 0) -> ChatStreamChunk:
+    """One SSE chunk: a delta for one of the request's choices, and optionally the finish reason
+    that closes it."""
     return ChatStreamChunk(id=request_id, created=created, model=model,
-                           choices=[ChatStreamChoice(index=0, delta=message,
+                           choices=[ChatStreamChoice(index=index, delta=message,
                                                      finish_reason=finish)])
 
 
-def usage_chunk(request_id: str, created: int, model: str, metrics) -> ChatStreamChunk:
+def usage_chunk(request_id: str, created: int, model: str, usage: UsageStats) -> ChatStreamChunk:
     """The trailing usage event, when the client asked for usage in the stream options."""
-    return ChatStreamChunk(id=request_id, created=created, model=model, usage=usage(metrics))
+    return ChatStreamChunk(id=request_id, created=created, model=model, usage=usage)
 
 
-def usage(metrics) -> UsageStats:
-    """The request's cost, in the OpenAI shape -- including what the prefix cache served."""
-    return UsageStats(prompt_tokens=metrics.prompt_tokens,
-                      completion_tokens=metrics.tokens,
-                      total_tokens=metrics.prompt_tokens + metrics.tokens,
+def usage_of(ran: list) -> UsageStats:
+    """What the request cost across every choice it asked for, in the OpenAI shape -- including
+    what the prefix cache served."""
+    prompt = sum(metrics.prompt_tokens for metrics in ran)
+    tokens = sum(metrics.tokens for metrics in ran)
+    return UsageStats(prompt_tokens=prompt, completion_tokens=tokens,
+                      total_tokens=prompt + tokens,
                       prompt_tokens_details=PromptTokensDetails(
-                          cached_tokens=metrics.cached_tokens))
+                          cached_tokens=sum(metrics.cached_tokens for metrics in ran)))
 
 
 def error_object(message: str) -> dict:

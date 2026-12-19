@@ -121,21 +121,26 @@ class App:
             return wire.error(400, str(e))
         self.notice(request, name, prompt)
         self.debug(request, name, prompt, kwargs)
-        try:
-            answer, metrics = await self.run(model, prompt, settings, kwargs, name=name)
-        except Exception as e:
-            return failure(name, e)
-        reasoning, content, calls = parse.parse(answer, model.tokenizer, request.tools, prompt,
-                                                settings.to_dict(),
-                                                structured=bool(kwargs.get("logits_processors")))
-        log_request(request, name, metrics, calls, answer)
-        message = wire.delta(content=content or None, reasoning=reasoning or None,
-                             tool_calls=calls or None)
+        choices, ran = [], []
+        for index in range(choices_of(request)):
+            try:
+                answer, metrics = await self.run(model, prompt, settings,
+                                                 seeded(kwargs, settings, index), name=name)
+            except Exception as e:
+                return failure(name, e)
+            reasoning, content, calls = parse.parse(answer, model.tokenizer, request.tools, prompt,
+                                                    settings.to_dict(),
+                                                    structured=bool(kwargs.get("logits_processors")))
+            log_request(request, name, metrics, calls, answer)
+            choices.append(ChatChoice(
+                index=index,
+                message=wire.delta(content=content or None, reasoning=reasoning or None,
+                                   tool_calls=calls or None),
+                finish_reason=finish_of(metrics, calls)))
+            ran.append(metrics)
         return JSONResponse(ChatResponse(
-            id=request_id, created=int(time.time()), model=name,
-            choices=[ChatChoice(index=0, message=message,
-                                finish_reason=finish_of(metrics, calls))],
-            usage=wire.usage(metrics)).model_dump())
+            id=request_id, created=int(time.time()), model=name, choices=choices,
+            usage=wire.usage_of(ran)).model_dump())
 
     async def stream(self, request_id, name, model, settings, request):
         """The streaming path: deltas as they arrive -- the answer, the reasoning and the calls each
@@ -153,57 +158,59 @@ class App:
             return
         self.notice(request, name, prompt)
         self.debug(request, name, prompt, kwargs)
-        created, parser = int(time.time()), parse.StreamParser(model.tokenizer, request.tools,
-                                                               prompt, kwargs)
-        loop, queue, failed = asyncio.get_running_loop(), asyncio.Queue(), []
+        created = int(time.time())
+        loop, queue, ran = asyncio.get_running_loop(), asyncio.Queue(), []
 
         def on_token(text, last):
             loop.call_soon_threadsafe(queue.put_nowait, (text, last))
 
-        async def drive():
+        async def drive(kwargs):
             try:
                 answer, metrics = await loop.run_in_executor(
                     WORKERS, self._generate, model, prompt, settings, kwargs, on_token, name,
                     cancel.is_set)
             except Exception as e:            # the client gets an error event, not a closed socket
                 report(name, e)
-                failed.append(e)
-                answer, metrics = None, None
+                return None, None, e
             queue.put_nowait(None)            # the reader stops here
-            return answer, metrics
+            return answer, metrics, None
 
-        chunk = lambda message, finish=None: wire.sse(
-            wire.chunk(request_id, created, name, message, finish))
-        yield chunk(wire.delta())
-        task = asyncio.create_task(drive())
-        try:
-            while (item := await queue.get()) is not None:
-                text, last = item
-                message = parser.feed(text, last=last)
-                if message is not None:
-                    yield chunk(message)
-        except (asyncio.CancelledError, GeneratorExit):
-            cancel.set()        # the run stops at its next token or chunk, and says what it has
-            log.info(log.line("cancel", f"{name} -- the client hung up"))
-            raise
+        chunk = lambda index, message, finish=None: wire.sse(
+            wire.chunk(request_id, created, name, message, finish, index))
+        for index in range(choices_of(request)):
+            kwargs = seeded(kwargs, settings, index)
+            parser = parse.StreamParser(model.tokenizer, request.tools, prompt, kwargs)
+            yield chunk(index, wire.delta())
+            task = asyncio.create_task(drive(kwargs))
+            try:
+                while (item := await queue.get()) is not None:
+                    text, last = item
+                    message = parser.feed(text, last=last)
+                    if message is not None:
+                        yield chunk(index, message)
+            except (asyncio.CancelledError, GeneratorExit):
+                cancel.set()    # the run stops at its next token or chunk, and says what it has
+                log.info(log.line("cancel", f"{name} -- the client hung up"))
+                raise
 
-        answer, metrics = await task
-        if failed:
-            yield wire.error_event(f"generation failed: {failed[0]}")
-            return
-        finish = parser.finish(answer)
-        reason = finish_of(metrics, finish.calls)
-        if finish.warning:
-            log.warning(log.line("warn", f"{name} -- tool call parse failed, "
-                                         f"what was sent stands ({finish.warning})"))
-        if finish.tail is not None:
-            yield chunk(finish.tail)
-        if finish.calls:
-            yield chunk(wire.delta(tool_calls=finish.calls))
-        log_request(request, name, metrics, finish.all_calls, answer)
-        yield chunk(wire.delta(), reason)      # the one chunk that closes the stream
+            answer, metrics, error = await task
+            if error is not None:
+                yield wire.error_event(f"generation failed: {error}")
+                return
+            ran.append(metrics)
+            finish = parser.finish(answer)
+            reason = finish_of(metrics, finish.calls)
+            if finish.warning:
+                log.warning(log.line("warn", f"{name} -- tool call parse failed, "
+                                             f"what was sent stands ({finish.warning})"))
+            if finish.tail is not None:
+                yield chunk(index, finish.tail)
+            if finish.calls:
+                yield chunk(index, wire.delta(tool_calls=finish.calls))
+            log_request(request, name, metrics, finish.all_calls, answer)
+            yield chunk(index, wire.delta(), reason)   # the one chunk that closes this choice
         if request.stream_options and request.stream_options.include_usage:
-            yield wire.sse(wire.usage_chunk(request_id, created, name, metrics))
+            yield wire.sse(wire.usage_chunk(request_id, created, name, wire.usage_of(ran)))
         yield wire.DONE
 
     # -- the run, on the worker thread ---------------------------------------------
@@ -249,6 +256,19 @@ async def bad_request(request: Request, exc: RequestValidationError) -> JSONResp
     where = ".".join(str(part) for part in first.get("loc", ()) if part != "body")
     return wire.error(400, str(first.get("msg", "invalid request"))
                       + (f" at {where}" if where else ""))
+
+
+def choices_of(request) -> int:
+    """How many answers the request asked for. One run per choice: mlx has one device, so they run
+    in sequence -- continuous batching would run them together, which is out of scope."""
+    return max(1, int(getattr(request, "n", 1) or 1))
+
+
+def seeded(kwargs: dict, settings, index: int) -> dict:
+    """This choice's arguments: each choice gets its own seed, so n choices are n samples and not
+    one answer repeated."""
+    seed = getattr(settings, "seed", None)
+    return {**kwargs, "seed": seed + index} if seed is not None else kwargs
 
 
 def finish_of(metrics, calls: list) -> str:

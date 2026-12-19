@@ -132,7 +132,7 @@ def test_the_stream_parser_wires_the_same_structure():
 
 def test_usage_is_the_openai_shape():
     metrics = Metrics(prompt_tokens=300, tokens=2, cached_tokens=256)
-    assert wire.usage(metrics).model_dump() == {
+    assert wire.usage_of([metrics]).model_dump() == {
         "prompt_tokens": 300, "completion_tokens": 2, "total_tokens": 302,
         "prompt_tokens_details": {"cached_tokens": 256}}
 
