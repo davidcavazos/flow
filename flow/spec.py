@@ -86,6 +86,8 @@ class ModelSpec:
     gaps: list = field(default_factory=list)  # what would stop `flow run` today
     notes: list = field(default_factory=list)  # anything flow patched or guessed
     mtp: dict = field(default_factory=dict)   # {"names": [...], "bytes": N} -- the file's MTP block
+    checkpoints: bool = True                  # whether the prefix cache can serve this model
+    checkpoint_close: str = ""                # the marker its template ends a turn with
     vision: dict = field(default_factory=dict)  # {"names": [...], "bytes": N, "path": mmproj} -- the file's vision tower
 
     # -- pure queries -------------------------------------------------------------
@@ -252,7 +254,8 @@ class ModelSpec:
                 "streamable_bytes": self.streamable_bytes, "streamed": list(self.streamed),
                 "stream_kinds": dict(self.stream_kinds),
                 "supported": self.supported, "gaps": list(self.gaps), "notes": list(self.notes),
-                "vision": dict(self.vision), "summary": self.summary()}
+                "vision": dict(self.vision), "summary": self.summary(),
+                "checkpoints": self.checkpoints, "checkpoint_close": self.checkpoint_close}
 
     @classmethod
     def from_dict(cls, data: dict) -> "ModelSpec":

@@ -24,7 +24,6 @@ from mlx_vlm.models import cache as mcache
 from flow import log, progress
 from flow.settings import Settings
 from flow.util import brief, human_bytes, indented
-from flow.formats.gguf import models as archs
 
 
 class Cancelled(Exception):
@@ -242,8 +241,7 @@ def manager_for(settings: dict, model, name: str = "") -> object:
     """
     disk_gb = float(settings.get("checkpoints_disk_gb", 0) or 0)
     shared = bool(settings.get("checkpoints_system_prompt", False))
-    arch = archs.get(model.spec.arch)
-    if arch is not None and not getattr(arch, "CHECKPOINTS", True):
+    if not model.spec.checkpoints:
         log.warning(log.line("chk", f"{name} -- off, {model.spec.arch} cannot use checkpoints"))
         return None
     install_hooks()
@@ -267,7 +265,7 @@ def manager_for(settings: dict, model, name: str = "") -> object:
     manager.exact_cache_min_tokens = 1        # flow decides which boundaries are worth storing
     manager.flow_keep = set()                 # the boundaries of the request now running
     manager.flow_cancel = None                # and its cancel flag (see flow.server.app)
-    manager.flow_close = getattr(arch, "CHECKPOINT_CLOSE", DEFAULT_CLOSE)
+    manager.flow_close = model.spec.checkpoint_close or DEFAULT_CLOSE
     record(manager, name)
     if disk_gb or shared:                   # the filter decides what the tier is allowed to keep
         manager.disk = DiskFilter(manager.disk, manager)

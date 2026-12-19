@@ -39,6 +39,8 @@ def inspect(path) -> ModelSpec:
                               f"along its rows into {sum(len(v) for v in stacked.values())} landings")
     module = models.get(spec.arch)
     spec.model_type = getattr(module, "MODEL_TYPE", "") or spec.config.get("model_type", "")
+    spec.checkpoints = bool(getattr(module, "CHECKPOINTS", True))
+    spec.checkpoint_close = getattr(module, "CHECKPOINT_CLOSE", "")
     spec.on_disk_bytes = sum(r.nbytes for r in spec.tensors.values())
     # the vision tower, when an mmproj file ships beside the model: its config joins the spec's so
     # the tree builds the tower to the file's shape, and its tensors are the tower's weights

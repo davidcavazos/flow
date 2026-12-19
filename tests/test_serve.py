@@ -6,11 +6,16 @@ from types import SimpleNamespace
 from flow.engine import Metrics
 from flow.runtime import checkpoints
 from flow.server import chat, parse, tools, wire
-from flow.formats.gguf import models as archs
 from mlx_vlm.server.responses_state import (
     ThinkingStreamState, ToolCallStreamState, finish_content_streams,
     make_response_stream_state)
 from mlx_vlm.tools.streaming import ToolCallDeltaState
+
+
+def spec_model(checkpoints: bool = True):
+    """A loaded model's spec, as far as the prefix cache reads it."""
+    return SimpleNamespace(spec=SimpleNamespace(arch="qwen35", path="x", checkpoints=checkpoints,
+                                                checkpoint_close=""), model=None)
 
 # the markers the model writes: the thinking pair and the call pair
 OPEN, CLOSE = chr(60) + "think" + chr(62), chr(60) + "/think" + chr(62)
@@ -321,26 +326,20 @@ def test_only_the_shared_checkpoint_goes_to_disk_without_a_cap():
 
 def test_the_tier_keeps_no_full_copies_of_its_own():
     # the conversation's cache is the in-memory checkpoint; ``checkpoints`` counts its marks
-    manager = checkpoints.manager_for({"checkpoints": 5},
-                                      SimpleNamespace(spec=SimpleNamespace(arch="qwen35",
-                                                                          path="x"),
-                                                      model=None))
+    manager = checkpoints.manager_for({"checkpoints": 5}, spec_model(checkpoints=True))
     assert manager is not None and manager._exact_cache_max == 0
 
 
 def test_the_tier_reserves_the_headroom_flow_sets_aside():
     # mlx-vlm's own reserve is a tenth of the machine's working set -- more than a constrained run
     # leaves free, so every store is skipped and the tier empties between turns
-    model = SimpleNamespace(spec=SimpleNamespace(arch="qwen35", path="x"), model=None)
+    model = spec_model()
     for headroom in (256, 512):
         manager = checkpoints.manager_for(
             {"checkpoints": 5, "memory_limit_headroom_mb": headroom}, model)
         assert manager.memory_reserve_bytes == int(headroom / 1000 * (1 << 30))
 
 
-def test_an_architecture_that_refuses_the_prefix_cache_gets_no_manager(monkeypatch):
-    model = SimpleNamespace(spec=SimpleNamespace(arch="qwen35", path="x"))
-    monkeypatch.setattr(archs.get("qwen35"), "CHECKPOINTS", False, raising=False)
-    assert checkpoints.manager_for({"checkpoints": 5}, model) is None
-    monkeypatch.setattr(archs.get("qwen35"), "CHECKPOINTS", True)
-    assert checkpoints.manager_for({"checkpoints": 0}, model) is not None
+def test_an_architecture_that_refuses_the_prefix_cache_gets_no_manager():
+    assert checkpoints.manager_for({"checkpoints": 5}, spec_model(checkpoints=False)) is None
+    assert checkpoints.manager_for({"checkpoints": 0}, spec_model()) is not None
