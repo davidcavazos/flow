@@ -396,8 +396,8 @@ class Model:
                                    prefill_compiles)
                     self._rebuild_cache(n_prompt)
                 window.append(now)
-                if len(window) == WINDOW:
-                    top = max(top, (WINDOW - 1) / max(now - window[0], 1e-6))
+                if len(window) > 1:
+                    top = max(top, (len(window) - 1) / max(now - window[0], 1e-6))
                     progress.run["top"] = top
                 out.append(chunk.text)
                 if stop and any(s in "".join(out) for s in stop):
