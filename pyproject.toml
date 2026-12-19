@@ -18,6 +18,8 @@ dependencies = [
     "mlx-lm",
     "mlx-vlm",
     "mlx-kquant",
+    "llguidance>=1.7.0",     # response_format's grammar
+    "transformers>=5.14.0",  # the fast tokenizer llguidance reads
     "fastapi",
     "uvicorn",
     "gguf",

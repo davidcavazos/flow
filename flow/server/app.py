@@ -78,6 +78,12 @@ class App:
     def tokenizer_of(self, request):
         return self.m.loaded[request.model].tokenizer
 
+    def generate_of(self, request, settings) -> dict:
+        """What reaches generate for this request: its own knobs, and the grammar its
+        ``response_format`` asks for."""
+        return {**chat.gen_kwargs(request),
+                **chat.structured(self.tokenizer_of(request), request, settings)}
+
     def checkpoints_of(self, request, settings, prompt, cancel=None) -> dict:
         """This request's view of the model's prefix cache: the turn boundaries it builds on -- the
         only ones the disk tier keeps, the rest stay in memory -- and its cancel flag."""
@@ -109,10 +115,10 @@ class App:
         """The non-streaming path: one answer, parsed into structure, in one response."""
         try:
             prompt = chat.prompt_of_request(self.tokenizer_of(request), request, settings)
-        except ValueError as e:            # a request the template cannot serve: the client's fault
+            kwargs = {**self.generate_of(request, settings),
+                      **self.checkpoints_of(request, settings, prompt)}
+        except ValueError as e:            # a request that cannot be served: the client's fault
             return wire.error(400, str(e))
-        kwargs = {**chat.gen_kwargs(request),
-                  **self.checkpoints_of(request, settings, prompt)}
         self.notice(request, name, prompt)
         self.debug(request, name, prompt, kwargs)
         try:
@@ -120,7 +126,8 @@ class App:
         except Exception as e:
             return failure(name, e)
         reasoning, content, calls = parse.parse(answer, model.tokenizer, request.tools, prompt,
-                                                settings.to_dict())
+                                                settings.to_dict(),
+                                                structured=bool(kwargs.get("logits_processors")))
         log_request(request, name, metrics, calls, answer)
         message = wire.delta(content=content or None, reasoning=reasoning or None,
                              tool_calls=calls or None)
@@ -136,14 +143,14 @@ class App:
 
         A client that hangs up (an aborted request closes the connection) closes this generator --
         the run is told to stop and says so on its way out."""
+        cancel = threading.Event()          # set when the client hangs up
         try:
             prompt = chat.prompt_of_request(self.tokenizer_of(request), request, settings)
+            kwargs = {**self.generate_of(request, settings),
+                      **self.checkpoints_of(request, settings, prompt, cancel.is_set)}
         except ValueError as e:
             yield wire.error_event(str(e))
             return
-        cancel = threading.Event()          # set when the client hangs up
-        kwargs = {**chat.gen_kwargs(request),
-                  **self.checkpoints_of(request, settings, prompt, cancel.is_set)}
         self.notice(request, name, prompt)
         self.debug(request, name, prompt, kwargs)
         created, parser = int(time.time()), parse.StreamParser(model.tokenizer, request.tools,

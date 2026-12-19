@@ -39,18 +39,24 @@ def _cut(text: str) -> str:
     return text[:at].strip() if at >= 0 else text.strip()
 
 
-def parse(text: str, tokenizer, tools, prompt: str, settings: dict) -> tuple:
+def parse(text: str, tokenizer, tools, prompt: str, settings: dict,
+          structured: bool = False) -> tuple:
     """``(reasoning, content, calls)`` -- what the model meant, stated the way OpenAI states it.
 
     The splitter takes the reasoning (its own field), the parser takes the calls (as data), and what
     is left is the answer. A generation prompt that already opened the thinking block is the normal
     case, so the split is told where the answer starts.
+
+    ``structured`` is a grammar-constrained answer: it is all answer, so there is no thinking block
+    to split off -- the grammar starts at the first token.
     """
     module = parser_for(tokenizer)
     text = wrap(text, module, tools)      # bare calls take the wrapped form
     start, end = settings.get("thinking_start_token"), settings.get("thinking_end_token")
-    opened = prompt_has_open_thinking(prompt, settings.get("enable_thinking"), start, end)
-    reasoning, content = split_thinking(text, start, end, opened, processor=tokenizer)
+    opened = not structured and prompt_has_open_thinking(prompt, settings.get("enable_thinking"),
+                                                         start, end)
+    reasoning, content = ((None, text) if structured else
+                          split_thinking(text, start, end, opened, processor=tokenizer))
     if module is None:
         return reasoning, content, []
     result = process_tool_calls(text, module, tools)
@@ -88,7 +94,11 @@ class StreamParser:
         self.module = parser_for(tokenizer)
         self.tools = tools
         start, end = kwargs.get("thinking_start_token"), kwargs.get("thinking_end_token")
-        self.opened = prompt_has_open_thinking(prompt, kwargs.get("enable_thinking"), start, end)
+        # a grammar-constrained answer is all answer: the grammar starts at the first token, so
+        # there is no thinking block to split off
+        self.opened = (not kwargs.get("logits_processors")
+                       and prompt_has_open_thinking(prompt, kwargs.get("enable_thinking"),
+                                                    start, end))
         # the call parser sees the whole answer, markup and all: a small model can put the call
         # inside the thinking block, and the final parse would find it there too
         self.thinking = make_response_stream_state(tokenizer, self.opened, start, end)
