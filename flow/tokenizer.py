@@ -105,6 +105,9 @@ class Tokenizer:
         env.globals["raise_exception"] = lambda message: (_ for _ in ()).throw(ValueError(message))
         env.globals["strftime"] = lambda format, date=None: (date or datetime.datetime.now()) \
             .strftime(format)
+        # transformers passes this to every template; a vision template reads it, and StrictUndefined
+        # would turn its absence into a 500
+        kwargs.setdefault("add_vision_id", False)
         return env.from_string(self.chat_template).render(
             messages=messages, tools=tools,
             add_generation_prompt=add_generation_prompt, **kwargs)
