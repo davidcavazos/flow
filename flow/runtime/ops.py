@@ -16,22 +16,14 @@ activation -- ``models/<arch>.py`` says which axis, and ``needs_values``/``packe
 pass which side of that line a tensor is on.
 """
 
-import math
 
 import mlx.core as mx
 from mlx_kquant.codec_geometry import CODEC_GEOMETRY, GATHER_ONLY_CODECS
 
 from .dtypes import bytes_per_row
 
-__all__ = ["bytes_per_row", "bytes_per_slot", "logical_in", "packed_axis", "needs_values",
+__all__ = ["bytes_per_row", "logical_in", "packed_axis", "needs_values",
            "reorder_index", "run_ops", "unstack", "weights_of", "fused_order", "ops_suffix"]
-
-
-def bytes_per_slot(codec: str, dims: tuple) -> int:
-    """Wire bytes of one addressable slice, which is what the store counts slots in: the last dim
-    is the row an id addresses, so a slice is the rows above it -- one row for a table, a whole
-    expert for a stacked one."""
-    return math.prod(dims[1:-1]) * bytes_per_row(codec, dims[-1])
 
 
 def logical_in(codec: str, wire_last: int) -> int:

@@ -64,6 +64,7 @@ KINDS = ("weight", "scales", "biases")
 
 # how fast a cached expert's frequency decays, in resolves: long enough that an expert the model
 # keeps routing to survives a scan of the id space, short enough that one used once does not stick
+STREAM_ROWS = 8192     # a row-item group with no budget stages this many rows
 HALF_LIFE = 8
 DECAY = 0.5 ** (1.0 / HALF_LIFE)
 
@@ -280,9 +281,8 @@ class Store:
     """
 
     def __init__(self, groups: dict, budgets: dict, top_k: int, min_slots: int = 16,
-                 stream_rows: int = 8192, threads: int = 8, cache: bool = True,
-                 readahead: bool = False, layer_resolve: bool = True, pin: bool = True,
-                 residency: bool = True, coalesce: bool = False, read_ahead: int = 2):
+                 threads: int = 8, cache: bool = True, readahead: bool = False,
+                 coalesce: bool = False, read_ahead: int = 2):
         self.groups, self.budgets, self.top_k = groups, budgets, int(top_k)
         self.coalesce = bool(coalesce)
         # expert reads kept in flight during prefill (the wide-batch pipeline's depth); 0 = synchronous
@@ -294,8 +294,7 @@ class Store:
             files |= items.files if isinstance(items, Rows) else {t[0] for t in items.values()}
         self.fds = {f: os.open(f, os.O_RDONLY) for f in files}
         self.min_slots = floor_slots(self.top_k, min_slots)
-        self.threads, self.layer_resolve = max(1, int(threads)), layer_resolve
-        self.pin, self.residency = bool(pin), bool(residency)
+        self.threads = max(1, int(threads))
         self.row_items = {g for g in groups if groups[g]["row_item"]}
         self.ids_memo = None            # (array, ids): mlx-vlm hands the same array to a layer
         # File-cache policy for the streamed reads. The mlock'd, residency-set arena is the
@@ -330,7 +329,6 @@ class Store:
         # streaming bottleneck (reads: the cache is too small or the disk is slow; host: the
         # per-layer sync floor, which no budget touches).
         self.read_seconds = self.host_seconds = 0.0
-        self.stream_rows = stream_rows
         self._apply_budget(budgets, prefill=True)
 
     def _apply_budget(self, budgets: dict, prefill: bool) -> None:
@@ -339,7 +337,7 @@ class Store:
         fast path; a shrink allocates fresh and empty, and the cache warms as the run goes on."""
         self.budgets = budgets
         capacity = {g: (len(spec["items"]), spec["per_item"]) for g, spec in self.groups.items()}
-        self.plan = plan(capacity, budgets, self.min_slots, self.stream_rows, self.row_items)
+        self.plan = plan(capacity, budgets, self.min_slots, STREAM_ROWS, self.row_items)
         self.slots = {g: p[0] for g, p in self.plan.items()}
         # the groups that stage a call instead of caching: a single-row item and no budget
         self.stream = {g: self.slots[g] for g in self.groups
@@ -352,9 +350,8 @@ class Store:
                 # packed weights are u32) is already what the kernel wants
                 arr = arr.view(MLX_DTYPE[spec["dtype"]])
             self.arenas[group] = (arr, view)
-            if self.pin and view.nbytes:
+            if view.nbytes:
                 self.pin_arena(view)
-            if self.residency and view.nbytes:
                 kq.residency_insert(arr)
             self.caches[group] = _LRU(n)
             if prefill and n and n >= len(spec["items"]) > 1:
@@ -365,8 +362,7 @@ class Store:
                 self.caches[group].free = list(range(len(spec["items"]), n))
                 for i in sorted(spec["items"]):
                     self.caches[group].hot[i] = i
-        if self.residency:
-            self.wire()
+        self.wire()
 
     def add_consumer(self, consumer) -> None:
         """A leaf that caches one of this store's arenas; it is refreshed on :meth:`resize`."""
@@ -394,9 +390,8 @@ class Store:
             arr, view = arena
             if arr is None:
                 continue
-            if self.residency and view.nbytes:
+            if view.nbytes:
                 kq.residency_erase(arr)
-            if self.pin and view.nbytes:
                 self.unpin_arena(view)
             freed += view.nbytes
         self.arenas.clear()
@@ -404,9 +399,8 @@ class Store:
         # the staging buffers are keyed by the slot count, so a resize orphans every one of them:
         # pinned and in the residency set, and nothing reads them again
         for _arr, view in self._staging.values():
-            if self.residency and view.nbytes:
+            if view.nbytes:
                 kq.residency_erase(_arr)
-            if self.pin and view.nbytes:
                 self.unpin_arena(view)
         self._staging.clear()
         self.ids_memo = None
@@ -433,7 +427,7 @@ class Store:
 
     def wire(self) -> bool:
         """Commit the residency set once, after every arena is inserted."""
-        return bool(self.residency and any(a[0] is not None for a in self.arenas.values())) \
+        return bool(any(a[0] is not None for a in self.arenas.values())) \
             and bool(kq.residency_commit())
 
     def pin_arena(self, view) -> None:
@@ -470,7 +464,7 @@ class Store:
             return list(range(len(want)))           # slot == position in the call
         want = list(dict.fromkeys(want))
         self.peak_set = max(self.peak_set, len(want))
-        group_ = self.layer[group] if self.layer_resolve else [group]
+        group_ = self.layer[group]
         if len(want) > min(self.slots[g] for g in group_):
             group_ = [group]        # a set one arena fits can overflow a sibling's smaller one
         self.read_many([job for g in group_ for job in self.reserve(g, want)])
@@ -575,7 +569,6 @@ class Store:
         sequence and each fit is waited on before its buffer is reused. Pinned and in the residency
         set like the arenas, or the gather pays a map per access."""
         spec = self.groups[group]
-        spec = self.groups[group]
         key = (tuple(spec["shape"]), spec["itemsize"], spec["codec"],
                self.slots[group], parity)
         buf = self._staging.get(key)
@@ -584,9 +577,8 @@ class Store:
                                        spec["itemsize"])
             if spec["itemsize"] > 1 and spec["dtype"] in MLX_DTYPE:
                 arr = arr.view(MLX_DTYPE[spec["dtype"]])
-            if self.pin and view.nbytes:
+            if view.nbytes:
                 self.pin_arena(view)
-            if self.residency and view.nbytes:
                 kq.residency_insert(arr)
                 kq.residency_commit()
             buf = (arr, view)

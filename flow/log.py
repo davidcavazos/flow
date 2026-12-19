@@ -46,11 +46,6 @@ def set_level(level) -> None:
     _level = level if isinstance(level, int) else LEVELS[str(level).lower()]
 
 
-def get_level() -> str:
-    """The current level's name."""
-    return next(name for name, value in LEVELS.items() if value == _level)
-
-
 def enabled(level: str) -> bool:
     """Whether messages at ``level`` would be shown -- for gating work that is only worth doing
     to report (a progress bar, a formatted detail)."""

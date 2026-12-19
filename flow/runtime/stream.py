@@ -611,8 +611,6 @@ def setup(model, spec, settings: dict, leaves=None) -> dict:
     the n-gram table goes through the arena store directly, because mlx-vlm has no version of it, and
     its leaves answer through mlx-kquant's kernels.
     """
-    if settings.get("no_stream"):
-        return {}
     per, streaming_ = budgets(spec, settings), streaming(spec, settings)
     stores: dict = {}
     for kind in sorted({k for k in streaming_.values()}):

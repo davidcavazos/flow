@@ -18,7 +18,7 @@ def load(spec, options: dict | None = None) -> Model:
     options = options or {}
     # mlx-vlm's own loader reads the on-disk config, so it cannot build the alias the MTP drafter's
     # compatibility check wants -- a run that will draft goes through flow's tree build instead
-    if (not spec.stream_kinds or options.get("no_stream")) and not mtp.retargets(spec, options):
+    if not spec.stream_kinds and not mtp.retargets(spec, options):
         model, _processor = mlx_vlm.utils.load(str(spec.path))
         return _with_drafter(Model(spec=spec, model=model, tokenizer=Processor(spec.tokenizer)),
                              spec, options)
@@ -28,7 +28,7 @@ def load(spec, options: dict | None = None) -> Model:
     flat = {name: array for file in sources.values() for name, array in file.items()}
     # only the names the stores own are left out; a kind whose budget covers its whole set stays
     # resident and loads through the ordinary path
-    streamed = set(stream.streaming(spec, options)) if not options.get("no_stream") else set()
+    streamed = set(stream.streaming(spec, options))
     resident = {n: a for n, a in flat.items() if n not in streamed}
     # mlx-vlm's load sanitizes before installing -- the model's sanitize stacks the routed experts
     # into their fused modules, offsets the zero-centred norms, and drops the MTP block; skipping it
