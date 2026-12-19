@@ -54,7 +54,12 @@ def gc_collect() -> None:
 
 
 class Manager:
-    """What is loaded, what it costs, and what has to go to make room."""
+    """What is loaded, what it costs, and what has to go to make room.
+
+    ``sessions`` is one per model, not per conversation: no harness sends a conversation id, so the
+    session is the last conversation's cache. A second conversation interleaved on the same model
+    recomputes its gap -- slower, not wrong.
+    """
 
     def __init__(self, entries: dict, limit_bytes):
         self.entries, self.limit = entries, limit_bytes   # {name: Entry}
