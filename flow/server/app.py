@@ -23,7 +23,8 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from flow import log, progress
@@ -42,6 +43,7 @@ class App:
     def __init__(self, models: dict, limit_bytes):
         self.m = Manager(models, limit_bytes)
         self.api = FastAPI()
+        self.api.add_exception_handler(RequestValidationError, bad_request)
 
         @self.api.get("/v1/models")
         def models_route():
@@ -224,6 +226,14 @@ def log_request(request, name: str, metrics, calls: list, answer: str = "") -> N
         log.info(log.line("cancel", name))
     if calls:
         log.info(log.line("calls", f"{name} -- {len(calls)} tool calls"))
+
+
+async def bad_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """A request that does not parse: the OpenAI error object, not FastAPI's own shape."""
+    first = (exc.errors() or [{}])[0]
+    where = ".".join(str(part) for part in first.get("loc", ()) if part != "body")
+    return wire.error(400, str(first.get("msg", "invalid request"))
+                      + (f" at {where}" if where else ""))
 
 
 def finish_of(metrics, calls: list) -> str:
