@@ -62,6 +62,8 @@ class App:
                                                                        self.m.acquire, name)
             except (ValueError, FileNotFoundError) as e:
                 return wire.error(400, str(e))
+            except Exception as e:
+                return failure(name, e)       # a load that raised is the server's fault, not the client's
             settings = self.m.entries[name].settings
             request_id = f"flow-{int(time.time() * 1000)}"
             log.debug(log.line("debug", f"messages -- "
