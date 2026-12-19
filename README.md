@@ -71,6 +71,9 @@ Models load on demand, against the memory limit — the hard number for all load
 - not loaded: inspect it — if it cannot fit under the limit, refuse it and move nothing
 - fits but no room: evict least-recently-used until it does, then load
 
+`memory_limit_gb` is that server-wide number. `memory_budget_gb` is one model's own room, capped at
+the limit; set it to keep a model inside a smaller share of the server.
+
 What a model costs is weights + arenas + the KV at its context size and cache width, all from the
 cache lines above. One generation runs at a time.
 

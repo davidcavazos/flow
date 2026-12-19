@@ -7,6 +7,7 @@ flags beat is the one passed as the argument, or the default one.
 
 import os
 import sys
+from dataclasses import replace
 
 from flow import log
 from flow.server.manager import Entry
@@ -56,7 +57,10 @@ def resolve_models(args):
     """``({name: Entry}, limit_bytes, config_path)`` -- the config under the command line, the
     command line under nothing. A model target serves one model; a config target (or none) serves
     its table. The config path comes back so the caller can resolve global settings (the log level)
-    against the same file."""
+    against the same file.
+
+    ``memory_limit_gb`` is the server's number -- one for every model it serves -- and a model's own
+    room is its ``memory_budget_gb``, capped at that limit."""
     override = typed(args)
     target = str(args.target) if args.target else None
 
@@ -75,11 +79,12 @@ def resolve_models(args):
         return f"{path} has no [models] table -- serve needs at least one model", 0, path
     names = [target] if (target and not target.endswith(".toml")) else sorted(table)
 
+    limit_gb = resolve(request=override, config_path=path).memory_limit_gb
     entries = {}
     for name in names:
         settings = resolve(request=override, config_path=path, model=name)
-        entries[name] = Entry(name, model_path(name, path), settings)
-    limit_gb = next(iter(entries.values())).settings.memory_limit_gb
+        entries[name] = Entry(name, model_path(name, path),
+                              replace(settings, memory_limit_gb=limit_gb))
     return entries, int(limit_gb * 1e9) if limit_gb else None, path
 
 

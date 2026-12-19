@@ -62,7 +62,6 @@ class Manager:
         self.checkpoints: dict = {}                       # name -> the prefix-cache manager
         self.sessions: dict = {}                          # name -> the conversation's cache
         self._specs: dict = {}                            # path -> ModelSpec, inspected once
-        self.mx_limit_set = False
         # the headroom is global, like the limit: the first entry's setting, over the budget MLX gets
         first = next(iter(entries.values()), None)
         self.headroom_mb = first.settings.memory_limit_headroom_mb if first else 0
@@ -96,12 +95,15 @@ class Manager:
         plan = self.spec_of(entry).plan(entry.settings)
         if not plan.fits:
             raise ValueError(plan.reason)
-        if self.limit and not self.mx_limit_set:
+        if self.limit:
             mx.set_memory_limit(mlx_limit(self.limit, self.headroom_mb))   # before anything allocates
-            self.mx_limit_set = True
         room = self.limit - self.used() if self.limit else float("inf")
         self.evict_for(plan.cost["total"], room, name)
         model = plan.load()
+        if self.limit:
+            # the model sized its own budget; the server's limit is what MLX enforces for all of
+            # them together, so it goes back after the load moved it
+            mx.set_memory_limit(mlx_limit(self.limit, self.headroom_mb))
         model.name = name                        # the run reports the entry's name, not the file
         if model.apc is not None:
             model.apc.flow_name = name
