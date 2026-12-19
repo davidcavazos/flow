@@ -11,6 +11,9 @@ and n-gram embedding tables stream from SSD, with an LRU cache holding the hotte
 - Apple Silicon Mac
 - Python 3.11+
 
+Supported model types are the keys of `flow/supported_models.json`. Anything else still loads, with
+a note that it is untested.
+
 ## Setup
 
 ```sh
@@ -43,14 +46,9 @@ The path can be a model alias from the config's `[models]` table; without a conf
 `inspect` takes no memory limit — it states the numbers (on disk, resident, streamable). `flow run`
 and `flow serve` are the ones that compare them against a machine.
 
-`caches` is what the streaming budgets can cost, per kind: the floor a budget is clamped up to — the
-least a run can ask for and still route a call — and the size of the streamable set, which is what a
-budget that covers it costs. A model with no experts and no n-gram table has nothing here.
-
-The `kv` lines are the cache, from the config: what one token costs at each width worth quoting,
-what the hybrid layers hold as a constant, and what the model's own context length adds up to. The
-cache's own width is the model's compute dtype (f32 for these checkpoints); mlx quantizes at 2, 3,
-4, 5, 6 and 8 bits. They are estimates, not measurements.
+`caches` is, per kind, the floor a budget is clamped up to and the size of the streamable set.
+The `kv` lines are estimates from the config: what one token costs at each width, what the hybrid
+layers hold as a constant, and what the model's context length adds up to.
 
 ### `flow run MODEL PROMPT`
 
@@ -88,54 +86,26 @@ curl http://127.0.0.1:8042/v1/chat/completions -d '{"model": "my-model",
   "messages": [{"role": "user", "content": "What is this project about?"}]}'
 ```
 
-### Dynamic context/expert pool
+### Memory: the expert/context pool
 
-The expert cache and the KV cache share one **pool**: what the memory limit leaves after the resident
-set, the hybrid layers' constant state and the n-gram cache. The expert cache takes whatever the
-context has not used yet, so it starts as large as it can and shrinks as the conversation grows --
-the two always stay inside the pool. Two budgets shape it, in GB because that is how a box is quoted:
+The expert cache and the KV cache share one pool: what the memory limit leaves after the resident
+set, the hybrid layers' state, the n-gram cache and the prefill chunk's activations. The expert cache
+takes what the context has not used, and shrinks by `--pool-block-size-mb` (default 256) blocks as
+the conversation grows -- freed, then allocated fresh and empty, warming as it runs.
 
-- `--max-expert-cache-gb` — the most the expert cache may grow to (default None = as much as the
-  budget allows). Set it and the cache respects it, capped at the budget; unset and it derives the
-  largest that fits.
-- `--ngram-cache-gb` — the n-gram table's cache (default 0). Fixed, not part of the pool.
+- `--max-expert-cache-gb` (default: as much as the pool allows) — the cache's ceiling.
+- `--ngram-cache-gb` (default 0) — the n-gram table's cache. Fixed, outside the pool.
+- `--expert-cache-share` (default 0.4) — the cache's share of the pool; the prefill chunk takes the
+  rest. Prefill is the more sensitive side, so the default sits below half.
+- `--cache-for-prefill auto|keep|drop` (default auto) — drop the cache for a long prompt only when
+  the wider chunk pays for the rebuild; `--expert-cache-cycles` (default 1) sizes the rebuild.
 
-The pool shrinks in blocks of `--pool-block-size-mb` (default 256): each time the context outgrows
-the room the cache leaves, the cache drops a block -- freed, then allocated fresh and empty, warming
-as it runs. Either budget is clamped at both ends: up to the floor (a call routes `top_k` experts, so
-it needs slots to land them in), and down to the size of the set — a budget that covers the set is
-full residency, and allocates nothing it will not use. The store reads the tensors that stream straight
-off the file, so nothing is repacked: a GGUF's tensor table and a checkpoint's safetensors headers both
-give byte ranges, and the model runs from where it lives.
+Every budget is clamped at both ends: up to the floor (a call routes `top_k` experts and needs slots
+to land them in), down to the size of the set (a budget that covers it is full residency).
 
 ```sh
 flow run my-moe-model "..." --max-expert-cache-gb 4 --ngram-cache-gb 1
 ```
-
-### Per-turn prefill planning
-
-The prefill chunk is sized per turn, against the prompt's token count. A wide chunk is fast, and its
-activations come out of the same pool the expert cache lives in -- so a long prompt resizes the cache
-down for the duration of the prefill and rebuilds it after. The cache is a decode lever, not a
-prefill one (routing is near-uniform, so its size barely moves the prefill hit rate); what it holds
-is memory. `--cache-for-prefill auto` (default) drops it only when the wider chunk pays for the
-rebuild, `keep` never does, `drop` always does. `--expert-cache-cycles` (default 1) is how many token
-cycles of experts the rebuild holds; below one cycle the cache evicts what it is about to read. The
-batch a turn ran is on its own prefill line, and a drop, rebuild or resize is logged at warning.
-
-The wide prefill path copies a resident expert out of the arena instead of re-reading it from SSD,
-so the cache serves prefill too.
-
-`--expert-cache-share` (default 0.4) is the cache's share of the pool's room; the prefill chunk takes
-the rest. Measured over an 8x cache range, decode moves +13-25% and prefill -45 to -70%, so prefill
-is the more sensitive side and the balanced default sits below half: lower favours prefill, higher
-favours decode. The cache's floor is hard -- a call routes `top_k` experts, so it needs slots at any
-share.
-
-A long prompt resizes the cache away for the duration of the prefill and rebuilds it after, because
-the resize empties it and the prefill starts cold either way -- what it buys is the wider chunk.
-`auto` prices that per turn against the prompt's token count; `keep` and `drop` force it. It only
-fires when the cache is large enough that resizing it away actually buys width.
 
 ### Logging
 
@@ -174,19 +144,18 @@ with a note saying it is untested.
 
 ### One model at a time
 
-The supported-model tests are parametrized by model type — `qwen3.5`, `qwen3.5-moe`, `qwen4-moe`
-(the `tiny-random/` org prefix is added at download) — so `-k` picks them out:
+The tests are parametrized by the keys of `flow/supported_models.json` (the `tiny-random/` org
+prefix is added at download), so `-k` picks one out:
 
 ```sh
-pytest -m models -k "qwen4-moe"                    # one model
-pytest -m models -k "qwen3.5"                      # qwen3.5 + qwen3.5-moe
-pytest "tests/test_supported_models.py::test_mlx_mtp[qwen4-moe]" -m models # one test, one model
+pytest -m models -k "qwen4-moe"                    # one model type
+pytest -m models -k "qwen3.5"                      # every key containing it
+pytest "tests/test_supported_models.py::test_mlx_mtp[qwen4-moe]" -m models
 ```
 
-`-k` is a substring match, so `qwen3.5` catches `qwen3.5-moe` too; `-k "qwen3.5 and not moe"` is
-the dense model alone. The per-model tests are `test_mlx`, `test_gguf`, `test_mlx_mtp` and
-`test_gguf_mtp` — each loads its model once, checks logits against a pure mlx-vlm baseline and the
-streaming plan, and (for the MTP pair) that the drafter's on/off output matches.
+The per-model tests are `test_mlx`, `test_gguf`, `test_mlx_mtp` and `test_gguf_mtp`: each loads
+its model once, checks logits against a pure mlx-vlm baseline and the streaming plan, and (for the
+MTP pair) that the drafter's on/off output matches.
 
 ## Layout
 
@@ -211,10 +180,10 @@ flow/tokenizer.py  format-agnostic tokenizer interface
 flow/util.py       bytes, seconds, host memory, the log line's formatting helpers
 ```
 
-The layering rules: formats never load; `spec`/`plan`/`engine` never import a format; `runtime/` is
-private to the load path; `cli/` and `server/` are the only layers that print or serve, and both
-consume `Model` and `Metrics` and nothing below. In `server/`, `app.py` holds the side effects and
-the routes; the logic is the pure modules it calls, each doing one focused job.
+The layering rules: formats never load, and `runtime/` is private to the load path; `cli/` and
+`server/` are the only layers that print or serve, and both consume `Model` and `Metrics` and
+nothing below. In `server/`, `app.py` holds the side effects and the routes; the logic is the pure
+modules it calls, each doing one focused job.
 
 Reporting is one mechanism: `flow/log.py`. The engine, the runtime and the server report through
 its four level functions; how much is shown is `logging_level` (`~/.flow/config.toml` or
