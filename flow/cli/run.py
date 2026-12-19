@@ -35,7 +35,7 @@ def run(args) -> int:
     log.set_gray(True)                  # everything on stderr is gray; the answer alone is not
     try:
         spec = inspect(args.model)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     tick("inspect")

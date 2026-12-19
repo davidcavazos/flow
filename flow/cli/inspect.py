@@ -16,8 +16,8 @@ def add(sub, name):
 def run(args) -> int:
     try:
         spec = inspect(args.model)
-    except FileNotFoundError as e:
-        print(e, file=sys.stderr)
+    except (FileNotFoundError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(spec.to_dict(), indent=2, default=str))
