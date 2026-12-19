@@ -331,9 +331,9 @@ def report(name: str, manager) -> None:
     manager.disk.set_write_callbacks(on_write, on_failure)
 
 
-# The marker the template writes at the end of every message, built so this file stays printable.
-# It is the qwen family's; an architecture whose template closes a turn differently says so with
-# CHECKPOINT_CLOSE in its own file under flow/formats/gguf/models/.
+# The marker a turn ends with, for a model whose architecture file says nothing -- every MLX
+# checkpoint, and a GGUF whose architecture has no file. An architecture that closes a turn
+# differently says so with CHECKPOINT_CLOSE in flow/formats/gguf/models/<arch>.py.
 CLOSE = chr(60) + "|im_end|" + chr(62)
 DEFAULT_CLOSE = CLOSE
 

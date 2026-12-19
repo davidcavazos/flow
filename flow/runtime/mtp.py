@@ -20,10 +20,10 @@ from flow.spec import ModelSpec
 
 KIND = "mtp"
 
-# mlx-vlm registers some MTP families under an architecture's experimental name, while the
-# production checkpoints use the wrapper name -- qwen4_moe re-exports qwen4_exp, and the splitter
-# and drafter are registered under qwen4_exp. These are the names mlx-vlm's MTP registry knows a
-# production model_type by; they are tried in order, once at load, when resolving MTP.
+# mlx-vlm registers some MTP families under an architecture's experimental name while the
+# checkpoints use the wrapper name -- qwen4_moe re-exports qwen4_exp, and the splitter and drafter
+# are registered under qwen4_exp. Tried in order, once at load, when resolving MTP. This is a fact
+# about mlx-vlm's registry, not about a file format, so both formats read it from here.
 MODEL_TYPE_ALIASES = {"qwen4_moe": ("qwen4_exp",)}
 
 
