@@ -86,6 +86,9 @@ curl http://127.0.0.1:8042/v1/chat/completions -d '{"model": "my-model",
   "messages": [{"role": "user", "content": "What is this project about?"}]}'
 ```
 
+`tools/pi-run.py MODEL "prompt"` starts the server on port 8001, sends the prompts through the pi
+agent, and stops the server — an end-to-end check of the whole path.
+
 ### Memory: the expert/context pool
 
 The expert cache and the KV cache share one pool: what the memory limit leaves after the resident

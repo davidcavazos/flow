@@ -1,41 +1,37 @@
-"""Architecture-specific fixes, one file per architecture, named by its GGUF architecture string.
+"""Architecture-specific facts, one file per architecture, named by its GGUF architecture string.
 
-An architecture with no file here is the normal case: it runs on the generic path (transformers'
-torch-free config builder, gguf-py's name map, transformers' tokenizer builder). A file exists to
-fill any of these, all optional:
+An architecture with no file here is the normal case: it runs on the generic path (flow's config
+builder, gguf-py's name map, flow's tokenizer builder). A file exists to fill any of these, all
+optional:
 
-``ARCH``
-    The GGUF's own name for the architecture, for the metadata key prefix.
-``build_config(metadata, names) -> dict``
-    A config for an architecture the libraries cannot build without torch.
-``fix_config(config) -> dict``
-    A key a builder gets wrong, or cannot state.
+``KEYS`` / ``DERIVED`` / ``DEFAULTS``
+    Config keys: a metadata suffix to read, arithmetic over the metadata, and what the file cannot
+    state at all. ``fix_config(config, metadata, names)`` corrects what neither expresses.
 ``NAME_MAP`` / ``ROOT_MAP``
-    File name -> model tree path, for the per-layer suffixes and the unnumbered tensors.
+    File name -> model tree path, for the numbered per-layer suffixes and the unnumbered tensors.
 ``PREFIX``
     A prefix the tree wants on every name (a wrapper model keeps the text model under one).
-``OPS``
-    Layout ops the loader runs on a tensor: suffix -> ``(op, *params)``.
-``REORDER``
-    Suffix -> ``(axis, head_dim, prefix_rows)``, the permutation the converter applied to this
-    architecture's projections. The tiling factor and the prefix width come from the config.
-``FUSED``
-    Tree path -> the file suffixes that fill it, in the order the module wants the rows, for the one
-    module the file writes as two tensors.
-``SPLIT`` / ``split_rows(suffix, config)``
-    The reverse: file suffix -> the suffixes stacked inside it, in stack order, and how many rows of
-    the stack each one takes. A slice lands, and takes its ops, under its own suffix.
+``OPS`` / ``REORDER`` / ``SWAP`` / ``FUSED``
+    What the loader does to a tensor's bytes on the way in: a layout op, the converter's row
+    permutation, the rope interleaving to undo, and the file tensors stacked into one module.
+``SPLIT`` / ``split_rows`` / ``split_axis`` / ``shard_table``
+    The reverse of ``FUSED``: a stacked tensor cut into its landings, and a flat table cut into the
+    row shards the tree keeps it in.
 ``MODEL_TYPE``
-    The mlx-vlm module to use when the config names a nested text config instead.
-``CHECKPOINTS``
-    False for an architecture the prefix cache cannot serve; ``flow serve`` then runs it without
-    checkpoints and says so. An architecture file that sets this says why in a comment.
+    The mlx-vlm module to build, when the config's own name is not one.
+``CHECKPOINTS`` / ``CHECKPOINT_CLOSE``
+    Whether the prefix cache can serve the architecture, and the marker its template ends a turn
+    with.
+``MTP_SPECIAL`` / ``MTP_SPLIT``
+    The nextn block's exceptions: tensors the drafter names differently, and the fused projection
+    the drafter wants split.
 
 Everything here is data or a small function; :func:`get` reads the directory.
 """
 
 import importlib
 from pathlib import Path
+
 
 _loaded: dict = {}
 

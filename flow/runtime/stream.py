@@ -377,7 +377,7 @@ def token_cycle_bytes(spec, settings: dict) -> int:
     """One token cycle of experts, in bytes: ``min(top_k, n_experts)`` experts' worth of wire bytes.
     The cache size at which a decode token's experts are all resident; below it a
     least-recently-used cache evicts precisely what it is about to read next, and the hit rate goes
-    to zero rather than down (bmoe's cliff)."""
+    to zero rather than down."""
     set_size = sizes(spec).get("expert", 0)
     n = spec.summary()["experts"] or 1
     return int(set_size / n * min(spec.top_k(), n))
