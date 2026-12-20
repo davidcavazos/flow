@@ -88,15 +88,18 @@ def verify_tokenizer(spec: ModelSpec, plugin) -> None:
 
 
 def verify_module(spec: ModelSpec) -> None:
-    """Ask mlx-vlm to name a module for this config -- its own resolution, its own answer. What the
-    architecture's module says the canonical checkpoint would have named is tried first, then the
-    model_type this config carries."""
+    """Ask mlx-vlm twice for this config: which module it would build, and whether that module's
+    config dataclass accepts what the file states. Both are its own answers. What the architecture's
+    module says the canonical checkpoint would have named is tried first, then the config's own
+    model_type."""
     if not spec.config:
         return                                  # the plugin already named the gap
+    from .runtime import tree
     failure = None
     for model_type in dict.fromkeys(t for t in [spec.model_type, spec.config.get("model_type")] if t):
         try:
             _module, resolved = get_model_and_args(config={**spec.config, "model_type": model_type})
+            tree.config_of(resolved, spec.config)
         except ERRORS as e:
             failure = f"mlx-vlm cannot build {model_type!r}: {type(e).__name__}: {e}"
             continue
