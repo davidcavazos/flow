@@ -134,10 +134,12 @@ class ModelSpec:
         return self.KV_BITS.get(int(bits) if bits is not None else 16, "float16")
 
     def kv_layers(self) -> int:
-        """The layers that keep a per-token cache. A hybrid model's linear-attention layers hold a
-        constant-size state, so they cost nothing per token."""
+        """The layers that keep a per-token cache: every layer that is not linear attention. A
+        linear-attention layer holds a constant-size state, so it costs nothing per token."""
         types = self._list("layer_types")
-        return types.count("full_attention") if types else int(self.summary()["layers"] or 0)
+        if not types:
+            return int(self.summary()["layers"] or 0)
+        return sum(t != "linear_attention" for t in types)
 
     def kv_shape(self) -> tuple:
         """(kv heads, head size) -- the shape one layer's K (or V) holds for one token."""
@@ -149,7 +151,7 @@ class ModelSpec:
         conv window, at f32 -- mlx quantizes the attention cache, not these. Config-derived and
         generic; a model without them reports 0."""
         types = self._list("layer_types")
-        n = len(types) - types.count("full_attention")
+        n = sum(t == "linear_attention" for t in types)
         if not n:
             return 0
         get = lambda key, d=0: self._cfg(key, d)
