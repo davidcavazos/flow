@@ -60,11 +60,13 @@ def inspect(path) -> ModelSpec:
     # the tree builds the tower to the file's shape, and its tensors are the tower's weights
     mmproj = vision.find(path)
     if mmproj is not None:
-        found = vision.facts(mmproj)
+        found, facts, unknown = vision.facts(mmproj)
         if found is None:
-            spec.notes.append(f"vision: {mmproj.name} is a tower flow cannot build")
-        if found is not None:
-            vision_config, spec.vision = found
+            why = (f", and {len(unknown)} tensors flow cannot place (the first is {unknown[0]})"
+                   if unknown else " and its metadata is not one flow reads")
+            spec.notes.append(f"vision: {mmproj.name} is a tower flow cannot build{why}")
+        else:
+            vision_config, spec.vision = found, facts
             if spec.config:
                 spec.config["vision_config"] = vision_config
             spec.on_disk_bytes += spec.vision["bytes"]

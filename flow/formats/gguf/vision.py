@@ -66,26 +66,47 @@ def find(path) -> Path | None:
     return ranked[0][1]
 
 
-def facts(path) -> tuple[dict, dict] | None:
-    """``(vision config, spec facts)`` from the mmproj's metadata, or None when it is not one --
-    the config the tree builds the tower from, the facts ``{"path", "names", "bytes"}`` the spec
-    carries. The position-embedding count is derived: the converter round-trips it through
-    ``image_size``. A file that will not read, or is not an mmproj, gives None -- no vision tower.
+def landing(name: str) -> str | None:
+    """The tower path one of the converter's tensor names lands on, or None when flow does not know
+    it. The one spelling of the map, so the load and the check cannot disagree."""
+    if name in _FIXED:
+        return f"vision_tower.{_FIXED[name]}"
+    if name in _PATCH:
+        return "vision_tower.patch_embed.proj.weight"     # stacked with its twin in load()
+    parts = name.split(".")
+    if name.startswith("v.blk.") and len(parts) == 5:
+        suffix = "." + ".".join(parts[3:])
+        return suffix in _BLOCK and f"vision_tower.blocks.{parts[2]}{_BLOCK[suffix]}"
+    if len(parts) == 3 and ".".join(parts[:2]) in _MERGER:
+        return f"vision_tower.{_MERGER['.'.join(parts[:2])]}.{parts[2]}"
+    return None
+
+
+def facts(path) -> tuple:
+    """``(config, facts, unknown)`` for the mmproj at ``path``. ``config`` is what the tree builds
+    the tower from and ``facts`` is ``{"path", "names", "bytes"}`` for the spec; both are None when
+    this is not a tower flow can build, and ``unknown`` names the tensors it cannot place. The
+    position-embedding count is derived: the converter round-trips it through ``image_size``.
+
+    An unplaceable tensor turns the tower away here rather than failing the load on it.
     """
     try:
         meta, tensors = header.read(path)
     except Exception:
-        return None
+        return None, None, []
     if "clip.vision.block_count" not in meta:
-        return None
+        return None, None, []
     if any(key not in meta for key in _CONFIG.values()):
-        return None                    # another family's tower, which flow does not know how to build
+        return None, None, []          # another family's tower, which flow does not know how to build
+    unknown = sorted(n for n in tensors if landing(n) is None)
+    if unknown:
+        return None, None, unknown
     config = {hf: meta[key] for hf, key in _CONFIG.items()}
     config["num_position_embeddings"] = (config["image_size"] // config["patch_size"]) ** 2
     config["deepstack_visual_indexes"] = [
         i for i, on in enumerate(meta.get("clip.vision.is_deepstack_layers", ())) if on]
     return config, {"path": str(path), "names": sorted(tensors),
-                    "bytes": sum(info[3] for info in tensors.values())}
+                    "bytes": sum(info[3] for info in tensors.values())}, []
 
 
 def load(path) -> dict:
@@ -98,14 +119,9 @@ def load(path) -> dict:
         arrays.pop(stem + ".scales", None)
     weights = {}
     for name, w in arrays.items():
-        if name.startswith("v.blk."):
-            parts = name.split(".")
-            weights[f"vision_tower.blocks.{parts[2]}{_BLOCK['.' + '.'.join(parts[3:])]}"] = w
-        elif name.startswith("mm."):
-            head, tail = name.rsplit(".", 1)
-            weights[f"vision_tower.{_MERGER[head]}.{tail}"] = w
-        elif name in _FIXED:
-            weights[f"vision_tower.{_FIXED[name]}"] = w
+        where = landing(name)
+        if where is not None:
+            weights[where] = w
         elif name not in _PATCH:
             raise ValueError(f"{path}: unexpected mmproj tensor {name}")
     # the patch embedding: the converter stores the Conv3d as its two temporal slices,
