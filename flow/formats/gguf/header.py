@@ -105,6 +105,16 @@ def bytes_of(dtype: str, shape: tuple) -> int:
     return math.prod(shape) * ELEMENT_BYTES[dtype]
 
 
+def values(ref) -> list:
+    """One tensor's values as a list -- float32 only, read at the byte range the spec states."""
+    if ref.dtype != "float32":
+        raise ValueError(f"{ref.name}: {ref.dtype} is not a float32 tensor")
+    with open(ref.file, "rb") as f:
+        f.seek(ref.offset)
+        raw = f.read(ref.nbytes)
+    return list(struct.unpack(f"<{len(raw) // 4}f", raw))
+
+
 def shards(path) -> list:
     """Every file of a split checkpoint, in order: llama.cpp writes the metadata into the first
     part only, and every part lists its own tensors."""

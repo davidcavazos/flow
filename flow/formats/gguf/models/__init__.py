@@ -6,7 +6,7 @@ optional:
 
 ``KEYS`` / ``DERIVED`` / ``DEFAULTS``
     Config keys: a metadata suffix to read, arithmetic over the metadata, and what the file cannot
-    state at all. ``fix_config(config, metadata, names)`` corrects what neither expresses.
+    state at all. ``fix_config(config, metadata, spec)`` corrects what neither expresses.
 ``NAME_MAP`` / ``ROOT_MAP``
     File name -> model tree path, for the numbered per-layer suffixes and the unnumbered tensors.
 ``PREFIX``

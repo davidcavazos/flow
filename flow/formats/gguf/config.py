@@ -31,8 +31,9 @@ SPECIAL_IDS = (("eos_token_id", "eos_token_id"), ("bos_token_id", "bos_token_id"
                ("pad_token_id", "padding_token_id"))
 
 
-def build(arch: str, metadata: dict, names: tuple) -> tuple[dict, str, list]:
-    """``(config, source, gaps)`` for the file with this metadata and these tensor names."""
+def build(arch: str, metadata: dict, spec) -> tuple[dict, str, list]:
+    """``(config, source, gaps)`` for the file this spec describes."""
+    names = tuple(spec.tensors)
     module = models.get(arch)
     config = {}
     for suffix, hf in GENERIC.items():
@@ -61,7 +62,7 @@ def build(arch: str, metadata: dict, names: tuple) -> tuple[dict, str, list]:
     for hf, suffix in SPECIAL_IDS:
         config[hf] = metadata.get(f"tokenizer.ggml.{suffix}")
     if module and hasattr(module, "fix_config"):
-        config = module.fix_config(config, metadata, names)
+        config = module.fix_config(config, metadata, spec)
     if isinstance(config.get("rope_parameters"), dict):
         config["rope_parameters"].setdefault("rope_type", "default")
     return config, f"flow's builder ({arch})", []

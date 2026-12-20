@@ -22,7 +22,7 @@ def inspect(path) -> ModelSpec:
     spec.arch = metadata.get("general.architecture", "")
     spec.metadata = metadata
 
-    spec.config, source, gaps = config.build(spec.arch, metadata, tuple(spec.tensors))
+    spec.config, source, gaps = config.build(spec.arch, metadata, spec)
     spec.gaps += gaps
     if spec.config:
         shapes = {name: ref.shape for name, ref in spec.tensors.items()}

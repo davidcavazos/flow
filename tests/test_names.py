@@ -1,6 +1,8 @@
 """The name map in both directions: two tensors joined into one landing, and one tensor cut into
 two. The corpus has no architecture that does either, so these are built from the tables."""
 
+from types import SimpleNamespace
+
 import mlx.core as mx
 import pytest
 
@@ -51,7 +53,7 @@ def test_mtp_block_is_not_a_decoder_layer():
                 "qwen4exp.rope.dimension_sections": [16, 24, 24],
                 "qwen4exp.rope.dimension_count": 64, "qwen4exp.attention.key_length": 128,
                 "qwen4exp.ple.eos_token_id": 0, "tokenizer.ggml.tokens": 151000}
-    config = gguf_config.build("qwen4exp", metadata, ())[0]
+    config = gguf_config.build("qwen4exp", metadata, SimpleNamespace(tensors={}))[0]
     assert config["num_hidden_layers"] == 40
     assert len(config["layer_types"]) == 40
     # a file with no MTP block: block_count is the whole decoder stack
@@ -76,3 +78,22 @@ def test_slices_must_cover_the_tensor():
     with pytest.raises(ValueError, match="slices take"):
         ops.unstack({"blk.0.attn_qkv_gate.weight": ("", ())},
                     {"blk.0.attn_qkv_gate.weight": mx.zeros((1024, 4), mx.uint8)}, {}, sliced)
+
+def test_the_rope_scaling_is_read_out_of_the_files_own_factors(tmp_path):
+    """llama.cpp keeps a llama3 rope scaling only as a per-band factor tensor. The factor and the
+    context it was computed at come out of that tensor; the recipe's constants are the defaults."""
+    import struct
+
+    from flow.formats.gguf.models import llama
+    from flow.spec import TensorRef
+
+    factors = [1.0] * 15 + [1.6513, 3.2923, 9.6667] + [32.0] * 14
+    path = tmp_path / "rope.bin"
+    path.write_bytes(struct.pack(f"<{len(factors)}f", *factors))
+    ref = TensorRef(name="rope_freqs.weight", file=str(path), offset=0,
+                    nbytes=4 * len(factors), shape=(len(factors),), dtype="float32")
+    config = llama.fix_config({}, {"llama.rope.freq_base": 500000.0,
+                                   "llama.rope.dimension_count": 64},
+                              SimpleNamespace(tensors={"rope_freqs.weight": ref}))
+    assert config["rope_scaling"]["factor"] == 32.0
+    assert config["rope_scaling"]["original_max_position_embeddings"] == 8192

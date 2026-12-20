@@ -70,7 +70,7 @@ DERIVED = {
 }
 
 
-def fix_config(config: dict, metadata: dict, names: tuple) -> dict:
+def fix_config(config: dict, metadata: dict, spec) -> dict:
     # the model's eos, not the tokenizer's: the n-gram layer hashes it (it is the context fill value)
     ple_eos = metadata.get(f"{ARCH}.ple.eos_token_id")
     if ple_eos:
