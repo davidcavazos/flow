@@ -19,7 +19,6 @@ from typing import Callable, Optional
 from .plan import quantized_kv
 from .settings import Settings, mlx_limit
 from .spec import ModelSpec
-from .util import cpu_seconds
 
 
 WINDOW = 8                       # tokens per window for the top decode rate
@@ -52,7 +51,6 @@ class Metrics:
     cancelled: bool = False               # the caller's cancel flag stopped the run
     finish_reason: str = ""               # mlx-vlm's last one: "stop", "length", "cancelled"
     max_context: int = 0                  # the context size this run is allowed
-    decode_cpu: float = 0.0                 # the decode phase's CPU time, for its share of the wall
     stores: dict = field(default_factory=dict)   # {kind: {hits, misses, ...}} -- the whole run
     # the stores' counters split by phase: prefill ended at the first token, decode is what
     # followed. They behave differently, and the split is what localizes a bottleneck.
@@ -65,8 +63,6 @@ class Metrics:
         from .util import human_bytes, human_count, human_seconds
         fields = [f"{self.finish_reason or 'end'} in "
                   f"{human_seconds(self.prefill_seconds + self.decode_seconds)}"]
-        if self.decode_cpu:
-            fields.append(f"cpu {100 * self.decode_cpu / max(self.decode_seconds, 1e-9):.0f}%")
         if self.peak_memory:
             fields.append(f"peak {human_bytes(self.peak_memory)}")
         if self.compiles:
@@ -374,7 +370,6 @@ class Model:
         snap, prefill_stores = {}, {}
         from .runtime import leaves
         shapes_at_start = len(leaves.SHAPES)
-        snap_cpu = cpu_seconds()          # the CPU the prefill burns, kept out of the decode's
         batch = int(plan["batch"])
         prefill_compiles = 0
         window = deque(maxlen=WINDOW)   # the fastest WINDOW-token stretch: one gap is noise
@@ -382,7 +377,7 @@ class Model:
             for chunk in stream_generate(net, tok, prompt, **args):
                 now = time.perf_counter()
                 if first is None:                 # the first token ends prefill: report it
-                    first, snap_cpu = now, cpu_seconds()
+                    first = now
                     snap = _store_counters(self.stores)
                     prefill_stores = _diff(snap, self.last_snap)
                     self.last_snap = snap
@@ -432,7 +427,6 @@ class Model:
             decode_compiles=len(leaves.SHAPES) - shapes_at_start - prefill_compiles,
             # prefill is the prompt through the first token, decode is everything after it
             decode_seconds=elapsed - prefill_s,
-            decode_cpu=cpu_seconds() - snap_cpu,
             cached_tokens=cached,
             stopped=stopped, cancelled=cancelled, finish_reason=reason,
             max_context=int(args.get("max_kv_size") or 0),
