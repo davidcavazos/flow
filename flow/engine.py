@@ -424,7 +424,7 @@ class Model:
             name=self.name or self.spec.path.stem,
             prompt_tokens=n_prompt, tokens=n,
             prefill_seconds=prefill_s,
-            batches=-(-n_prompt // batch),
+            batches=-(-max(n_prompt - cached, 0) // batch),
             top_rate=top,
             peak_memory=mx.get_peak_memory(),
             compiles=len(leaves.SHAPES) - shapes_at_start,

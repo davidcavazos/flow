@@ -59,7 +59,7 @@ class App:
                 return wire.error(404, f"unknown model {name!r}; this server serves "
                                        + ", ".join(self.m.entries))
             try:
-                model = await asyncio.get_event_loop().run_in_executor(WORKERS,
+                model = await asyncio.get_running_loop().run_in_executor(WORKERS,
                                                                        self.m.acquire, name)
             except (ValueError, FileNotFoundError) as e:
                 return wire.error(400, str(e))
@@ -243,7 +243,7 @@ class App:
     # -- the run, on the worker thread ---------------------------------------------
 
     async def run(self, model, prompt, settings, kwargs, on_token=None, name="", cancel=None):
-        return await asyncio.get_event_loop().run_in_executor(
+        return await asyncio.get_running_loop().run_in_executor(
             WORKERS, self._generate, model, prompt, settings, kwargs, on_token, name, cancel)
 
     @staticmethod
