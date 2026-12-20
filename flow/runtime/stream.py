@@ -432,9 +432,8 @@ class Pool:
             return {"batch": base, "cache": None, "rebuild": None,
                     "why": "no expert cache" if not self.set_size
                     else f"cache_for_prefill {mode}"}
-        # the cache is resized to the smallest size that still serves decode: one cycle, at least
-        # the floor. The arena is the staging buffer's size, so this is one fit's worth, not nothing.
-        target = min(self.e_max, self.plateau())
+        # the cache is resized to the smallest size that still serves decode
+        target = self._resize_target()
         kv = self.per_token * prompt_tokens
         # what the chunk can take is the pool before the base chunk's reservation: a wider chunk
         # gives its own reservation back, so counting it twice would charge the drop for memory it
@@ -450,15 +449,22 @@ class Pool:
         return {"batch": base, "cache": None, "rebuild": None,
                 "why": "the cache serves the prefill; the chunk does not pay for losing it"}
 
+    def _resize_target(self) -> int:
+        """The cache to rebuild to after a prefill dropped it: the plateau, never above the ceiling."""
+        return min(self.e_max, self.plateau())
+
+    def _warmup(self, cache: int) -> float:
+        """What dropping the cache to ``cache`` costs and then refilling: the experts it gave up, read
+        back, plus the tokens that miss while the cache warms."""
+        experts = self.spec.summary()["experts"] or 1
+        dropped = (self.e_max - cache) + WARMUP_TOKENS * self.set_size / experts
+        return dropped / READ_BANDWIDTH * DROP_MARGIN
+
     def _seconds(self, batch: int, cache: int, prompt_tokens: int = 0) -> float:
         """What one prefill costs at this chunk width and cache size, plus the resize's own cost and
         the warmup that follows when ``cache`` is below the ceiling."""
         seconds = (prompt_tokens / max(batch, 1) * self.set_size * _traffic(cache, self.set_size))
-        if cache >= self.e_max:
-            return seconds
-        warmup = ((self.e_max - cache)
-                  + WARMUP_TOKENS * self.set_size / (self.spec.summary()["experts"] or 1))
-        return seconds + warmup / READ_BANDWIDTH * DROP_MARGIN
+        return seconds if cache >= self.e_max else seconds + self._warmup(cache)
 
     def resize_at(self) -> int:
         """The prompt length at which the resize starts paying, or 0 when it never does.
@@ -472,10 +478,8 @@ class Pool:
         An estimate: the price is already an upper bound on the saving, and the real numbers move
         with the hardware. It is here to say which side of the line a prompt is on, not to be exact.
         """
-        base, target = self.batch, min(self.e_max, self.plateau())
-        warmup = ((self.e_max - target)
-                  + WARMUP_TOKENS * self.set_size / (self.spec.summary()["experts"] or 1))
-        warmup = warmup / READ_BANDWIDTH * DROP_MARGIN
+        base, target = self.batch, self._resize_target()
+        warmup = self._warmup(target)
         n = 1
         for _ in range(4):                    # the KV at N changes the room, so iterate to a fixpoint
             fits = max((self.raw_usable - target - self.per_token * n)

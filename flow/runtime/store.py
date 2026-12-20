@@ -508,15 +508,14 @@ class Store:
     # one preadv carries at most this many segments on macOS
     IOV_MAX = 1024
 
-    def _coalesce(self, jobs) -> list:
-        """``[(file, offset, [buf])]``: jobs sorted by file offset, adjacent ranges merged into one
-        run. Each buf is the arena slot the item lands in -- a preadv's segments may sit anywhere
-        in memory, so the scatter costs nothing."""
+    @staticmethod
+    def _runs(pairs) -> list:
+        """``[(file, offset, [buf])]`` -- ``pairs`` is ``[(file, offset, nbytes, buf)]`` sorted by
+        offset per file, with adjacent ranges merged into one run. A preadv's segments may sit
+        anywhere in memory, so the scatter costs nothing."""
         by_file = {}
-        for group, item, slot in jobs:
-            f, offset, nbytes = self.groups[group]["items"][item]
-            view = self.arenas[group][1]
-            by_file.setdefault(f, []).append((offset, nbytes, view[slot * nbytes:(slot + 1) * nbytes]))
+        for f, offset, nbytes, buf in pairs:
+            by_file.setdefault(f, []).append((offset, nbytes, buf))
         runs = []
         for f, lst in by_file.items():
             lst.sort(key=lambda x: x[0])
@@ -528,21 +527,40 @@ class Store:
                     bufs.append(buf)
                 else:
                     if bufs:
-                        runs.append((f, start, off, bufs))
+                        runs.append((f, start, bufs))
                     start, off, bufs = offset, offset + nbytes, [buf]
             if bufs:
-                runs.append((f, start, off, bufs))
+                runs.append((f, start, bufs))
         return runs
 
-    def _read_coalesced(self, jobs) -> None:
+    @staticmethod
+    def _units(runs) -> list:
+        """``[(file, offset, [buf])]`` with every run cut to ``IOV_MAX`` segments."""
         units = []
-        for f, start, _end, bufs in self._coalesce(jobs):
+        for f, start, bufs in runs:
             offset, i = start, 0
             while i < len(bufs):
-                chunk = bufs[i:i + self.IOV_MAX]
+                chunk = bufs[i:i + Store.IOV_MAX]
                 units.append((f, offset, chunk))
                 offset += sum(len(b) for b in chunk)
-                i += self.IOV_MAX
+                i += Store.IOV_MAX
+        return units
+
+    def _coalesce(self, jobs) -> list:
+        """The read units for ``(group, item, slot)`` jobs: each buf is the arena slot the item lands
+        in, so the file's own offsets decide the runs."""
+        pairs = []
+        for group, item, slot in jobs:
+            f, offset, nbytes = self.groups[group]["items"][item]
+            view = self.arenas[group][1]
+            pairs.append((f, offset, nbytes, view[slot * nbytes:(slot + 1) * nbytes]))
+        return self._units(self._runs(pairs))
+
+    def _read_coalesced(self, jobs) -> None:
+        self._dispatch(self._coalesce(jobs))
+
+    def _dispatch(self, units) -> None:
+        """Read the units, on the lanes when there is more than one."""
         if self.pool is None or len(units) == 1:
             for f, offset, bufs in units:
                 self._pread(f, offset, bufs)
@@ -608,7 +626,7 @@ class Store:
         self.peak_set = max(self.peak_set, len(set(experts)))
         cache, (_, arena) = self.caches.get(group), self.arenas[group]
         held = cache.hot if cache is not None else {}
-        by_file = {}
+        pairs = []
         for pos, e in enumerate(experts):
             slot = held.get(e)
             if slot is not None:                 # resident: copy it, do not read it
@@ -618,40 +636,17 @@ class Store:
                 continue
             self.miss += 1
             f, offset, _ = self.groups[group]["items"][e]
-            by_file.setdefault(f, []).append((offset, view[pos * nbytes:(pos + 1) * nbytes]))
-        units = []
-        for f, lst in by_file.items():
-            lst.sort(key=lambda x: x[0])
-            start = off = None
-            bufs = []
-            for offset, buf in lst:
-                nb = len(buf)
-                if off is not None and offset == off:
-                    off += nb
-                    bufs.append(buf)
-                else:
-                    if bufs:
-                        units.append((f, start, bufs))
-                    start, off, bufs = offset, offset + nb, [buf]
-            if bufs:
-                units.append((f, start, bufs))
-        chunks = []
-        for f, start, bufs in units:
-            o, i = start, 0
-            while i < len(bufs):
-                chunk = bufs[i:i + self.IOV_MAX]
-                chunks.append((f, o, chunk))
-                o += sum(len(b) for b in chunk)
-                i += self.IOV_MAX
-        if not chunks:
+            pairs.append((f, offset, nbytes, view[pos * nbytes:(pos + 1) * nbytes]))
+        units = self._units(self._runs(pairs))
+        if not units:
             return None
         if self.pool is None:
             t0 = time.perf_counter()
-            for f, o, bufs in chunks:
+            for f, o, bufs in units:
                 self._pread(f, o, bufs)
             self.read_seconds += time.perf_counter() - t0
             return None
-        return [self.pool.submit(self._pread, f, o, bufs) for f, o, bufs in chunks]
+        return [self.pool.submit(self._pread, f, o, bufs) for f, o, bufs in units]
 
     def staging_wait(self, futs) -> None:
         """Block until a :meth:`read_staging`'s reads land -- the stall the pipeline could not hide,
