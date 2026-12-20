@@ -39,9 +39,10 @@ def test_a_single_row_table_at_a_zero_budget_gets_a_staging_arena():
     s = spec({TABLE.name: "ngram"})
     # two q8_0 blocks is 68 bytes on the wire, and the staging arena is 8192 of them
     assert stream.minimum(s, {"min_slots": 16})["ngram"] == 8192 * 68
-    assert stream.budgets(s, {"ngram_cache_gb": 0})["ngram"] == 8192 * 68
-    assert stream.streaming(s, {"ngram_cache_gb": 0}) == {TABLE.name: "ngram"}
-    assert stream.caches(s, {"ngram_cache_gb": 0}) == {"ngram": 8192 * 68}
+    pool = stream.Pool(s, {"ngram_cache_gb": 0})
+    assert pool.budgets()["ngram"] == 8192 * 68
+    assert pool.streaming() == {TABLE.name: "ngram"}
+    assert pool.caches() == {"ngram": 8192 * 68}
 
 
 def test_the_expert_cache_is_clamped_at_both_ends():
@@ -50,24 +51,24 @@ def test_the_expert_cache_is_clamped_at_both_ends():
     base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1}
     # the pool is what the limit leaves after the resident set and the prefill chunk's activations,
     # so the ceiling is measured against it rather than against the limit
-    pool = stream.pool(s, base)
-    middle = (floor + pool) // 2                            # between the floor and the ceiling
-    ask = lambda gb: stream.expert_cache_max(s, {**base, "max_expert_cache_gb": gb})  # noqa: E731
+    pool = stream.Pool(s, base)
+    middle = (floor + pool.pool) // 2                       # between the floor and the ceiling
+    ask = lambda gb: stream.Pool(s, {**base, "max_expert_cache_gb": gb}).e_max  # noqa: E731
     assert floor < middle < size
     assert ask(0.005) == floor                              # under the floor: raised to it
     assert ask(middle / 1e9) == middle                      # between: what it says
-    assert ask(99) == pool - int(1e6)                       # over: capped at the pool less a block
+    assert ask(99) == pool.pool - int(1e6)                  # over: capped at the pool less a block
 
 
 def test_the_prefill_activations_come_out_of_the_pool():
     """The chunk's activations are reserved, not borrowed: the pool is what is left after them."""
     s = spec({EXPERTS.name: "expert"})
     base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1}
-    act = stream.prefill_act(s, base)
-    assert act > 0
-    assert stream.pool(s, base) == stream._pool_raw(s, base) - act
+    pool = stream.Pool(s, base)
+    assert pool.prefill > 0
+    assert pool.pool == pool.raw - pool.prefill
     # and the cost ledger charges them, so the fit check sees them
-    assert stream.cost(s, base)["prefill"] == act
+    assert pool.cost()["prefill"] == pool.prefill
 
 
 # the activation estimate against four checkpoints, measured as the peak difference against the
@@ -128,30 +129,27 @@ def test_the_linear_attention_state_is_the_term_that_dominates_a_hybrid():
 def test_the_expert_cache_shrinks_as_the_context_grows():
     s = spec({EXPERTS.name: "expert"})
     base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1}
-    pool = stream.pool(s, base)
+    pool = stream.Pool(s, base)
     # the staging buffers and the cache share the pool: the cache is what staging leaves
     # (pool / (read_ahead + 2)), and as the KV grows it drops whole blocks, to the floor
-    assert stream.budgets(s, base)["expert"] == max(pool // 4,
-                                                   stream.minimum(s, base)["expert"])
-    per_token = stream.per_token(s, base)
-    grown = {**base, "memory_limit_gb": 0.1}
+    assert pool.budgets()["expert"] == max(pool.pool // 4, pool.floor)
     # enough context that the KV eats most of the pool: the cache drops toward the floor
-    ctx = int((pool - stream.minimum(s, base)["expert"]) / per_token)
-    assert stream.expert_budget(s, grown, ctx) == stream.minimum(s, base)["expert"]
+    ctx = int((pool.pool - pool.floor) / stream.per_token(s, base))
+    assert pool.budget_at(ctx) == pool.floor
 
 
 def test_the_token_cycle_is_the_cache_size_decode_needs_and_the_plateau_never_falls_below_it():
     s = spec({EXPERTS.name: "expert"})
     base = {"min_slots": 16}
+    pool = stream.Pool(s, base)
     per_expert = stream.sizes(s)["expert"] / s.summary()["experts"]
     # one token cycle: top_k experts' worth of wire bytes
-    assert stream.token_cycle_bytes(s, base) == 8 * per_expert
+    assert pool.token_cycle == 8 * per_expert
     # below it the cache evicts what it is about to read, so the rebuild target is the larger of the
     # cycle and the routable floor -- and more cycles ask for more
-    assert stream.plateau(s, base) == max(8 * per_expert,
-                                          stream.minimum(s, base)["expert"])
-    assert stream.plateau(s, {**base, "expert_cache_cycles": 4}) == \
-        max(4 * 8 * per_expert, stream.minimum(s, base)["expert"])
+    assert pool.plateau() == max(8 * per_expert, pool.floor)
+    assert stream.Pool(s, {**base, "expert_cache_cycles": 4}).plateau() == \
+        max(4 * 8 * per_expert, pool.floor)
 
 
 def test_the_prefill_plan_drops_the_cache_only_when_the_wider_chunk_pays():
@@ -161,17 +159,17 @@ def test_the_prefill_plan_drops_the_cache_only_when_the_wider_chunk_pays():
     s = spec({EXPERTS.name: "expert"})
     base = {"min_slots": 16, "memory_limit_gb": 4.0, "pool_block_size_mb": 1,
             "prefill_read_ahead": 0}
-    params = stream.pool_params(s, base)
-    short = stream.plan_prefill(s, base, 64, params)
-    long = stream.plan_prefill(s, base, 200000, params)
-    assert short["cache"] is None and short["batch"] == stream.prefill_batch(s, base)
+    pool = stream.Pool(s, base)
+    short = pool.plan_prefill(64)
+    long = pool.plan_prefill(200000)
+    assert short["cache"] is None and short["batch"] == pool.batch
     assert long["cache"] is not None and long["batch"] > short["batch"]
     # the rebuild is what the pool allows at this context, and never below the plateau
-    assert long["rebuild"] >= stream.plateau(s, base)
+    assert long["rebuild"] >= pool.plateau()
     # and both modes override the arithmetic
-    assert stream.plan_prefill(s, {**base, "cache_for_prefill": "keep"}, 200000, params)["cache"] \
+    assert stream.Pool(s, {**base, "cache_for_prefill": "keep"}).plan_prefill(200000)["cache"] \
         is None
-    assert stream.plan_prefill(s, {**base, "cache_for_prefill": "drop"}, 64, params)["cache"] \
+    assert stream.Pool(s, {**base, "cache_for_prefill": "drop"}).plan_prefill(64)["cache"] \
         is not None
 
 
@@ -183,14 +181,13 @@ def test_the_cache_chunk_split_moves_the_chunk_and_never_below_the_floor():
     base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1,
             "prefill_read_ahead": 0}
     floor = stream.minimum(s, base)["expert"]
-    chunks = {share: stream.prefill_batch(s, {**base, "expert_cache_share": share})
+    chunks = {share: stream.Pool(s, {**base, "expert_cache_share": share}).batch
               for share in (0.0, 0.4, 0.8)}
     assert chunks[0.0] > chunks[0.4] > chunks[0.8]        # more cache, smaller chunk
     assert chunks[0.8] >= stream.BATCH_MIN
     # and the cache the share leaves is never below the floor
     for share in (0.0, 0.4, 0.8, 1.0):
-        settings = {**base, "expert_cache_share": share}
-        assert stream.expert_cache_max(s, settings) >= floor
+        assert stream.Pool(s, {**base, "expert_cache_share": share}).e_max >= floor
 
 
 def test_a_resize_is_worth_it_only_when_the_prompt_is_long():
@@ -200,9 +197,9 @@ def test_a_resize_is_worth_it_only_when_the_prompt_is_long():
     s = spec({EXPERTS.name: "expert"})
     base = {"min_slots": 16, "memory_limit_gb": 4.0, "pool_block_size_mb": 1,
             "prefill_read_ahead": 0}
-    params = stream.pool_params(s, base)
-    short = stream.plan_prefill(s, base, 200, params)
-    long = stream.plan_prefill(s, base, 200000, params)
+    pool = stream.Pool(s, base)
+    short = pool.plan_prefill(200)
+    long = pool.plan_prefill(200000)
     assert short["cache"] is None, short["why"]
     assert long["cache"] is not None, long["why"]
     assert long["batch"] > short["batch"]
@@ -210,9 +207,10 @@ def test_a_resize_is_worth_it_only_when_the_prompt_is_long():
 
 def test_an_unknown_cache_for_prefill_is_a_typo_and_says_so():
     s = spec({EXPERTS.name: "expert"})
-    params = stream.pool_params(s, {"min_slots": 16, "memory_limit_gb": 0.1})
+    pool = stream.Pool(s, {"min_slots": 16, "memory_limit_gb": 0.1,
+                           "cache_for_prefill": "maybe"})
     try:
-        stream.plan_prefill(s, {"cache_for_prefill": "maybe"}, 1000, params)
+        pool.plan_prefill(1000)
         raise AssertionError("accepted a mode it cannot price")
     except ValueError as e:
         assert "auto, keep or drop" in str(e)
@@ -223,8 +221,9 @@ def test_a_kind_whose_budget_covers_the_set_is_resident_and_costs_nothing():
     settings = {"min_slots": 16, "memory_limit_gb": 10, "ngram_cache_gb": 0.001}
     # max_expert_cache_gb unset and the pool is large, so the expert budget covers the set: the
     # experts are resident and charged nothing; the n-gram kind streams and is charged what it asked
-    assert stream.streaming(s, settings) == {TABLE.name: "ngram"}
-    assert stream.caches(s, settings) == {"ngram": int(0.001e9)}
+    pool = stream.Pool(s, settings)
+    assert pool.streaming() == {TABLE.name: "ngram"}
+    assert pool.caches() == {"ngram": int(0.001e9)}
 
 
 def test_a_fused_gate_up_stack_groups_without_a_projection():

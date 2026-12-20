@@ -141,7 +141,7 @@ def load(spec: ModelSpec, settings: dict, arrays=None, codecs=None):
         return None
     if want == "auto":
         from . import stream
-        if not stream.experts_resident(spec, settings):
+        if not stream.Pool(spec, settings).experts_resident:
             return None                        # an expert cache streams; MTP over it is slow
     from flow.formats import PLUGINS
 

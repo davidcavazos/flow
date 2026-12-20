@@ -55,63 +55,54 @@ class ModelPlan:
         The settings-agnostic half is ``str(spec)``."""
         spec, settings = self.spec, self.settings
         values = settings.to_dict()
+        pool = stream.Pool(spec, values)
         dtype = spec.kv_dtype(settings.kv_bits)
-        per_token = spec.kv_bytes_per_token(dtype, dtype)
-        params = stream.pool_params(spec, values)
-        set_size = stream.sizes(spec).get("expert", 0)
-        cache_max = stream.expert_cache_max(spec, values)
-        cache_min = stream.expert_budget(spec, values, self.max_context)
-        batch = stream.prefill_batch(spec, values)
-        plateau = stream.plateau(spec, values)
-        resize_at = stream.resize_at(spec, values, params)
         policy = str(values.get("cache_for_prefill", Settings().cache_for_prefill))
-        marks = max(1, int(values.get("checkpoints", Settings().checkpoints) or 0))
-        per_expert = set_size / (spec.summary()["experts"] or 1)
-        resident_experts = sum(spec.tensors[n].nbytes
-                               for n, k in spec.resident_kinds.items() if k == "expert")
-        # what rides beside the main weights, counted only when the settings load it
-        side = []
-        for name, size in (("vision", spec.vision.get("bytes", 0)
-                            if stream.vision_loaded(spec, values) else 0),
-                           ("mtp", spec.mtp.get("bytes", 0)
-                            if stream.mtp_loaded(spec, values) else 0),
-                           ("ngram", stream.ngram_budget(spec, values))):
-            side.append(f"{human_bytes(size)} {name}" if size else f"{name} off")
+        resize_at, marks = pool.resize_at(), max(
+            1, int(values.get("checkpoints", Settings().checkpoints) or 0))
+        # the main weights, then what rides beside them: the report is the base plus the riders
         resident = max(spec.resident_bytes - spec.vision.get("bytes", 0)
                        - spec.mtp.get("bytes", 0), 0)
-        pool, block = params["pool"], params["block"]
+        side = []
+        for name, size in (("vision", spec.vision.get("bytes", 0) if pool.vision_on else 0),
+                           ("mtp", spec.mtp.get("bytes", 0) if pool.mtp_on else 0),
+                           ("ngram", pool.ngram)):
+            side.append(f"{human_bytes(size)} {name}" if size else f"{name} off")
         rows = [log.line("plan", f"max_context {human_count(self.max_context)} "
-                                 f"({self.max_context}), {human_bytes(per_token)}/tok "
+                                 f"({self.max_context}), {human_bytes(pool.per_token)}/tok "
                                  f"[{dtype}/{dtype}]"),
                 _row(f"{human_bytes(resident)} resident, " + ", ".join(side))]
-        rows.append(_row(f"{human_bytes(pool)} experts/context pool, {human_bytes(block)} blocks "
-                         f"({human_count(block // per_token)} tokens)") if pool is not None
-                      else _row("no pool -- no memory limit"))
-        if set_size:
-            rows.append(_row(f"experts {human_bytes(cache_max)} ({int(cache_max // per_expert)}) "
-                             f"to {human_bytes(cache_min)} ({int(cache_min // per_expert)}) "
-                             f"as context grows"))
-        elif resident_experts:
+        # the room the expert cache and the KV actually share: the pool less the staging buffers
+        rows.append(_row(f"{human_bytes(pool.usable)} experts/context pool, "
+                         f"{human_bytes(pool.block)} blocks "
+                         f"({human_count(pool.block // pool.per_token)} tokens)")
+                      if pool.usable is not None else _row("no pool -- no memory limit"))
+        if pool.set_size:
+            per_expert = pool.set_size / (spec.summary()["experts"] or 1)
+            low = pool.budget_at(self.max_context)
+            rows.append(_row(f"experts {human_bytes(pool.e_max)} ({int(pool.e_max // per_expert)}) "
+                             f"to {human_bytes(low)} ({int(low // per_expert)}) as context grows"))
+        else:
             # the plan found experts and the codec gate kept them: they ride with the weights, which
             # is not the same as a dense model having none
+            resident_experts = sum(spec.tensors[n].nbytes
+                                   for n, k in spec.resident_kinds.items() if k == "expert")
             rows.append(_row(f"{human_bytes(resident_experts)} experts resident -- the checkpoint "
-                             f"is not quantized, and the store serves codec bytes only"))
-        else:
-            rows.append(_row("no experts -- dense model"))
-        checkpoint = stream.checkpoint_bytes(spec, values)
-        rows.append(_row(f"checkpoints {human_bytes(checkpoint)} ({marks}), "
-                         f"{human_bytes(checkpoint // marks)}/checkpoint"))
-        split = (f"share {values.get('expert_cache_share')} -> {human_bytes(cache_max)} cache, "
-                 if set_size else "")
-        rows.append(_row(f"cache/chunk: {split}{batch}-token chunk "
-                         f"({human_bytes(stream.prefill_act(spec, values))} of activations, "
+                             f"is not quantized, and the store serves codec bytes only")
+                        if resident_experts else _row("no experts -- dense model"))
+        rows.append(_row(f"checkpoints {human_bytes(pool.checkpoints)} ({marks}), "
+                         f"{human_bytes(pool.checkpoints // marks)}/checkpoint"))
+        split = (f"share {values.get('expert_cache_share')} -> {human_bytes(pool.e_max)} cache, "
+                 if pool.set_size else "")
+        rows.append(_row(f"cache/chunk: {split}{pool.batch}-token chunk "
+                         f"({human_bytes(pool.prefill)} of activations, "
                          f"{human_bytes(stream.act_per_token(spec))}/token)"))
         rows.append(_row(f"long-prompt resize: {policy}"
-                         + _resize_tail(policy, resize_at, plateau)))
+                         + _resize_tail(policy, resize_at, pool.plateau())))
         rows.append(_row(f"prefill_read_ahead "
                          f"{int(values.get('prefill_read_ahead', Settings().prefill_read_ahead))}, "
-                         f"{human_bytes(stream.staging_bytes(spec, values))} of staging buffers"))
-        rows.append(log.line("args", _knobs(values, batch)))
+                         f"{human_bytes(pool.staging)} of staging buffers"))
+        rows.append(log.line("args", _knobs(values, pool.batch)))
         if self.reason:
             rows.append(self.reason)
         return "\n".join(rows)
@@ -145,13 +136,12 @@ def build(spec: ModelSpec, settings: Optional[Settings] = None) -> ModelPlan:
         return ModelPlan(spec=spec, settings=settings, fits=False,
                          cost={"weights": 0, "arenas": 0, "kv": 0, "total": 0},
                          reason="not supported: " + "; ".join(spec.gaps or ["no reason given"]))
-    mx = stream.max_context(spec, values)
-    ctx = stream.context_size(spec, values)
+    pool = stream.Pool(spec, values)
+    mx, ctx = pool.max_context(), pool.context_size()
     if settings.context_size and settings.context_size > mx:
         log.warning(f"context_size {settings.context_size} exceeds max_context {mx}, "
                     f"clamped to {ctx}")
-    cost = stream.cost(spec, values)
-    budgets = stream.budgets(spec, values)
+    cost, budgets = pool.cost(), pool.budgets()
     budget = settings.budget_gb()
     limit = budget * 1e9 if budget else None
     fits = limit is None or (ctx > 0 and cost["total"] <= limit)
@@ -207,10 +197,11 @@ def generate_args(spec: ModelSpec, settings: Settings) -> dict:
     """The pre-made mlx-vlm generate kwargs: what the settings ask for, with the guards the model
     itself needs. Request-level overrides merge over this at generate time."""
     values = settings.to_dict()
+    pool = stream.Pool(spec, values)
     args = {key: values[key] for key in _MXL_KNOBS if values.get(key) is not None}
     # a bit width of 16 is flow's spelling of an unquantized cache; mlx-vlm wants that as no opinion
     args = {k: (None if k.endswith("_bits") and v == 16 else v) for k, v in args.items()}
     args["max_tokens"] = int(settings.max_tokens)
-    args["max_kv_size"] = stream.context_size(spec, values)
-    args["prefill_step_size"] = stream.prefill_batch(spec, values)
+    args["max_kv_size"] = pool.context_size()
+    args["prefill_step_size"] = pool.batch
     return quantized_kv(spec, args)

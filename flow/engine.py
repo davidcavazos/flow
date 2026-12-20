@@ -231,20 +231,20 @@ class Model:
     drafter: object = None               # the MTP drafter, when the plan resolved to one
     drafter_kind: str = "mtp"
     drafter_keep: object = None          # what the drafter's weights look at
-    pool_params: object = None           # the expert/context pool's fixed numbers, computed lazily
+    pool: object = None                  # the run's memory arithmetic, computed lazily
     rebuild_cache: object = None         # the expert cache to give back after this turn's prefill
 
-    def _params(self) -> dict:
-        """The pool's fixed numbers, computed once per model."""
+    def _pool(self):
+        """The run's memory arithmetic, computed once per model."""
         from .runtime import stream
-        if self.pool_params is None:
-            self.pool_params = stream.pool_params(self.spec, self.settings.to_dict())
-        return self.pool_params
+        if self.pool is None:
+            self.pool = stream.Pool(self.spec, self.settings.to_dict())
+        return self.pool
 
     def _plan_turn(self, prompt_tokens: int) -> dict:
         """This turn's prefill: the chunk size, and the expert cache resized out of its way when the
-        wider chunk pays for the rebuild (:func:`flow.runtime.stream.plan_prefill`). The chunk is
-        passed to mlx-vlm as a per-call override, and the resize is the store's."""
+        wider chunk pays for the rebuild (:meth:`flow.runtime.stream.Pool.plan_prefill`). The chunk
+        is passed to mlx-vlm as a per-call override, and the resize is the store's."""
         from . import log
         from .runtime import stream
         from .util import human_bytes
@@ -252,8 +252,7 @@ class Model:
             return {"batch": int(self.args.get("prefill_step_size") or 2048),
                     "cache": None, "rebuild": None, "why": "no settings"}
         store = self.stores.get("expert")
-        plan = stream.plan_prefill(self.spec, self.settings.to_dict(), prompt_tokens,
-                                   self._params())
+        plan = self._pool().plan_prefill(prompt_tokens)
         self.args["prefill_step_size"] = plan["batch"]
         self.rebuild_cache = plan["rebuild"]
         if plan["cache"] is not None and store is not None and store.budget > plan["cache"]:
@@ -268,13 +267,12 @@ class Model:
         for, and it warms as the run goes on. Rebuilt to what the pool allows at this context, and
         never below the plateau -- below one token cycle it serves nothing."""
         from . import log
-        from .runtime import stream
         from .util import human_bytes
         target, self.rebuild_cache = self.rebuild_cache, None
         store = self.stores.get("expert")
         if target is None or store is None or store.budget >= target:
             return
-        target = max(target, stream.budget_at(self._params(), ctx))
+        target = max(target, self._pool().budget_at(ctx))
         log.warning(f"expert cache rebuilt {human_bytes(store.budget)} -> {human_bytes(target)} "
                     f"for decode")
         store.resize(target)
@@ -286,12 +284,11 @@ class Model:
         does not grow it back. The pool numbers are fixed for the run, so per token this is
         arithmetic; the resize itself is the store's."""
         from . import log
-        from .runtime import stream
         from .util import human_bytes
         store = self.stores.get("expert")
         if store is None or self.settings is None:
             return
-        target = stream.budget_at(self._params(), ctx)
+        target = self._pool().budget_at(ctx)
         if target < store.budget:
             log.info(f"expert cache {human_bytes(store.budget)} -> {human_bytes(target)}: the "
                      f"context at {ctx} tokens leaves no more room")

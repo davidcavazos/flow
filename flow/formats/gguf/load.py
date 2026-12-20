@@ -34,7 +34,7 @@ def load(spec, options: dict | None = None) -> Model:
 
     # mlx-kquant's loader once per file, skipping only the names the stores own -- a kind whose
     # budget covers its whole set stays resident and loads through the ordinary path
-    skip = stream.loader_skip(spec, options)
+    skip = stream.Pool(spec, options).loader_skip()
     arrays, codecs = {}, {}
     for path in spec.files:
         a, c, _meta, _shapes = kq.load_gguf(str(path), True, skip)
