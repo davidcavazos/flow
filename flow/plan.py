@@ -60,18 +60,17 @@ class ModelPlan:
         policy = str(values.get("cache_for_prefill", Settings().cache_for_prefill))
         resize_at, marks = pool.resize_at(), max(
             1, int(values.get("checkpoints", Settings().checkpoints) or 0))
-        # the main weights, then what rides beside them: the report is the base plus the riders
-        resident = max(spec.resident_bytes - spec.vision.get("bytes", 0)
-                       - spec.mtp.get("bytes", 0), 0)
-        side = []
-        for name, size in (("vision", spec.vision.get("bytes", 0) if pool.vision_on else 0),
-                           ("mtp", spec.mtp.get("bytes", 0) if pool.mtp_on else 0),
-                           ("ngram", pool.ngram)):
-            side.append(f"{human_bytes(size)} {name}" if size else f"{name} off")
+        # what rides beside the main weights, and what is left of them once it does
+        riders = (("vision", spec.vision.get("bytes", 0) if pool.vision_on else 0),
+                  ("mtp", spec.mtp.get("bytes", 0) if pool.mtp_on else 0),
+                  ("ngram", pool.ngram))
+        resident = max(spec.resident_bytes - sum(size for _name, size in riders), 0)
         rows = [log.line("plan", f"max_context {human_count(self.max_context)} "
                                  f"({self.max_context}), {human_bytes(pool.per_token)}/tok "
                                  f"[{dtype}/{dtype}]"),
-                _row(f"{human_bytes(resident)} resident, " + ", ".join(side))]
+                _row(f"{human_bytes(resident)} resident, " + ", ".join(
+                    f"{human_bytes(size)} {name}" if size else f"{name} off"
+                    for name, size in riders))]
         # the room the expert cache and the KV actually share: the pool less the staging buffers
         rows.append(_row(f"{human_bytes(pool.usable)} experts/context pool, "
                          f"{human_bytes(pool.block)} blocks "

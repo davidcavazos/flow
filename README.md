@@ -12,7 +12,8 @@ and n-gram embedding tables stream from SSD, with an LRU cache holding the hotte
 - Python 3.11+
 
 Supported model types are the keys of `flow/supported_models.json`. Anything else still loads, with
-a note that it is untested.
+a note that it is untested -- unless the libraries cannot build it at all, which `flow inspect`
+reports as a gap.
 
 ## Setup
 
@@ -156,50 +157,22 @@ pytest -m models -k "qwen3.5"                      # every key containing it
 pytest "tests/test_supported_models.py::test_mlx_mtp[qwen4-moe]" -m models
 ```
 
-The per-model tests are `test_mlx`, `test_gguf`, `test_mlx_mtp` and `test_gguf_mtp`: each loads
-its model once, checks logits against a pure mlx-vlm baseline and the streaming plan, and (for the
-MTP pair) that the drafter's on/off output matches.
+Each model is tested per format (`test_mlx`, `test_gguf`) and per feature (`.mtp`, `.vision`,
+`.checkpoints`): one load, then logits against a pure mlx-vlm baseline, the streaming plan, the
+drafter's on/off output, and a conversation resumed from a checkpoint written by another process.
 
 ## Layout
 
-The pipeline is five plain functions, and the tree follows it:
+The pipeline is five plain functions, and the tree follows it: inspect, plan, load, generate.
+`flow run` and `flow serve` are that same pipeline; the server adds the OpenAI wire, the
+load-on-demand policy and the LRU ledger, the CLI adds the rendering.
 
-```txt
-flow/__init__.py   the public API: inspect, Settings, ModelSpec, ModelPlan, Model, Metrics
-flow/spec.py       ModelSpec — the format-agnostic IR; pure queries, JSON, the human report
-flow/plan.py       ModelPlan — the budget clamps, the ledger, fits, the pre-made args
-flow/engine.py     Model.load / generate / chat, Metrics — the sanctioned side effects
-flow/settings.py   Settings, the resolution chain, the config file, the CLI flag table
-flow/inspect.py    the dispatch: path -> ModelSpec, then the mlx-vlm check
-flow/formats/      one package per format (gguf/, mlx/): fills a ModelSpec, nothing else
-flow/runtime/      private to the load path: stream (the budgets), store, experts, leaves, mtp,
-                   checkpoints, session, ops, tree, partition, dtypes
-flow/server/       the OpenAI endpoint — app.py (the App and its routes, the side effects) over
-                   chat/parse/tools/thinking/wire (pure transformations) + manager (load, evict)
-                   + mlx.py (the one place mlx-vlm's server surface is touched)
-flow/cli/          the commands — argparse, the progress bar, the log level
-flow/log.py        the engine's one side effect: level-gated reporting (none/error/warning/info/debug)
-flow/chat.py       messages -> prompt: the normalization every template expects
-flow/tokenizer.py  format-agnostic tokenizer interface
-flow/util.py       bytes, seconds, host memory, the log line's formatting helpers
-```
+Two rules keep it small. **Everything architecture-specific for a format lives in
+`flow/formats/<format>/models/<arch>.py`** -- one file each, all of it optional; an architecture with
+no file is the normal case and runs on the generic path. And **`flow/log.py` is the only place that
+prints**, so nothing a run reports can change what it computes.
 
-The layering rules: formats never load, and `runtime/` is private to the load path; `cli/` and
-`server/` are the only layers that print or serve, and both consume `Model` and `Metrics` and
-nothing below. In `server/`, `app.py` holds the side effects and the routes; the logic is the pure
-modules it calls, each doing one focused job.
-
-Reporting is one mechanism: `flow/log.py`. The engine, the runtime and the server report through
-its four level functions; how much is shown is `logging_level` (`~/.flow/config.toml` or
-`--logging-level`), default `info`. Printing never affects what a run computes.
-
-The rule that keeps it small: **everything architecture-specific for a format lives in
-`flow/formats/<format>/models/<arch>.py`**, one file each, filling a small protocol (a config builder,
-a fix, a name table, ops, a module name). An architecture with no file is the normal case — it runs on
-the generic path.
-
-`flow run` and `flow serve` are the same pipeline: inspect, plan, load, generate. The server adds
-the OpenAI wire, the load-on-demand policy and the LRU ledger; the CLI adds the rendering.
+Every module's docstring says what it holds; `flow/runtime/` is private to the load path.
 
 ## The public API
 
