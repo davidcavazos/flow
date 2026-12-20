@@ -225,7 +225,7 @@ class Wrapper:
             self.buf = self.buf[k + len(self.end):]
             self.state = "text"
             return out
-        if last or len(self.buf) > k:
+        if last or not self._could_grow_into_end(self.buf[k:]):
             out = self.buf[:k] + self.end
             self.buf = self.buf[k:]
             self.state = "text"
@@ -241,11 +241,16 @@ class Wrapper:
             self.buf = self.buf[k + len(self.end):]
             self.state = "text"
             return out
-        if last or len(self.buf) > k:
+        if last or not self._could_grow_into_end(self.buf[k:]):
             out = self.end
             self.state = "text"
             return out
         return ""
+
+    def _could_grow_into_end(self, rest: str) -> bool:
+        """True when ``rest`` is a prefix of the end marker -- it could still grow into it, so the
+        marker is not yet ruled out and more text must be waited for."""
+        return bool(self.end) and rest.startswith(self.end[:len(rest)])
 
     def _whitespace(self):
         k = 0
@@ -264,10 +269,13 @@ class Wrapper:
         return out
 
     def _held(self):
+        """The longest suffix of the buffer that is a prefix of a holdable -- the part that could
+        still grow into a marker and must not be emitted until it resolves."""
         best = ""
-        for length in range(1, min(len(self.buf),
-                                   max((len(p) for p in self.holdables), default=0)) + 1):
-            suffix = self.buf[-length:]
-            if any(p.startswith(suffix) for p in self.holdables):
-                best = suffix
+        for p in self.holdables:
+            for length in range(min(len(self.buf), len(p)), 0, -1):
+                if self.buf.endswith(p[:length]):
+                    if length > len(best):
+                        best = self.buf[len(self.buf) - length:]
+                    break
         return best

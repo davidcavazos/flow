@@ -46,6 +46,19 @@ def _opens(text: str, module) -> bool:
     return _match(text, _openers(module)) is not None and _match(text, _closures(module)) is None
 
 
+def _hold_prefix(text: str, markers: tuple) -> str:
+    """The longest suffix of ``text`` that is a proper prefix of any marker -- the part held back
+    until it either completes into a full marker or proves to be ordinary text."""
+    best = ""
+    for marker in markers:
+        for length in range(min(len(text), len(marker) - 1), 0, -1):
+            if text.endswith(marker[:length]):
+                if length > len(best):
+                    best = text[len(text) - length:]
+                break
+    return best
+
+
 def _cut(text: str) -> str:
     """The text up to the first markup marker -- what the model wrote before it started a call."""
     at = min((text.find(m) for m in MARKERS if text.find(m) >= 0), default=-1)
@@ -123,36 +136,56 @@ class StreamParser:
         self.visible = ToolCallStreamState(*markers)         # strips call spans from the answer
         self.think_visible = ToolCallStreamState(*markers)   # and from the reasoning
         self.held = ""                     # a call the run has not finished writing yet
+        self.pending = ""                 # a marker fragment held until it resolves
 
     def feed(self, text: str, last: bool = False) -> Optional[ChatMessage]:
         """One chunk -> the delta it produces, or None when nothing visible changed."""
         if self.rewriter is not None:
             text = self.rewriter.feed(text, last=last)
-        text = self._hold(text)
+        # the call parser sees the text before the hold drops the call span. A call whose arguments
+        # change mid-stream (a repeated parameter) raises here; the finish parse still delivers it
+        try:
+            fragments = self.calls.feed(text) if self.calls else []
+        except ValueError:
+            fragments = []
+        text = self._hold(text, last)
         piece = self.thinking.feed(text, last=last)
-        fragments = self.calls.feed(text) if self.calls else []
         message = delta(content=self.visible.feed(piece.content, last=last),
                         reasoning=self.think_visible.feed(piece.reasoning, last=last),
                         tool_calls=fragments or None)
         return message if message.model_dump(exclude_none=True, exclude={"role"}) else None
 
-    def _hold(self, text: str) -> str:
+    def _hold(self, text: str, last: bool = False) -> str:
         """The chunk's answer text, with a call the run has not finished held back.
 
         A call is not answer text: the client would see its markup, and a run cut short would leave
-        it there for good. Text from an opener is held until the call closes, then dropped -- the
-        same as :func:`parse` does with the whole answer at once.
+        it there for good. Text from an opener is held until the call's end marker arrives, then the
+        whole span is dropped -- the same as :func:`parse` does with the whole answer at once. The
+        end marker, not the inner close, ends the call: it is the last piece of protocol, and a
+        split marker must not leak into the answer.
         """
         if self.module is None:
             return text
-        buf = self.held + text
+        buf = self.pending + text
+        self.pending = ""
         if not self.held:
             if not _opens(buf, self.module):
+                if last:                      # no marker can complete now: it is all answer text
+                    return buf
+                # hold back a suffix that could still grow into a marker, so a split marker does
+                # not leak into the answer as ordinary text
+                held = _hold_prefix(buf, _openers(self.module) + _closures(self.module))
+                if held:
+                    self.pending = held
+                    return buf[:len(buf) - len(held)]
                 return buf
-            self.held = buf[_match(buf, _openers(self.module))[0]:]
-            return buf[:len(buf) - len(self.held)]
-        closed = _match(buf, _closures(self.module))
-        if closed is None:                    # the call is still being written
+            at = _match(buf, _openers(self.module))[0]
+            self.held = buf[at:]
+            return buf[:at]
+        # inside a call: the end marker ends it; until then everything is held
+        end = self.module.tool_call_end
+        closed = _match(buf, (end,) if end else _closures(self.module))
+        if closed is None:
             return ""
         self.held = ""
         return buf[closed[0] + closed[1]:]

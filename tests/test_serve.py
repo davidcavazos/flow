@@ -145,6 +145,64 @@ def test_the_stream_parser_wires_the_same_structure():
     assert finish.reason == "tool_calls" and finish.warning == ""
 
 
+def _feed(text: str, chunks: list):
+    """Run StreamParser over a chunking of ``text``; the last chunk carries ``last=True``, as the
+    engine marks the final token. Returns ``(contents, reasonings, streamed_args, finish)``."""
+    parser = parse.StreamParser(Tok(), TOOLS, "", {})
+    contents, reasonings, streamed = [], [], []
+    for i, chunk in enumerate(chunks):
+        message = parser.feed(chunk, last=(i == len(chunks) - 1))
+        if message is None:
+            continue
+        contents.append(message.content or "")
+        reasonings.append(message.reasoning_content or "")
+        streamed += message.tool_calls or []
+    args = "".join(c["function"].get("arguments", "") for c in streamed)
+    return "".join(contents), "".join(reasonings), args, parser.finish(text)
+
+
+_CHUNKINGS = {
+    "char": lambda t: list(t),                       # worst case: every token alone
+    "tri": lambda t: [t[i:i + 3] for i in range(0, len(t), 3)],   # small fixed pieces
+    "whole": lambda t: [t],
+}
+
+
+def test_a_fragmented_answer_streams_structure_not_markup():
+    # however the tokens are cut, the call streams, the reasoning and content split, and no markup
+    # leaks: a split marker held at a chunk boundary must not reach the client as answer text
+    text = ("The user wants the file read.\n" + OPEN + "\nwhat to do next\n" + CLOSE + "\n\n"
+            + CALL_OPEN + "\n" + CALL + "\n" + CALL_CLOSE + "\n")
+    for name, chunk in _CHUNKINGS.items():
+        contents, reasonings, args, finish = _feed(text, chunk(text))
+        assert contents.strip() == "The user wants the file read.", name
+        assert reasonings.strip() == "what to do next", name
+        assert args == '{"path": "README.md"}', name
+        assert [c["function"]["name"] for c in finish.all_calls] == ["read_file"], name
+        assert finish.reason == "tool_calls" and finish.warning == "", name
+
+
+def test_a_bare_call_is_wrapped_and_streamed():
+    # a call with no wrapper markers: the rewriter inserts them, and the call still streams whole
+    text = "The user wants the file read.\n" + CALL + "\n"
+    for name, chunk in _CHUNKINGS.items():
+        contents, reasonings, args, finish = _feed(text, chunk(text))
+        assert contents.strip() == "The user wants the file read.", name
+        assert args == '{"path": "README.md"}', name
+        assert finish.warning == "", name
+
+
+def test_a_repeated_parameter_does_not_break_the_stream():
+    # a model that writes the same parameter twice: the incremental parse diverges, but the stream
+    # carries on and the finish parse delivers one call
+    text = (CALL_OPEN + "\n<function=read_file>\n<parameter=path>\nA\n</parameter>"
+            + "\n<parameter=path>\nB\n</parameter>\n</function>\n" + CALL_CLOSE)
+    for name, chunk in _CHUNKINGS.items():
+        contents, reasonings, args, finish = _feed(text, chunk(text))   # must not raise
+        assert [c["function"]["name"] for c in finish.all_calls] == ["read_file"], name
+        assert contents.strip() == "", name
+
+
 def _stream(model, request):
     """One streaming request against a stub manager, as a list of SSE events."""
     import asyncio
