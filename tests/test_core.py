@@ -138,6 +138,19 @@ def test_the_spec_plan_method_is_the_module_function():
     assert s.plan(Settings()).cost == build(s).cost
 
 
+def test_the_kv_arithmetic_reads_a_nested_text_config():
+    """A checkpoint directory keeps the text config under ``text_config``; the per-token layers are
+    the full-attention ones wherever the list lives, or the cache is charged for every layer."""
+    text = {"num_hidden_layers": 4, "num_key_value_heads": 2, "head_dim": 64,
+            "layer_types": ["full_attention", "linear_attention", "linear_attention",
+                            "linear_attention"]}
+    flat = ModelSpec(path=Path("x"), config=text)
+    nested = ModelSpec(path=Path("x"), config={"text_config": text})
+    assert flat.kv_layers() == nested.kv_layers() == 1
+    assert flat.kv_bytes_per_token() == nested.kv_bytes_per_token()
+    assert flat.kv_state_bytes() == nested.kv_state_bytes()
+
+
 def test_plan_serializes_and_renders():
     p = build(spec(), Settings(memory_limit_gb=100))
     d = p.to_dict()

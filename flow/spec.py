@@ -136,7 +136,7 @@ class ModelSpec:
     def kv_layers(self) -> int:
         """The layers that keep a per-token cache. A hybrid model's linear-attention layers hold a
         constant-size state, so they cost nothing per token."""
-        types = self.config.get("layer_types") or []
+        types = self._list("layer_types")
         return types.count("full_attention") if types else int(self.summary()["layers"] or 0)
 
     def kv_shape(self) -> tuple:
