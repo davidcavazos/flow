@@ -16,7 +16,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from .plan import generate_args
+from .plan import generate_args, quantized_kv
 from .settings import Settings, mlx_limit
 from .spec import ModelSpec
 from .util import cpu_seconds
@@ -346,11 +346,7 @@ class Model:
         if seed is not None:
             import mlx.core as mx
             mx.random.seed(int(seed))
-        # mlx quantizes the KV cache in groups along the head, so a head dimension that is no
-        # multiple of the group size cannot be quantized -- the cache stays at its own width
-        if self.spec.kv_shape()[1] % int(args.get("kv_group_size") or 64):
-            for key in ("kv_bits", "kv_key_bits", "kv_value_bits", "quantized_kv_start"):
-                args.pop(key, None)
+        args = quantized_kv(self.spec, args)
         if self.drafter is not None:
             # speculative decoding: the target verifies every draft token, so the output is the
             # same one greedy decoding gives -- the drafter only buys speed

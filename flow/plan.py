@@ -192,20 +192,26 @@ def _breakdown(cost: dict) -> str:
     return " + ".join(f"{k} {human_bytes(v)}" for k, v in cost.items() if k != "total")
 
 
+# the keys that ask mlx to quantize the cache, dropped together when it cannot
+KV_QUANT_KEYS = ("kv_bits", "kv_key_bits", "kv_value_bits", "quantized_kv_start")
+
+
+def quantized_kv(spec: ModelSpec, args: dict) -> dict:
+    """``args`` without the quantization keys when mlx cannot quantize this cache: it groups along
+    the head, so a head dimension that is no multiple of the group size stays at its own width."""
+    if spec.kv_shape()[1] % int(args.get("kv_group_size") or 64):
+        return {k: v for k, v in args.items() if k not in KV_QUANT_KEYS}
+    return args
+
+
 def generate_args(spec: ModelSpec, settings: Settings) -> dict:
     """The pre-made mlx-vlm generate kwargs: what the settings ask for, with the guards the model
     itself needs. Request-level overrides merge over this at generate time."""
     values = settings.to_dict()
     args = {key: values[key] for key in _MXL_KNOBS if values.get(key) is not None}
-    # a bit width of 16 is flow's spelling of an unquantized cache; mlx-vlm wants that as no
-    # opinion at all -- the key stays, with a None value, the way the old path passed it
+    # a bit width of 16 is flow's spelling of an unquantized cache; mlx-vlm wants that as no opinion
     args = {k: (None if k.endswith("_bits") and v == 16 else v) for k, v in args.items()}
     args["max_tokens"] = int(settings.max_tokens)
     args["max_kv_size"] = stream.context_size(spec, values)
     args["prefill_step_size"] = stream.prefill_batch(spec, values)
-    # mlx quantizes the KV cache in groups along the head, so a head dimension that is no
-    # multiple of the group size cannot be quantized -- the cache stays at its own width
-    if spec.kv_shape()[1] % int(values.get("kv_group_size") or 64):
-        for key in ("kv_bits", "kv_key_bits", "kv_value_bits", "quantized_kv_start"):
-            args.pop(key, None)
-    return args
+    return quantized_kv(spec, args)
