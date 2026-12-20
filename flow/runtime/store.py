@@ -673,9 +673,6 @@ class Store:
         none -- so there is nothing to return, and mlx-vlm's per-path resolution sees that."""
         return (None, False)
 
-    def codec(self, group) -> str:
-        return self.groups[group]["codec"]
-
     def resident_bytes(self) -> int:
         """What the arenas hold -- the same arithmetic the plan uses, so the two cannot disagree."""
         return sum(slots * per for slots, per in self.plan.values())

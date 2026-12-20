@@ -83,11 +83,6 @@ class Manager:
         """What mlx holds now -- weights, arenas and the caches of everything loaded."""
         return mx.get_active_memory() + mx.get_cache_memory()
 
-    def free(self):
-        """What the limit still has room for, in bytes, counted the way the limit is counted;
-        None when there is no limit."""
-        return self.limit - self.used() if self.limit else None
-
     def acquire(self, name: str) -> Model:
         """The loaded model, loading it if needed -- and evicting for it if it fits but the room
         is taken. Raises ValueError with the breakdown when it cannot fit at all."""
