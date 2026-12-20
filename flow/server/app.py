@@ -107,13 +107,22 @@ class App:
         log.info(log.line("req", f"{name} -- {tokens} tok in"))
         return tokens
 
-    def over_context(self, model, prompt: str, tokens: int) -> Optional[str]:
-        """Why a prompt cannot be served, or None. The context the model was planned with is a hard
-        limit -- the KV grows past it only by ignoring it -- so a prompt over it is refused before
-        the run starts, not discovered halfway through."""
+    def fit_context(self, model, kwargs: dict, tokens: int) -> Optional[str]:
+        """Why a prompt cannot be served, or None -- and ``kwargs`` clamped to the room left. The
+        context the model was planned with is a hard limit, so a prompt over it is refused before the
+        run starts, and an answer that would grow the KV past it is cut down to what fits."""
         limit = int((model.args or {}).get("max_kv_size") or 0)
-        return None if not limit or tokens <= limit else (
-            f"{tokens} tokens in, over the {limit}-token context this model runs with")
+        if not limit:
+            return None
+        if tokens > limit:
+            return f"{tokens} tokens in, over the {limit}-token context this model runs with"
+        room = max(1, limit - tokens)
+        asked = int(kwargs.get("max_tokens") or room)
+        if asked > room:
+            kwargs["max_tokens"] = room
+            log.info(log.line("ctx", f"{asked} tokens asked for, cut to the {room} the "
+                                     f"context has left"))
+        return None
 
     def debug(self, request, name: str, prompt: str, kwargs: dict) -> None:
         """What actually reaches generate -- shown at debug level."""
@@ -137,7 +146,7 @@ class App:
         except ValueError as e:            # a request that cannot be served: the client's fault
             return wire.error(400, str(e))
         tokens = self.notice(request, name, prompt)
-        if (why := self.over_context(model, prompt, tokens)):
+        if (why := self.fit_context(model, kwargs, tokens)):
             return wire.error(400, why)
         self.debug(request, name, prompt, kwargs)
         choices, ran = [], []
@@ -177,7 +186,7 @@ class App:
             yield wire.error_event(str(e))
             return
         tokens = self.notice(request, name, prompt)
-        if (why := self.over_context(model, prompt, tokens)):
+        if (why := self.fit_context(model, kwargs, tokens)):
             yield wire.error_event(why)
             return
         self.debug(request, name, prompt, kwargs)
