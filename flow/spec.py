@@ -92,25 +92,31 @@ class ModelSpec:
 
     # -- pure queries -------------------------------------------------------------
 
+    def _sources(self) -> list:
+        """The config, then a multimodal wrapper's nested ``text_config``: the keys a wrapper keeps
+        there are read from either, so a key stated in one place is never missed."""
+        nested = self.config.get("text_config")
+        return [self.config, nested if isinstance(nested, dict) else {}]
+
+    def _cfg(self, key, default=None):
+        """A config number. Lists and dicts are not numbers, so they are skipped."""
+        for source in self._sources():
+            value = source.get(key)
+            if value is not None and not isinstance(value, (list, dict)):
+                return value
+        return default
+
     def _list(self, key) -> list:
-        """A config key whose value is a list, looking through a nested ``text_config``. ``_cfg``
-        skips lists, so a key like ``layer_types`` -- which a multimodal wrapper keeps in the text
-        config -- has to be read here or it reads as empty and the model looks dense."""
-        for source in (self.config, self.config.get("text_config")):
-            value = (source or {}).get(key)
+        """A config key whose value is a list, such as ``layer_types``."""
+        for source in self._sources():
+            value = source.get(key)
             if isinstance(value, list):
                 return value
         return []
 
-    def _cfg(self, key, default=None):
-        """A config key, looking through a nested ``text_config`` for the keys a multimodal wrapper
-        keeps there. List and dict values are skipped -- they are not numbers."""
-        value = self.config.get(key)
-        if value is None or isinstance(value, (list, dict)):
-            nested = self.config.get("text_config")
-            nested = nested.get(key) if isinstance(nested, dict) else None
-            value = nested if nested is not None and not isinstance(nested, (list, dict)) else None
-        return default if value is None else value
+    def has(self, key) -> bool:
+        """Whether either source states the key at all, lists included."""
+        return any(key in source for source in self._sources())
 
     def summary(self) -> dict:
         """Headline numbers from the config."""

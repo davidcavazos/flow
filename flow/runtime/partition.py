@@ -40,15 +40,6 @@ NGRAM_SHARD_RE = re.compile(
     r"^(?P<container>.+\.ngram_embedding)\.shards\.(?P<j>\d+)\.(?P<kind>weight|scales|biases)$")
 
 
-def _states(spec, key) -> bool:
-    """Whether the config states the key, top level or inside ``text_config`` -- list values
-    included, which ``ModelSpec._cfg`` skips because they are not numbers."""
-    if key in spec.config:
-        return True
-    nested = spec.config.get("text_config")
-    return isinstance(nested, dict) and key in nested
-
-
 def detect(spec) -> dict:
     """``{tensor name: kind}`` for every expert/ngram tensor the model has -- the format-agnostic
     streaming plan. Detection runs on the canonical names (``TensorRef.target``, with the GGUF
@@ -59,7 +50,7 @@ def detect(spec) -> dict:
     Codec eligibility is a separate gate (``ModelSpec.stream_eligible``): a native-dtype tensor
     is a candidate, but the store serves codec bytes, so it stays resident."""
     has_experts = (spec._cfg("num_experts") or 0) > 1
-    has_ngram = _states(spec, "ple_layer_ids")
+    has_ngram = spec.has("ple_layer_ids")
     mtp = set(spec.mtp.get("names", ()))       # the drafter owns those tensors; they stream nowhere
     kinds: dict = {}
     for name, ref in spec.tensors.items():
