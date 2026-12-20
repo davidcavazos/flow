@@ -11,7 +11,7 @@ JSON surface (``to_dict``/``from_dict``), so the three cannot drift.
 
 import sys
 import tomllib
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Optional, get_args, get_origin
 
@@ -153,11 +153,6 @@ class Settings:
         if self.memory_limit_gb is None:
             return self.memory_budget_gb
         return min(self.memory_budget_gb, self.memory_limit_gb)
-
-    def merged(self, **overrides) -> "Settings":
-        """A copy with the overrides applied -- a new object, never a mutation. ``None`` overrides
-        are skipped: a caller that did not set a knob does not erase one from a lower layer."""
-        return replace(self, **{k: v for k, v in overrides.items() if v is not None})
 
     def to_dict(self) -> dict:
         return {f.name: getattr(self, f.name) for f in fields(self)}

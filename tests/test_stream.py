@@ -32,13 +32,13 @@ def test_the_floor_is_two_calls_worth_of_slots():
     s = spec({EXPERTS.name: "expert"})
     assert s.top_k() == 8
     # 8 experts per token and the floor is two calls' worth of slots
-    assert stream.minimum(s, {})["expert"] == 16 * 2048 * 576
+    assert stream.minimum(s)["expert"] == 16 * 2048 * 576
 
 
 def test_a_single_row_table_at_a_zero_budget_gets_a_staging_arena():
     s = spec({TABLE.name: "ngram"})
     # two q8_0 blocks is 68 bytes on the wire, and the staging arena is 8192 of them
-    assert stream.minimum(s, {})["ngram"] == 8192 * 68
+    assert stream.minimum(s)["ngram"] == 8192 * 68
     pool = stream.Pool(s, {"ngram_cache_gb": 0})
     assert pool.budgets()["ngram"] == 8192 * 68
     assert pool.streaming() == {TABLE.name: "ngram"}
@@ -47,7 +47,7 @@ def test_a_single_row_table_at_a_zero_budget_gets_a_staging_arena():
 
 def test_the_expert_cache_is_clamped_at_both_ends():
     s = spec({EXPERTS.name: "expert"})
-    size, floor = stream.sizes(s)["expert"], stream.minimum(s, {})["expert"]
+    size, floor = stream.sizes(s)["expert"], stream.minimum(s)["expert"]
     base = {"memory_limit_gb": 0.1, "pool_block_size_mb": 1}
     # the pool is what the limit leaves after the resident set and the prefill chunk's activations,
     # so the ceiling is measured against it rather than against the limit
@@ -180,7 +180,7 @@ def test_the_cache_chunk_split_moves_the_chunk_and_never_below_the_floor():
     s = spec({EXPERTS.name: "expert"})
     base = {"memory_limit_gb": 0.1, "pool_block_size_mb": 1,
             "prefill_read_ahead": 0}
-    floor = stream.minimum(s, base)["expert"]
+    floor = stream.minimum(s)["expert"]
     chunks = {share: stream.Pool(s, {**base, "expert_cache_share": share}).batch
               for share in (0.0, 0.4, 0.8)}
     assert chunks[0.0] > chunks[0.4] > chunks[0.8]        # more cache, smaller chunk

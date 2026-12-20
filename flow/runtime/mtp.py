@@ -13,8 +13,6 @@ the run fits its budget (the MTP bytes count as resident, so the run guard alrea
 drafter checkpoint or a native checkpoint with MTP tensors.
 """
 
-import mlx_vlm
-
 from flow.settings import Settings
 from flow.spec import ModelSpec
 

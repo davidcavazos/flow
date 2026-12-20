@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from flow.engine import Metrics
 from flow.runtime import checkpoints
+from flow.chat import normalize
 from flow.server import chat, parse, tools, wire
 from mlx_vlm.server.responses_state import (
     ThinkingStreamState, ToolCallStreamState, finish_content_streams,
@@ -73,7 +74,7 @@ def test_an_answer_without_a_call_is_not_a_call():
 def test_pi_instructions_become_the_leading_system_message():
     messages = [{"role": "developer", "content": "x"}, {"role": "user", "content": "y"},
                 {"role": "assistant", "content": "z"}]
-    assert [m["role"] for m in chat.normalize(messages)] == ["system", "user", "assistant"]
+    assert [m["role"] for m in normalize(messages)] == ["system", "user", "assistant"]
 
 
 def test_the_template_gets_the_fields_it_wants():
@@ -83,7 +84,7 @@ def test_the_template_gets_the_fields_it_wants():
                                  "function": {"name": "bash",
                                               "arguments": '{"command": "ls"}'}}]},
                 {"role": "assistant", "content": "two files"}]
-    out = chat.normalize(messages)
+    out = normalize(messages)
     assert out[2]["tool_calls"] == []            # an assistant turn with no call still gets the field
     call = out[1]["tool_calls"][0]
     assert call["id"] == "c1" and call["function"]["arguments"] == {"command": "ls"}

@@ -7,7 +7,7 @@ from typing import Optional
 
 from transformers import PreTrainedTokenizerFast
 
-from flow.chat import normalize, render
+from flow.chat import render
 from flow.settings import Settings
 
 from . import tools

@@ -261,7 +261,6 @@ class ModelSpec:
         """The one human report, for ``flow inspect`` and ``flow run`` alike: the file's facts, the
         KV arithmetic, the cache floors, the minimum a run needs, and the support verdict."""
         from .runtime import stream
-        from .settings import Settings
         from .util import human_bytes
 
         width = 12
@@ -286,7 +285,7 @@ class ModelSpec:
             out.append(line("vision", f"{len(self.vision.get('names', []))} tensors, "
                            f"{human_bytes(self.vision.get('bytes', 0))}"))
         out += self._kv_lines(line, human_bytes)
-        out += self._cache_lines(line, human_bytes, stream, Settings())
+        out += self._cache_lines(line, human_bytes, stream)
         out += [line(*note.partition(": ")[::2]) if ": " in note else line(note, "")
                 for note in self.notes]
         out.append(line("supported", "yes" if self.supported else "NO"))
@@ -315,11 +314,11 @@ class ModelSpec:
                 for k, v in self.KV_COMBOS)))
         return out
 
-    def _cache_lines(self, line, human_bytes, stream, settings) -> list:
+    def _cache_lines(self, line, human_bytes, stream) -> list:
         """The floor each kind is clamped up to -- the least a run can ask for and still route a
         call -- the size of its streamable set, and the minimum a run needs: the resident set plus
         those floors, which for a model with neither is just the resident set."""
-        floors = stream.minimum(self, settings.to_dict())
+        floors = stream.minimum(self)
         sizes = stream.sizes(self)
         out = []
         if sizes:

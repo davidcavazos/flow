@@ -48,14 +48,6 @@ def test_resolution_chain_request_over_model_over_top_over_defaults(tmp_path):
     assert (s.context_size, s.temperature) == (300, 0.5)
 
 
-def test_merged_is_pure_and_skips_unset():
-    s = Settings()
-    t = s.merged(temperature=0.0, top_p=None)
-    assert s.temperature is None and s is not t
-    assert t.temperature == 0.0          # 0.0 is a setting, not "unset"
-    assert t.top_p is None
-
-
 def test_unknown_setting_is_a_typo_and_says_so():
     with pytest.raises(ValueError, match="unknown setting"):
         Settings.from_dict({"context_siz": 10})

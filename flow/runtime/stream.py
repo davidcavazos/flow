@@ -106,7 +106,7 @@ def sizes(spec) -> dict:
     return out
 
 
-def minimum(spec, settings: dict) -> dict:
+def minimum(spec) -> dict:
     """The floor per kind: the smallest set a call can route through, in bytes -- the store's own
     plan at a zero budget, which is one definition for a stack (a call's worth of slots), for a
     single-row table (an arena to stage the call in) and for the run guard."""
@@ -197,7 +197,7 @@ class Pool:
     def __init__(self, spec, settings: dict):
         self.spec, self.settings = spec, settings
         self.sizes = sizes(spec)
-        self.minimum = minimum(spec, settings)
+        self.minimum = minimum(spec)
         self.block = block_bytes(settings)
         self.per_token = per_token(spec, settings)
         self.set_size = self.sizes.get("expert", 0)
@@ -493,7 +493,7 @@ class Pool:
 def ngram_budget(spec, settings: dict) -> int:
     """The n-gram kind's clamped budget (floor..set), from ``ngram_cache_gb``. The n-gram cache is
     fixed -- it is not part of the expert/context pool."""
-    set_size, floor = sizes(spec).get("ngram", 0), minimum(spec, settings).get("ngram", 0)
+    set_size, floor = sizes(spec).get("ngram", 0), minimum(spec).get("ngram", 0)
     if not set_size:
         return 0
     asked = int(float(settings.get("ngram_cache_gb", 0)) * 1e9)
