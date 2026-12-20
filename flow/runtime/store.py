@@ -221,19 +221,19 @@ def groups_of(spec, names, kind: str) -> dict:
     return out
 
 
-def plan(capacity: dict, budgets: dict, min_slots: int = 16, stream_rows: int = 8192,
+def plan(capacity: dict, budgets: dict, floor: int, stream_rows: int = STREAM_ROWS,
          row_items=()) -> dict:
     """``{group: (slots, bytes per item)}`` -- what a run costs, from the file alone, one definition
-    for the plan and the store. ``capacity`` is ``{group: (items, bytes per item)}`` and
-    ``min_slots`` is the floor the caller sets (a stacked group needs it even on a zero budget, so a
-    caller passes it already raised to two calls' worth). A group of single-row items with no budget
-    stages the call instead of caching it, so it gets the staging arena rather than nothing."""
-    slots = allocate_slots(capacity, budgets, min_slots)
+    for the plan and the store. ``capacity`` is ``{group: (items, bytes per item)}`` and ``floor``
+    is the per-group minimum (:func:`floor_slots`) -- a stacked group needs it even on a zero
+    budget. A group of single-row items with no budget stages the call instead of caching it, so it
+    gets the staging arena rather than nothing."""
+    slots = allocate_slots(capacity, budgets, floor)
     return {g: (max(slots[g], stream_rows if not budgets[g] and g in row_items else 0),
                 capacity[g][1]) for g in capacity}
 
 
-def allocate_slots(capacity: dict, budgets: dict, min_slots: int = 16) -> dict:
+def allocate_slots(capacity: dict, budgets: dict, floor: int) -> dict:
     """Slots per group: split each budget across its groups, cap a group at its own item count, and
     give the bytes the caps free back to the groups that can still use them."""
     out, groups = {}, {}
@@ -246,7 +246,7 @@ def allocate_slots(capacity: dict, budgets: dict, min_slots: int = 16) -> dict:
             capped = [g for g in live if share >= capacity[g][0] * capacity[g][1]]
             if not capped:
                 for g in live:
-                    out[g] = max(min_slots, int(share // capacity[g][1]))
+                    out[g] = max(floor, int(share // capacity[g][1]))
                 break
             for g in capped:
                 left -= capacity[g][0] * capacity[g][1]
@@ -255,10 +255,10 @@ def allocate_slots(capacity: dict, budgets: dict, min_slots: int = 16) -> dict:
     return out
 
 
-def floor_slots(top_k: int, min_slots: int = 16) -> int:
+def floor_slots(top_k: int) -> int:
     """The floor per group: a call routes ``top_k`` of them, so it needs slots to land the routings
     in even on a zero budget. One definition, for the store, the plan and the guard."""
-    return max(int(min_slots), 2 * int(top_k))
+    return max(1, 2 * int(top_k))
 
 
 def build(spec, names: list, kind: str, budget: int, settings: dict) -> "Store":
@@ -266,7 +266,6 @@ def build(spec, names: list, kind: str, budget: int, settings: dict) -> "Store":
     this kind. The clamp already happened (in :mod:`flow.runtime.stream`), so what it says is what it gets."""
     groups = groups_of(spec, names, kind)
     return Store(groups, {g: budget for g in groups}, spec.top_k(),
-                 min_slots=int(settings.get("min_slots", Settings().min_slots)),
                  threads=int(settings.get("threads", Settings().threads)),
                  cache=bool(settings.get("store_cache", Settings().store_cache)),
                  readahead=bool(settings.get("store_readahead", Settings().store_readahead)),
@@ -282,9 +281,9 @@ class Store:
     groups of one kind, which :func:`allocate_slots` splits.
     """
 
-    def __init__(self, groups: dict, budgets: dict, top_k: int, min_slots: int = 16,
-                 threads: int = 8, cache: bool = True, readahead: bool = False,
-                 coalesce: bool = False, read_ahead: int = 2):
+    def __init__(self, groups: dict, budgets: dict, top_k: int, threads: int = 8,
+                 cache: bool = True, readahead: bool = False, coalesce: bool = False,
+                 read_ahead: int = 2):
         self.groups, self.budgets, self.top_k = groups, budgets, int(top_k)
         self.coalesce = bool(coalesce)
         # expert reads kept in flight during prefill (the wide-batch pipeline's depth); 0 = synchronous
@@ -295,7 +294,7 @@ class Store:
             items = spec["items"]
             files |= items.files if isinstance(items, Rows) else {t[0] for t in items.values()}
         self.fds = {f: os.open(f, os.O_RDONLY) for f in files}
-        self.min_slots = floor_slots(self.top_k, min_slots)
+        self.floor = floor_slots(self.top_k)
         self.threads = max(1, int(threads))
         self.row_items = {g for g in groups if groups[g]["row_item"]}
         self.ids_memo = None            # (array, ids): mlx-vlm hands the same array to a layer
@@ -339,7 +338,7 @@ class Store:
         fast path; a shrink allocates fresh and empty, and the cache warms as the run goes on."""
         self.budgets = budgets
         capacity = {g: (len(spec["items"]), spec["per_item"]) for g, spec in self.groups.items()}
-        self.plan = plan(capacity, budgets, self.min_slots, STREAM_ROWS, self.row_items)
+        self.plan = plan(capacity, budgets, self.floor, STREAM_ROWS, self.row_items)
         self.slots = {g: p[0] for g, p in self.plan.items()}
         # the groups that stage a call instead of caching: a single-row item and no budget
         self.stream = {g: self.slots[g] for g in self.groups

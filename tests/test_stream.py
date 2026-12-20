@@ -31,14 +31,14 @@ def test_the_floor_is_two_calls_worth_of_slots():
     # 8 experts per token and a caller minimum of 16, and the floor is the larger of the two
     s = spec({EXPERTS.name: "expert"})
     assert s.top_k() == 8
-    assert stream.minimum(s, {"min_slots": 16})["expert"] == 16 * 2048 * 576
-    assert stream.minimum(s, {"min_slots": 8})["expert"] == 16 * 2048 * 576
+    # 8 experts per token and the floor is two calls' worth of slots
+    assert stream.minimum(s, {})["expert"] == 16 * 2048 * 576
 
 
 def test_a_single_row_table_at_a_zero_budget_gets_a_staging_arena():
     s = spec({TABLE.name: "ngram"})
     # two q8_0 blocks is 68 bytes on the wire, and the staging arena is 8192 of them
-    assert stream.minimum(s, {"min_slots": 16})["ngram"] == 8192 * 68
+    assert stream.minimum(s, {})["ngram"] == 8192 * 68
     pool = stream.Pool(s, {"ngram_cache_gb": 0})
     assert pool.budgets()["ngram"] == 8192 * 68
     assert pool.streaming() == {TABLE.name: "ngram"}
@@ -47,8 +47,8 @@ def test_a_single_row_table_at_a_zero_budget_gets_a_staging_arena():
 
 def test_the_expert_cache_is_clamped_at_both_ends():
     s = spec({EXPERTS.name: "expert"})
-    size, floor = stream.sizes(s)["expert"], stream.minimum(s, {"min_slots": 16})["expert"]
-    base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1}
+    size, floor = stream.sizes(s)["expert"], stream.minimum(s, {})["expert"]
+    base = {"memory_limit_gb": 0.1, "pool_block_size_mb": 1}
     # the pool is what the limit leaves after the resident set and the prefill chunk's activations,
     # so the ceiling is measured against it rather than against the limit
     pool = stream.Pool(s, base)
@@ -63,7 +63,7 @@ def test_the_expert_cache_is_clamped_at_both_ends():
 def test_the_prefill_activations_come_out_of_the_pool():
     """The chunk's activations are reserved, not borrowed: the pool is what is left after them."""
     s = spec({EXPERTS.name: "expert"})
-    base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1}
+    base = {"memory_limit_gb": 0.1, "pool_block_size_mb": 1}
     pool = stream.Pool(s, base)
     assert pool.prefill > 0
     assert pool.pool == pool.raw - pool.prefill
@@ -128,7 +128,7 @@ def test_the_linear_attention_state_is_the_term_that_dominates_a_hybrid():
 
 def test_the_expert_cache_shrinks_as_the_context_grows():
     s = spec({EXPERTS.name: "expert"})
-    base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1}
+    base = {"memory_limit_gb": 0.1, "pool_block_size_mb": 1}
     pool = stream.Pool(s, base)
     # the staging buffers and the cache share the pool: the cache is what staging leaves
     # (pool / (read_ahead + 2)), and as the KV grows it drops whole blocks, to the floor
@@ -140,7 +140,7 @@ def test_the_expert_cache_shrinks_as_the_context_grows():
 
 def test_the_token_cycle_is_the_cache_size_decode_needs_and_the_plateau_never_falls_below_it():
     s = spec({EXPERTS.name: "expert"})
-    base = {"min_slots": 16}
+    base = {}
     pool = stream.Pool(s, base)
     per_expert = stream.sizes(s)["expert"] / s.summary()["experts"]
     # one token cycle: top_k experts' worth of wire bytes
@@ -157,7 +157,7 @@ def test_the_prefill_plan_drops_the_cache_only_when_the_wider_chunk_pays():
     hit rate -- but its memory is what a wide chunk needs. So the plan prices the wider chunk
     against the rebuild, and only a long prompt pays for it."""
     s = spec({EXPERTS.name: "expert"})
-    base = {"min_slots": 16, "memory_limit_gb": 4.0, "pool_block_size_mb": 1,
+    base = {"memory_limit_gb": 4.0, "pool_block_size_mb": 1,
             "prefill_read_ahead": 0}
     pool = stream.Pool(s, base)
     short = pool.plan_prefill(64)
@@ -178,7 +178,7 @@ def test_the_cache_chunk_split_moves_the_chunk_and_never_below_the_floor():
     measured ~3x more sensitive to it than decode, so the balanced default sits below half. The
     cache's floor is hard: a share that asks for less still gets the routable minimum."""
     s = spec({EXPERTS.name: "expert"})
-    base = {"min_slots": 16, "memory_limit_gb": 0.1, "pool_block_size_mb": 1,
+    base = {"memory_limit_gb": 0.1, "pool_block_size_mb": 1,
             "prefill_read_ahead": 0}
     floor = stream.minimum(s, base)["expert"]
     chunks = {share: stream.Pool(s, {**base, "expert_cache_share": share}).batch
@@ -195,7 +195,7 @@ def test_a_resize_is_worth_it_only_when_the_prompt_is_long():
     chunk. Minutes-long prefills pay for it, seconds-long ones do not -- the token count is known
     before the prefill starts, so this is arithmetic."""
     s = spec({EXPERTS.name: "expert"})
-    base = {"min_slots": 16, "memory_limit_gb": 4.0, "pool_block_size_mb": 1,
+    base = {"memory_limit_gb": 4.0, "pool_block_size_mb": 1,
             "prefill_read_ahead": 0}
     pool = stream.Pool(s, base)
     short = pool.plan_prefill(200)
@@ -207,7 +207,7 @@ def test_a_resize_is_worth_it_only_when_the_prompt_is_long():
 
 def test_an_unknown_cache_for_prefill_is_a_typo_and_says_so():
     s = spec({EXPERTS.name: "expert"})
-    pool = stream.Pool(s, {"min_slots": 16, "memory_limit_gb": 0.1,
+    pool = stream.Pool(s, {"memory_limit_gb": 0.1,
                            "cache_for_prefill": "maybe"})
     try:
         pool.plan_prefill(1000)
@@ -218,7 +218,7 @@ def test_an_unknown_cache_for_prefill_is_a_typo_and_says_so():
 
 def test_a_kind_whose_budget_covers_the_set_is_resident_and_costs_nothing():
     s = spec({EXPERTS.name: "expert", TABLE.name: "ngram"})
-    settings = {"min_slots": 16, "memory_limit_gb": 10, "ngram_cache_gb": 0.001}
+    settings = {"memory_limit_gb": 10, "ngram_cache_gb": 0.001}
     # max_expert_cache_gb unset and the pool is large, so the expert budget covers the set: the
     # experts are resident and charged nothing; the n-gram kind streams and is charged what it asked
     pool = stream.Pool(s, settings)

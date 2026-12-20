@@ -6,7 +6,6 @@ memory_limit_gb = 8.0
 memory_limit_headroom_mb = 1024
 pool_block_size_mb = 256.0
 ngram_cache_gb = 0.0
-min_slots = 16
 max_tokens = 65768
 prefill_read_ahead = 4
 cache_for_prefill = "auto"

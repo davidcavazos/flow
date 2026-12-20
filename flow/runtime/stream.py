@@ -115,9 +115,7 @@ def minimum(spec, settings: dict) -> dict:
         names = sorted(n for n, k in spec.stream_kinds.items() if k == kind)
         groups = store.groups_of(spec, names, kind)
         capacity = {g: (len(gspec["items"]), gspec["per_item"]) for g, gspec in groups.items()}
-        plan = store.plan(capacity, {g: 0 for g in groups},
-                          store.floor_slots(spec.top_k(),
-                                            int(settings.get("min_slots", Settings().min_slots))),
+        plan = store.plan(capacity, {g: 0 for g in groups}, store.floor_slots(spec.top_k()),
                           row_items=[g for g in groups if groups[g]["row_item"]])
         out[kind] = sum(slots * per for slots, per in plan.values())
     return out
@@ -195,8 +193,7 @@ class Pool:
         self.per_token = per_token(spec, settings)
         self.set_size = self.sizes.get("expert", 0)
         self.floor = self.minimum.get("expert", 0)
-        self.min_slots = store.floor_slots(spec.top_k(),
-                                           int(settings.get("min_slots", Settings().min_slots)))
+        self.floor_slots = store.floor_slots(spec.top_k())
         self.ngram = ngram_budget(spec, settings)
         self.checkpoints = checkpoint_bytes(spec, settings)
         self.vision_on = vision_loaded(spec, settings)
@@ -282,7 +279,7 @@ class Pool:
         names = sorted(n for n, k in self.spec.stream_kinds.items() if k == "expert")
         groups = store.groups_of(self.spec, names, "expert")
         capacity = {g: (len(s["items"]), s["per_item"]) for g, s in groups.items()}
-        slots = store.allocate_slots(capacity, {g: budget for g in groups}, self.min_slots)
+        slots = store.allocate_slots(capacity, {g: budget for g in groups}, self.floor_slots)
         # groups that share a shape, a codec and a slot count share one buffer, so it is counted once
         buffers = {(tuple(s["shape"]), s["itemsize"], s["codec"], slots[g]): slots[g] * s["per_item"]
                    for g, s in groups.items()}

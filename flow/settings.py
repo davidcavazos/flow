@@ -29,7 +29,6 @@ HELP = {
                            "budget allows (it shrinks as the context grows)",
     "pool_block_size_mb": "the expert/context pool's shrink block, in MB",
     "ngram_cache_gb": "the n-gram table's cache, in GB",
-    "min_slots": "smallest routable expert set, in slots",
     "context_size": "context size (kv cache), tokens; None = as much as the budget allows",
     "max_tokens": "tokens to generate",
     "prefill_batch_size": "tokens per prefill chunk; None = as large as the budget allows",
@@ -92,7 +91,6 @@ class Settings:
     max_expert_cache_gb: Optional[float] = None
     pool_block_size_mb: float = 256.0
     ngram_cache_gb: float = 0.0
-    min_slots: int = 16
     # generation
     context_size: Optional[int] = None
     max_tokens: int = 65768
