@@ -16,7 +16,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from .plan import generate_args, quantized_kv
+from .plan import quantized_kv
 from .settings import Settings, mlx_limit
 from .spec import ModelSpec
 from .util import cpu_seconds
@@ -457,14 +457,14 @@ class Model:
         return self.generate(prompt, on_token=on_token, cancel=cancel, **overrides)
 
 
-def load(spec: ModelSpec, settings: Optional[Settings] = None) -> Model:
+def load(spec: ModelSpec, settings: Settings, args: dict) -> Model:
     """The plan's loader: set the memory limit before anything allocates, then let the format
-    plugin fill a :class:`Model`. Raises :class:`Unsupported` when the spec says no."""
+    plugin fill a :class:`Model` with the plan's own arguments. Raises :class:`Unsupported` when
+    the spec says no."""
     import mlx.core as mx
 
     from .formats import PLUGINS
 
-    settings = settings or Settings()
     if not spec.supported:
         raise Unsupported(f"{spec.path} is not supported: "
                           + "; ".join(spec.gaps or ["no reason given"]))
@@ -478,7 +478,7 @@ def load(spec: ModelSpec, settings: Optional[Settings] = None) -> Model:
                                       values.get("memory_limit_headroom_mb")))
     model = PLUGINS[spec.format].load(spec, values)
     model.settings = settings
-    model.args = generate_args(spec, settings)
+    model.args = args
     model.name = spec.path.stem
     from .runtime import checkpoints
     model.apc = checkpoints.manager_for(values, model, spec.path.stem)

@@ -47,7 +47,7 @@ class ModelPlan:
         if not self.fits:
             raise PlanError(self)
         from . import engine
-        return engine.load(self.spec, self.settings)
+        return engine.load(self.spec, self.settings, self.args)
 
     def explain(self) -> str:
         """What a run would do under these settings: the context, the memory it costs -- the main
