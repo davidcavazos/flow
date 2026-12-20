@@ -69,7 +69,7 @@ def target_config(spec: ModelSpec, options: dict):
 
 def available(spec: ModelSpec) -> bool:
     """The file carries an MTP block and mlx-vlm knows how to draft with it."""
-    return bool(spec.mtp.get("names")) and splitter_for(spec) is not None
+    return bool(spec.mtp.names) and splitter_for(spec) is not None
 
 
 def retargets(spec: ModelSpec, options: dict) -> bool:

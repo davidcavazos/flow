@@ -51,7 +51,7 @@ def detect(spec) -> dict:
     is a candidate, but the store serves codec bytes, so it stays resident."""
     has_experts = (spec._cfg("num_experts") or 0) > 1
     has_ngram = spec.has("ple_layer_ids")
-    mtp = set(spec.mtp.get("names", ()))       # the drafter owns those tensors; they stream nowhere
+    mtp = set(spec.mtp.names)                  # the drafter owns those tensors; they stream nowhere
     kinds: dict = {}
     for name, ref in spec.tensors.items():
         if name in mtp:

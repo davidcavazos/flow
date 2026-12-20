@@ -7,7 +7,7 @@ import json
 import struct
 from pathlib import Path
 
-from flow.spec import ModelSpec, TensorRef
+from flow.spec import ModelSpec, MTP, TensorRef, Vision
 
 
 def safetensors_header(path) -> tuple[dict, int]:
@@ -46,11 +46,11 @@ def inspect(path) -> ModelSpec:
     # the vision tower's tensors, when the checkpoint carries them (a text-only one has none)
     vision_names = sorted(n for n in spec.tensors if n.startswith(("model.visual.", "visual.")))
     if vision_names:
-        spec.vision = {"names": vision_names,
-                       "bytes": sum(spec.tensors[n].nbytes for n in vision_names)}
+        spec.vision = Vision(names=tuple(vision_names),
+                             bytes=sum(spec.tensors[n].nbytes for n in vision_names))
     # The MTP block's tensors are marked here and stream nowhere -- the drafter owns them (flow.runtime.mtp)
     mtp_names = sorted(n for n in spec.tensors if n.startswith("mtp."))
     if mtp_names:
-        spec.mtp = {"names": mtp_names,
-                    "bytes": sum(spec.tensors[n].nbytes for n in mtp_names)}
+        spec.mtp = MTP(names=tuple(mtp_names),
+                       bytes=sum(spec.tensors[n].nbytes for n in mtp_names))
     return spec

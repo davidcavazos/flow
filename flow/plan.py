@@ -61,8 +61,8 @@ class ModelPlan:
         resize_at, marks = pool.resize_at(), max(
             1, int(values.get("checkpoints", Settings().checkpoints) or 0))
         # what rides beside the main weights, and what is left of them once it does
-        riders = (("vision", spec.vision.get("bytes", 0) if pool.vision_on else 0),
-                  ("mtp", spec.mtp.get("bytes", 0) if pool.mtp_on else 0),
+        riders = (("vision", spec.vision.bytes if pool.vision_on else 0),
+                  ("mtp", spec.mtp.bytes if pool.mtp_on else 0),
                   ("ngram", pool.ngram))
         resident = max(spec.resident_bytes - sum(size for _name, size in riders), 0)
         rows = [log.line("plan", f"max_context {human_count(self.max_context)} "

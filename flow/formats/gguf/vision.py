@@ -17,6 +17,8 @@ from pathlib import Path
 import mlx.core as mx
 import mlx_kquant as kq
 
+from flow.spec import Vision
+
 from . import header
 
 # the mmproj's per-block names -> the vision tower's, under ``vision_tower.blocks.{n}``
@@ -83,8 +85,8 @@ def landing(name: str) -> str | None:
 
 
 def facts(path) -> tuple:
-    """``(config, facts, unknown)`` for the mmproj at ``path``. ``config`` is what the tree builds
-    the tower from and ``facts`` is ``{"path", "names", "bytes"}`` for the spec; both are None when
+    """``(config, vision, unknown)`` for the mmproj at ``path``. ``config`` is what the tree builds
+    the tower from and ``vision`` is the spec's Vision; both are None when
     this is not a tower flow can build, and ``unknown`` names the tensors it cannot place. The
     position-embedding count is derived: the converter round-trips it through ``image_size``.
 
@@ -105,8 +107,8 @@ def facts(path) -> tuple:
     config["num_position_embeddings"] = (config["image_size"] // config["patch_size"]) ** 2
     config["deepstack_visual_indexes"] = [
         i for i, on in enumerate(meta.get("clip.vision.is_deepstack_layers", ())) if on]
-    return config, {"path": str(path), "names": sorted(tensors),
-                    "bytes": sum(info[3] for info in tensors.values())}, []
+    return config, Vision(names=tuple(sorted(tensors)),
+                          bytes=sum(info[3] for info in tensors.values()), path=str(path)), []
 
 
 def load(path) -> dict:

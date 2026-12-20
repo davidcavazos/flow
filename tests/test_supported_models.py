@@ -971,7 +971,7 @@ def _mtp_load(spec, fmt, errors):
     if spec.gaps:
         errors.append(f"inspect gaps: {'; '.join(spec.gaps)}")
         return None
-    if not spec.mtp.get("names"):
+    if not spec.mtp.names:
         return None
     if mtp.splitter_for(spec) is None:
         errors.append(f"{fmt}: mlx-vlm has no MTP splitter for {spec.model_type!r}")
@@ -1022,7 +1022,7 @@ def test_mlx_mtp(model, hf_dir, baseline, mtp_baseline):
     errors = []
     src = hf_dir(model)
     spec = flow_inspect(str(src))
-    fmt = "mlx.mtp" if spec.mtp.get("names") else "no-mtp"
+    fmt = "mlx.mtp" if spec.mtp.names else "no-mtp"
     m = _mtp_load(spec, fmt, errors)
     if m is not None:
         base = baseline(model)
@@ -1044,7 +1044,7 @@ def test_gguf_mtp(model, hf_dir, gguf, baseline, mtp_baseline):
     src = hf_dir(model)
     main, _mmproj = gguf(model)
     spec = flow_inspect(str(main))
-    fmt = "gguf.mtp" if spec.mtp.get("names") else "no-mtp"
+    fmt = "gguf.mtp" if spec.mtp.names else "no-mtp"
     m = _mtp_load(spec, fmt, errors)
     if m is not None:
         base = baseline(model)
@@ -1110,10 +1110,10 @@ def test_mlx_vision(model, hf_dir, vision_baseline):
     errors = []
     src = hf_dir(model)
     spec = flow_inspect(str(src))
-    fmt = "mlx.vision" if spec.vision.get("names") else "no-vision"
+    fmt = "mlx.vision" if spec.vision.names else "no-vision"
     if spec.gaps:
         errors.append(f"inspect gaps: {'; '.join(spec.gaps)}")
-    elif spec.vision.get("names"):
+    elif spec.vision.names:
         m = flow_load(spec)
         m.model.eval()
         verify_vision(spec, fmt, m.model, vision_baseline(model), errors)
@@ -1130,10 +1130,10 @@ def test_gguf_vision(model, hf_dir, gguf, vision_baseline):
     src = hf_dir(model)
     main, _mmproj = gguf(model)
     spec = flow_inspect(str(main))
-    fmt = "gguf.vision" if spec.vision.get("names") else "no-vision"
+    fmt = "gguf.vision" if spec.vision.names else "no-vision"
     if spec.gaps:
         errors.append(f"inspect gaps: {'; '.join(spec.gaps)}")
-    elif spec.vision.get("names"):
+    elif spec.vision.names:
         m = flow_load(spec)
         m.model.eval()
         verify_vision(spec, fmt, m.model, vision_baseline(model), errors)

@@ -44,7 +44,7 @@ def load(spec, options: dict | None = None) -> Model:
     # the name map, from the spec -- and the model's own sanitize for the last hop, so the loader and
     # the leaf swaps cannot disagree about where a tensor lands. The MTP block is left out: the
     # drafter maps it into its own tree (flow.runtime.mtp), and the main tree has no modules for it.
-    mtp_names = set(spec.mtp.get("names", ()))
+    mtp_names = set(spec.mtp.names)
     weights, per_tensor, perms = ops.weights_of(
         {ref.name: (ref.target, ref.ops) for ref in spec.tensors.values()
          if ref.name not in mtp_names}, arrays, codecs,
@@ -79,7 +79,7 @@ def load(spec, options: dict | None = None) -> Model:
     if loaded:
         drafter, drafter_kind, drafter_keep = loaded
         log.info(log.line("mtp", f"{spec.path.stem} -- {drafter_kind} drafter, "
-                                 f"{human_bytes(spec.mtp.get('bytes', 0))}"))
+                                 f"{human_bytes(spec.mtp.bytes)}"))
     # strict=False lets a checkpoint carry tensors the model has no module for, so it cannot also be
     # the thing that hides a name that matched nothing
     flat = dict(tree_flatten(model.parameters()))

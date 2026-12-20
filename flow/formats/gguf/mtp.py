@@ -27,7 +27,7 @@ def fill(drafter, spec, arrays, codecs) -> tuple:
     rows_of = getattr(module, "split_rows", lambda _suffix, _config: 0)
 
     mapping, stacked = {}, {}
-    for name in sorted(spec.mtp["names"]):
+    for name in sorted(spec.mtp.names):
         if not name.startswith(prefix):
             continue
         base = name[len(prefix):]

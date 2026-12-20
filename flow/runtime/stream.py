@@ -155,11 +155,11 @@ def vision_path(spec, settings: dict):
     if low == "off":
         return None
     if low == "auto":
-        return spec.vision.get("path")
+        return spec.vision.path or None
     if low == "on":
-        if not spec.vision.get("path"):
+        if not spec.vision.path:
             raise ValueError(f"{spec.path}: vision on, but no mmproj file beside the model")
-        return spec.vision["path"]
+        return spec.vision.path
     return mode                                  # a PATH to an mmproj file
 
 
@@ -206,15 +206,15 @@ class Pool:
         self.ngram = ngram_budget(spec, settings)
         self.checkpoints = checkpoint_bytes(spec, settings)
         self.vision_on = vision_loaded(spec, settings)
-        vision_out = 0 if self.vision_on else spec.vision.get("bytes", 0)
+        vision_out = 0 if self.vision_on else spec.vision.bytes
 
         # the MTP decision is weighed against a pool holding no drafter, so the order is here rather
         # than a recursion between the two
         self.experts_resident = self._experts_resident(
-            self._raw(spec.resident_bytes - vision_out - spec.mtp.get("bytes", 0)))
+            self._raw(spec.resident_bytes - vision_out - spec.mtp.bytes))
         self.mtp_on = mtp_loaded(spec, settings, self.experts_resident)
         self.resident = (spec.resident_bytes - vision_out
-                         - (0 if self.mtp_on else spec.mtp.get("bytes", 0)))
+                         - (0 if self.mtp_on else spec.mtp.bytes))
         self.raw = self._raw(self.resident)
         self.batch = self._prefill_batch()
         self.prefill = self.batch * act_per_token(spec)

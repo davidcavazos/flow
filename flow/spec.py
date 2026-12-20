@@ -64,6 +64,39 @@ class TensorRef:
 
 
 @dataclass
+class Vision:
+    """The vision tower beside the model: an mmproj file for a GGUF, the checkpoint's own tensors for
+    an MLX directory. ``path`` is the file to load, when there is one."""
+
+    names: tuple = ()
+    bytes: int = 0
+    path: str = ""
+
+    def to_dict(self) -> dict:
+        return {"names": list(self.names), "bytes": self.bytes, "path": self.path}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Vision":
+        return cls(names=tuple(data.get("names", ())), bytes=data.get("bytes", 0),
+                   path=data.get("path", ""))
+
+
+@dataclass
+class MTP:
+    """The file's nextn block: the tensors a speculative drafter owns. They stream nowhere."""
+
+    names: tuple = ()
+    bytes: int = 0
+
+    def to_dict(self) -> dict:
+        return {"names": list(self.names), "bytes": self.bytes}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "MTP":
+        return cls(names=tuple(data.get("names", ())), bytes=data.get("bytes", 0))
+
+
+@dataclass
 class ModelSpec:
     """The whole picture, from the file alone."""
 
@@ -85,10 +118,10 @@ class ModelSpec:
     supported: bool = False
     gaps: list = field(default_factory=list)  # what would stop `flow run` today
     notes: list = field(default_factory=list)  # anything flow patched or guessed
-    mtp: dict = field(default_factory=dict)   # {"names": [...], "bytes": N} -- the file's MTP block
+    mtp: MTP = field(default_factory=MTP)         # the file's nextn block
     checkpoints: bool = True                  # whether the prefix cache can serve this model
     checkpoint_close: str = ""                # the marker its template ends a turn with
-    vision: dict = field(default_factory=dict)  # {"names": [...], "bytes": N, "path": mmproj} -- the file's vision tower
+    vision: Vision = field(default_factory=Vision)   # the vision tower beside it
 
     # -- pure queries -------------------------------------------------------------
 
@@ -244,7 +277,7 @@ class ModelSpec:
                 "streamable_bytes": self.streamable_bytes, "streamed": list(self.streamed),
                 "stream_kinds": dict(self.stream_kinds),
                 "supported": self.supported, "gaps": list(self.gaps), "notes": list(self.notes),
-                "vision": dict(self.vision), "summary": self.summary(),
+                "vision": self.vision.to_dict(), "mtp": self.mtp.to_dict(), "summary": self.summary(),
                 "checkpoints": self.checkpoints, "checkpoint_close": self.checkpoint_close}
 
     @classmethod
@@ -254,6 +287,8 @@ class ModelSpec:
         data = dict(data)
         data["path"] = Path(data["path"])
         data["files"] = [Path(p) for p in data.get("files", [])]
+        data["vision"] = Vision.from_dict(data.get("vision") or {})
+        data["mtp"] = MTP.from_dict(data.get("mtp") or {})
         data["tensors"] = {name: TensorRef.from_dict(t)
                            for name, t in data.get("tensors", {}).items()}
         data.pop("kv", None)
@@ -287,9 +322,9 @@ class ModelSpec:
                line("on disk", f"{human_bytes(self.on_disk_bytes)} -- resident "
                                f"{human_bytes(self.resident_bytes)}, streamable "
                                f"{human_bytes(self.streamable_bytes)}")]
-        if self.vision:
-            out.append(line("vision", f"{len(self.vision.get('names', []))} tensors, "
-                           f"{human_bytes(self.vision.get('bytes', 0))}"))
+        if self.vision.names:
+            out.append(line("vision", f"{len(self.vision.names)} tensors, "
+                           f"{human_bytes(self.vision.bytes)}"))
         out += self._kv_lines(line, human_bytes)
         out += self._cache_lines(line, human_bytes, stream)
         out += [line(*note.partition(": ")[::2]) if ": " in note else line(note, "")

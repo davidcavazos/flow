@@ -5,7 +5,7 @@ this plugin only states the file's facts."""
 
 from pathlib import Path
 
-from flow.spec import ModelSpec, TensorRef
+from flow.spec import ModelSpec, MTP, TensorRef
 from . import config, header, models, names, vision
 
 
@@ -60,16 +60,16 @@ def inspect(path) -> ModelSpec:
     # the tree builds the tower to the file's shape, and its tensors are the tower's weights
     mmproj = vision.find(path)
     if mmproj is not None:
-        found, facts, unknown = vision.facts(mmproj)
-        if found is None:
+        vision_config, tower, unknown = vision.facts(mmproj)
+        if vision_config is None:
             why = (f", and {len(unknown)} tensors flow cannot place (the first is {unknown[0]})"
                    if unknown else " and its metadata is not one flow reads")
             spec.notes.append(f"vision: {mmproj.name} is a tower flow cannot build{why}")
         else:
-            vision_config, spec.vision = found, facts
+            spec.vision = tower
             if spec.config:
                 spec.config["vision_config"] = vision_config
-            spec.on_disk_bytes += spec.vision["bytes"]
+            spec.on_disk_bytes += tower.bytes
     # the MTP block is the layers after the decoder stack: an architecture that declares MTP names
     # them here, and they stream nowhere -- the drafter owns them (flow.runtime.mtp)
     if spec.config and (hasattr(module, "MTP_SPECIAL") or hasattr(module, "MTP_SPLIT")):
@@ -77,6 +77,6 @@ def inspect(path) -> ModelSpec:
         mtp_names = [name for name in spec.tensors
                      if name.startswith("blk.") and int(name.split(".")[1]) >= n]
         if mtp_names:
-            spec.mtp = {"names": sorted(mtp_names),
-                        "bytes": sum(spec.tensors[name].nbytes for name in mtp_names)}
+            spec.mtp = MTP(names=tuple(sorted(mtp_names)),
+                           bytes=sum(spec.tensors[name].nbytes for name in mtp_names))
     return spec
