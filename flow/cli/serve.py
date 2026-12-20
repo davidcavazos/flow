@@ -71,7 +71,7 @@ def resolve_models(args):
         if path is None:
             return ("no config: pass a config file or a model, or write ~/.flow/config.toml "
                     "with a [models] table"), 0, None
-    names = [target] if target else sorted(models(path))
+    names = sorted(models(path)) if path else [target]
     if not names:
         return f"{path} has no [models] table -- serve needs at least one model", 0, path
 
