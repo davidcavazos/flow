@@ -213,6 +213,37 @@ def _store_counters(stores: dict) -> dict:
 
 
 @dataclass
+class _Turn:
+    """One generation's own state: what it started at, what it counted, and what it stopped on.
+    ``generate`` fills it and turns it into a :class:`Metrics`."""
+
+    prompt: str
+    prompt_tokens: int
+    batch: int
+    shapes: int                         # the compiled kernel shapes when it started
+    start: float
+    first: float = None                 # when the first token landed: prefill ended
+    out: list = field(default_factory=list)
+    stopped: bool = False
+    cached: int = 0
+    reason: str = ""
+    top: float = 0.0
+    snap: dict = field(default_factory=dict)          # the stores when prefill ended
+    prefill_stores: dict = field(default_factory=dict)
+    prefill_compiles: int = 0
+
+    def text(self, stop: list) -> str:
+        """The answer, cut before the first stop sequence if there was one."""
+        return _cut("".join(self.out), stop)
+
+
+def _cut(text: str, stop: list) -> str:
+    """The text up to the first of ``stop``, which is not part of the answer."""
+    at = min((text.find(x) for x in stop if text.find(x) >= 0), default=-1)
+    return text[:at] if at >= 0 else text
+
+
+@dataclass
 class Model:
     """A loaded model, ready to run: the tree, its weights, the tokenizer, the stores behind the
     tensors that live on SSD, and the arguments it runs with -- the plan's, ready to merge
@@ -294,46 +325,41 @@ class Model:
                      f"context at {ctx} tokens leaves no more room")
             store.resize(target)
 
-    def generate(self, prompt: str,
-                 on_token: Optional[Callable] = None,
-                 cancel: Optional[Callable] = None,
-                 session=None,
-                 **overrides) -> tuple:
-        """``(answer, Metrics)`` -- the answer as raw text, special tokens and all.
+    # -- one generation -------------------------------------------------------------
 
-        ``on_token(text, last)`` is called per chunk, so a caller can stream the answer.
-        ``cancel()`` is asked on every token and the run stops at the next one; it goes in through
-        mlx-vlm's own stopping criteria, so the generation still ends its own way -- the
-        detokenizer finalizes and the prefix cache keeps its checkpoints, which is what lets the
-        conversation resume. During prefill the same flag is asked at the checkpoint boundary.
-        ``overrides`` are generation arguments (the request's own) and win over the plan's."""
-        from mlx_vlm.generate import stream_generate
+    def _args(self, overrides: dict, cancel, session) -> tuple:
+        """The kwargs for this run, and the tokenizer's stopping criteria to put back after it.
+
+        ``overrides`` are the request's own and win over the plan's. The seed is set here, the KV
+        guard is applied here, and the drafter's arguments are added here -- everything mlx-vlm's
+        ``stream_generate`` reads, decided before the first token."""
         from mlx_vlm.utils import StoppingCriteria
 
-        from . import log, progress
-        from .runtime import checkpoints, stream
+        from . import log
+        from .runtime import session as sessions
 
-        stop = [str(s) for s in (overrides.pop("stop", None) or [])]  # flow's own, not mlx-vlm's
+        stop = [str(x) for x in (overrides.pop("stop", None) or [])]   # flow's own, not mlx-vlm's
         args = {**self.args, **overrides}
         if self.apc is not None:
             args.setdefault("apc_manager", self.apc)
         if session is not None:
             # the conversation's own cache, reused in place: see flow.runtime.session
-            from .runtime import session as sessions
             sessions.install()
             sessions.CURRENT = session
             args["prompt_cache_state"] = session.state
         # the prefill bar is reporting: it shows at info level and above, like the rest
         args["verbose"] = log.enabled("info")
-        tok, net = self.tokenizer, self.model
         # mlx-vlm asks the processor's tokenizer for its stopping criteria, and its own path sets
         # it on the tokenizer it was handed -- so put it there, not on the wrapper in front of it
-        backend = getattr(tok, "_tokenizer", tok)
+        backend = getattr(self.tokenizer, "_tokenizer", self.tokenizer)
         backend = getattr(backend, "tokenizer", backend)   # mlx-vlm asks the tokenizer, not the processor
         if getattr(backend, "stopping_criteria", None) is None and backend.eos_token_id is not None:
             backend.stopping_criteria = StoppingCriteria([backend.eos_token_id], tokenizer=backend)
         criteria = getattr(backend, "stopping_criteria", None)
         if cancel is not None and criteria is not None:
+            # the run stops at the next token, and still ends its own way: the detokenizer
+            # finalizes and the prefix cache keeps its checkpoints, which is what lets the
+            # conversation resume
             backend.stopping_criteria = lambda token: bool(criteria(token)) or cancel()
         seed = overrides.get("seed", self.settings.seed if self.settings else None)
         if seed is not None:
@@ -353,8 +379,100 @@ class Model:
             # and chunking is what keeps a streaming model's prefill inside its budget
             lm = getattr(self.model, "language_model", self.model)
             lm.chunked_prefill_policy = lambda **kw: True
+        return args, backend, criteria, stop
 
-        ids = tok(prompt).input_ids
+    def _stream(self, turn: "_Turn", args: dict, on_token, stop: list) -> None:
+        """The generation itself, chunk by chunk. The first token ends prefill and is reported;
+        every token is timed, watched against the stop sequences and passed to ``on_token``."""
+        from mlx_vlm.generate import stream_generate
+
+        from . import progress
+        from .runtime import checkpoints, leaves
+
+        shapes_at_start = turn.shapes
+        window = deque(maxlen=WINDOW)   # the fastest WINDOW-token stretch: one gap is noise
+        try:
+            for chunk in stream_generate(self.model, self.tokenizer, turn.prompt, **args):
+                now = time.perf_counter()
+                if turn.first is None:             # the first token ends prefill: report it
+                    turn.first = now
+                    turn.snap = _store_counters(self.stores)
+                    turn.prefill_stores = _diff(turn.snap, self.last_snap)
+                    self.last_snap = turn.snap
+                    turn.prefill_compiles = len(leaves.SHAPES) - shapes_at_start
+                    report_prefill(turn.prompt_tokens,
+                                   int(getattr(chunk, "cached_tokens", 0) or 0),
+                                   now - turn.start, turn.prefill_stores, turn.batch,
+                                   turn.prefill_compiles)
+                    self._rebuild_cache(turn.prompt_tokens)
+                window.append(now)
+                if len(window) > 1:
+                    turn.top = max(turn.top, (len(window) - 1) / max(now - window[0], 1e-6))
+                    progress.run["top"] = turn.top
+                turn.out.append(chunk.text)
+                if stop and any(x in "".join(turn.out) for x in stop):
+                    break                         # a stop sequence: the answer ends before it
+                # decode grows the KV one token at a time: drop the expert cache a block as soon as
+                # the context outgrows the room it leaves
+                self._shrink_expert_cache(turn.prompt_tokens + len(turn.out))
+                turn.cached = max(turn.cached, int(getattr(chunk, "cached_tokens", 0) or 0))
+                if on_token:
+                    on_token(chunk.text, bool(getattr(chunk, "finish_reason", None)))
+                turn.reason = getattr(chunk, "finish_reason", None) or turn.reason
+        except KeyboardInterrupt:
+            turn.stopped = True       # what streamed is the answer; the metrics report it
+        except checkpoints.Cancelled:
+            turn.reason = "cancelled"  # the prefill loop stopped at the last checkpoint boundary
+
+    def _metrics(self, turn: "_Turn", args: dict, cancel) -> Metrics:
+        """What the run cost, from the turn's own counters and the stores'."""
+        from mlx.core import get_peak_memory
+
+        from .runtime import leaves, stream
+
+        final = _store_counters(self.stores)
+        self.last_snap = final
+        elapsed = time.perf_counter() - turn.start
+        prefill = (turn.first or turn.start) - turn.start
+        tokens = len(turn.out)
+        compiles = len(leaves.SHAPES) - turn.shapes
+        return Metrics(
+            name=self.name or self.spec.path.stem,
+            prompt_tokens=turn.prompt_tokens, tokens=tokens,
+            prefill_seconds=prefill,
+            batches=-(-max(turn.prompt_tokens - turn.cached, 0) // turn.batch),
+            top_rate=turn.top,
+            peak_memory=get_peak_memory(),
+            compiles=compiles,
+            prefill_compiles=turn.prefill_compiles,
+            decode_compiles=compiles - turn.prefill_compiles,
+            # prefill is the prompt through the first token, decode is everything after it
+            decode_seconds=elapsed - prefill,
+            cached_tokens=turn.cached,
+            stopped=turn.stopped,
+            cancelled=bool(cancel is not None and cancel()),
+            finish_reason=turn.reason,
+            max_context=int(args.get("max_kv_size") or 0),
+            stores={kind: stream.stats(store)
+                    for kind, store in sorted(self.stores.items())} if self.stores else {},
+            prefill_stores=turn.prefill_stores,
+            decode_stores=_diff(final, turn.snap))
+
+    def generate(self, prompt: str,
+                 on_token: Optional[Callable] = None,
+                 cancel: Optional[Callable] = None,
+                 session=None,
+                 **overrides) -> tuple:
+        """``(answer, Metrics)`` -- the answer as raw text, special tokens and all.
+
+        ``on_token(text, last)`` is called per chunk, so a caller can stream the answer.
+        ``cancel()`` is asked on every token and the run stops at the next one.
+        ``overrides`` are generation arguments (the request's own) and win over the plan's."""
+        from . import progress
+        from .runtime import leaves
+
+        args, backend, criteria, stop = self._args(overrides, cancel, session)
+        ids = self.tokenizer(prompt).input_ids
         n_prompt = len(ids) if isinstance(ids, list) or getattr(ids, "ndim", 1) < 2 else len(ids[0])
         progress.note_request(n_prompt)
         # size this turn's chunk against the pool, and move the expert cache out of its way when the
@@ -362,80 +480,16 @@ class Model:
         plan = self._plan_turn(n_prompt)
         import mlx.core as mx
         mx.reset_peak_memory()        # the peak this report quotes is this turn's
-        start, first, out, stopped = time.perf_counter(), None, [], False
-        cached, reason, top = 0, "", 0.0
-        snap, prefill_stores = {}, {}
-        from .runtime import leaves
-        shapes_at_start = len(leaves.SHAPES)
-        batch = int(plan["batch"])
-        prefill_compiles = 0
-        window = deque(maxlen=WINDOW)   # the fastest WINDOW-token stretch: one gap is noise
+        turn = _Turn(prompt, n_prompt, int(plan["batch"]), len(leaves.SHAPES),
+                     time.perf_counter())
         try:
-            for chunk in stream_generate(net, tok, prompt, **args):
-                now = time.perf_counter()
-                if first is None:                 # the first token ends prefill: report it
-                    first = now
-                    snap = _store_counters(self.stores)
-                    prefill_stores = _diff(snap, self.last_snap)
-                    self.last_snap = snap
-                    prefill_compiles = len(leaves.SHAPES) - shapes_at_start
-                    report_prefill(n_prompt, int(getattr(chunk, "cached_tokens", 0) or 0),
-                                   now - start, prefill_stores, plan["batch"],
-                                   prefill_compiles)
-                    self._rebuild_cache(n_prompt)
-                window.append(now)
-                if len(window) > 1:
-                    top = max(top, (len(window) - 1) / max(now - window[0], 1e-6))
-                    progress.run["top"] = top
-                out.append(chunk.text)
-                if stop and any(s in "".join(out) for s in stop):
-                    break                     # a stop sequence: the answer ends before it
-                # decode grows the KV one token at a time: drop the expert cache a block as soon as
-                # the context outgrows the room it leaves
-                self._shrink_expert_cache(n_prompt + len(out))
-                cached = max(cached, int(getattr(chunk, "cached_tokens", 0) or 0))
-                if on_token:
-                    on_token(chunk.text, bool(getattr(chunk, "finish_reason", None)))
-                reason = getattr(chunk, "finish_reason", None) or reason
-        except KeyboardInterrupt:
-            stopped = True            # what streamed is the answer; the metrics report it
-        except checkpoints.Cancelled:
-            reason = "cancelled"      # the prefill loop stopped at the last checkpoint boundary
+            self._stream(turn, args, on_token, stop)
         finally:
             if cancel is not None:
                 backend.stopping_criteria = criteria
-            if not out and self.rebuild_cache is not None:
+            if not turn.out and self.rebuild_cache is not None:
                 self._rebuild_cache(n_prompt)   # the run died in prefill: give the cache back
-        final_snap = _store_counters(self.stores)
-        self.last_snap = final_snap
-        elapsed = time.perf_counter() - start
-        prefill_s = (first or start) - start
-        n = len(out)
-        cancelled = bool(cancel is not None and cancel())
-        metrics = Metrics(
-            name=self.name or self.spec.path.stem,
-            prompt_tokens=n_prompt, tokens=n,
-            prefill_seconds=prefill_s,
-            batches=-(-max(n_prompt - cached, 0) // batch),
-            top_rate=top,
-            peak_memory=mx.get_peak_memory(),
-            compiles=len(leaves.SHAPES) - shapes_at_start,
-            prefill_compiles=prefill_compiles,
-            decode_compiles=len(leaves.SHAPES) - shapes_at_start - prefill_compiles,
-            # prefill is the prompt through the first token, decode is everything after it
-            decode_seconds=elapsed - prefill_s,
-            cached_tokens=cached,
-            stopped=stopped, cancelled=cancelled, finish_reason=reason,
-            max_context=int(args.get("max_kv_size") or 0),
-            stores={kind: stream.stats(store)
-                    for kind, store in sorted(self.stores.items())} if self.stores else {},
-            prefill_stores=prefill_stores,
-            decode_stores=_diff(final_snap, snap))
-        text = "".join(out)
-        if stop:
-            at = min((text.find(s) for s in stop if text.find(s) >= 0), default=-1)
-            text = text[:at] if at >= 0 else text
-        return text, metrics
+        return turn.text(stop), self._metrics(turn, args, cancel)
 
     def chat(self, messages: list,
              on_token: Optional[Callable] = None,
