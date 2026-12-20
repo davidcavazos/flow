@@ -61,10 +61,13 @@ from mlx.utils import tree_flatten
 
 import mlx_vlm
 
-from flow.engine import load as flow_load
 from flow.inspect import SUPPORTED_MODELS, inspect as flow_inspect
 from flow.runtime import mtp
 from flow.settings import Settings
+
+
+def flow_load(spec, settings=None):
+    return spec.plan(settings or Settings()).load()
 
 # tiny-random checkpoints, named by model type; the tiny-random/ org prefix is added at download
 MODELS = ["qwen3.5", "qwen3.5-moe", "qwen4-moe", "llama-3.3-dim64", "gemma-4-moe"]
