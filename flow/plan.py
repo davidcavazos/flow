@@ -51,95 +51,70 @@ class ModelPlan:
 
     def explain(self) -> str:
         """What a run would do under these settings: the context, the memory it costs -- the main
-        weights, vision, MTP, the n-gram cache, and the expert/context pool with the block it
-        shrinks by -- and the args it runs with. The settings-agnostic half is ``str(spec)``."""
+        weights, what rides beside them, and the expert/context pool -- and the args it runs with.
+        The settings-agnostic half is ``str(spec)``."""
         spec, settings = self.spec, self.settings
         values = settings.to_dict()
         dtype = spec.kv_dtype(settings.kv_bits)
         per_token = spec.kv_bytes_per_token(dtype, dtype)
-
-        # the fixed overhead, broken out: the main weights, then what rides beside them -- vision
-        # and MTP counted only when the settings load them
-        vision_all, mtp_all = spec.vision.get("bytes", 0), spec.mtp.get("bytes", 0)
-        resident = max(spec.resident_bytes - vision_all - mtp_all, 0)
-        vision = vision_all if stream.vision_loaded(spec, values) else 0
-        mtp = mtp_all if stream.mtp_loaded(spec, values) else 0
-        ngram = stream.ngram_budget(spec, values)
-
-        out = [log.line("plan", f"max_context {human_count(self.max_context)} "
-                                f"({self.max_context}), {human_bytes(per_token)}/tok "
-                                f"[{dtype}/{dtype}]"),
-               f"        {human_bytes(resident)} resident, "
-               f"{f'{human_bytes(vision)} vision' if vision else 'vision off'}, "
-               f"{f'{human_bytes(mtp)} mtp' if mtp else 'mtp off'}, "
-               f"{f'{human_bytes(ngram)} ngram' if ngram else 'no ngram'}"]
-
-        # the expert/context pool: what the expert cache and the KV share, and the block it shrinks by
-        pool, block = stream.pool(spec, values), stream.block_bytes(values)
-        if pool is None:
-            out.append("        no pool -- no memory limit")
-        else:
-            tokens = block // per_token if per_token else 0
-            out.append(f"        {human_bytes(pool)} experts/context pool, "
-                       f"{human_bytes(block)} blocks ({human_count(tokens)} tokens)")
-
-        # the expert cache: the most and the least it holds, as the context grows
+        params = stream.pool_params(spec, values)
         set_size = stream.sizes(spec).get("expert", 0)
+        cache_max = stream.expert_cache_max(spec, values)
+        cache_min = stream.expert_budget(spec, values, self.max_context)
+        batch = stream.prefill_batch(spec, values)
+        plateau = stream.plateau(spec, values)
+        resize_at = stream.resize_at(spec, values, params)
+        policy = str(values.get("cache_for_prefill", Settings().cache_for_prefill))
+        marks = max(1, int(values.get("checkpoints", Settings().checkpoints) or 0))
+        per_expert = set_size / (spec.summary()["experts"] or 1)
         resident_experts = sum(spec.tensors[n].nbytes
                                for n, k in spec.resident_kinds.items() if k == "expert")
+        # what rides beside the main weights, counted only when the settings load it
+        side = []
+        for name, size in (("vision", spec.vision.get("bytes", 0)
+                            if stream.vision_loaded(spec, values) else 0),
+                           ("mtp", spec.mtp.get("bytes", 0)
+                            if stream.mtp_loaded(spec, values) else 0),
+                           ("ngram", stream.ngram_budget(spec, values))):
+            side.append(f"{human_bytes(size)} {name}" if size else f"{name} off")
+        resident = max(spec.resident_bytes - spec.vision.get("bytes", 0)
+                       - spec.mtp.get("bytes", 0), 0)
+        pool, block = params["pool"], params["block"]
+        rows = [log.line("plan", f"max_context {human_count(self.max_context)} "
+                                 f"({self.max_context}), {human_bytes(per_token)}/tok "
+                                 f"[{dtype}/{dtype}]"),
+                _row(f"{human_bytes(resident)} resident, " + ", ".join(side))]
+        rows.append(_row(f"{human_bytes(pool)} experts/context pool, {human_bytes(block)} blocks "
+                         f"({human_count(block // per_token)} tokens)") if pool is not None
+                      else _row("no pool -- no memory limit"))
         if set_size:
-            e_max = stream.expert_cache_max(spec, values)
-            e_min = stream.expert_budget(spec, values, self.max_context)
-            per_expert = set_size / (spec.summary()["experts"] or 1)
-            out.append(f"        experts {human_bytes(e_max)} ({int(e_max // per_expert)}) to "
-                       f"{human_bytes(e_min)} ({int(e_min // per_expert)}) as context grows")
+            rows.append(_row(f"experts {human_bytes(cache_max)} ({int(cache_max // per_expert)}) "
+                             f"to {human_bytes(cache_min)} ({int(cache_min // per_expert)}) "
+                             f"as context grows"))
         elif resident_experts:
             # the plan found experts and the codec gate kept them: they ride with the weights, which
             # is not the same as a dense model having none
-            out.append(f"        {human_bytes(resident_experts)} experts resident -- the "
-                       f"checkpoint is not quantized, and the store serves codec bytes only")
+            rows.append(_row(f"{human_bytes(resident_experts)} experts resident -- the checkpoint "
+                             f"is not quantized, and the store serves codec bytes only"))
         else:
-            out.append("        no experts -- dense model")
-
-        chk = stream.checkpoint_bytes(spec, values)
-        marks = max(1, int(values.get("checkpoints", Settings().checkpoints) or 0))
-        out.append(f"        checkpoints {human_bytes(chk)} ({marks}), "
-                   f"{human_bytes(chk // marks)}/checkpoint")
-
-        # the cache and the chunk split one room, so the plan states the split and what it produces:
-        # the share asked for, the cache and chunk it resolves to, and the policy a long prompt runs
-        # under. The chunk is per turn, so the batch a turn actually used is in its own report.
-        act = stream.prefill_act(spec, values)
-        batch = stream.prefill_batch(spec, values)
-        split = (f"share {values.get('expert_cache_share')} -> {human_bytes(e_max)} cache, "
-                 if set_size else "")          # a dense model has no cache to split off
-        out.append(f"        cache/chunk: {split}{batch}-token chunk "
-                   f"({human_bytes(act)} of activations, "
-                   f"{human_bytes(stream.act_per_token(spec))}/token)")
-        plateau = stream.plateau(spec, values)
-        policy = str(values.get("cache_for_prefill", Settings().cache_for_prefill))
-        at = stream.resize_at(spec, values, stream.pool_params(spec, values))
-        out.append(f"        long-prompt resize: {policy}" + (
-            f" -- drops to {human_bytes(plateau)} for a {human_count(at)}+ token prompt, "
-            f"rebuilds after" if at and policy != "keep" else
-            (" -- never pays for the resize" if policy == "auto" else
-             f" -- forced, rebuilds to {human_bytes(plateau)}")))
-        # and the read-ahead pipeline stages a buffer per read kept in flight, out of the same pool
-        ahead = int(values.get("prefill_read_ahead", Settings().prefill_read_ahead))
-        stage = stream.staging_bytes(spec, values)
-        out.append(f"        prefill_read_ahead {ahead}, {human_bytes(stage)} of staging buffers")
-
-        # prefill_batch_size is derived when unset, so the plan shows the resolved chunk the run
-        # will use, not just what was asked for
-        resolved = {**values, "prefill_batch_size": stream.prefill_batch(spec, values)}
-        knobs = ", ".join(f"{k} {int(v) if isinstance(v, float) and v.is_integer() else v}"
-                          for k in ("temperature", "top_p", "top_k", "min_p", "seed",
-                                    "max_tokens", "prefill_batch_size", "kv_bits")
-                          if (v := resolved.get(k)) is not None)
-        out.append(log.line("args", knobs))
+            rows.append(_row("no experts -- dense model"))
+        checkpoint = stream.checkpoint_bytes(spec, values)
+        rows.append(_row(f"checkpoints {human_bytes(checkpoint)} ({marks}), "
+                         f"{human_bytes(checkpoint // marks)}/checkpoint"))
+        split = (f"share {values.get('expert_cache_share')} -> {human_bytes(cache_max)} cache, "
+                 if set_size else "")
+        rows.append(_row(f"cache/chunk: {split}{batch}-token chunk "
+                         f"({human_bytes(stream.prefill_act(spec, values))} of activations, "
+                         f"{human_bytes(stream.act_per_token(spec))}/token)"))
+        rows.append(_row(f"long-prompt resize: {policy}"
+                         + _resize_tail(policy, resize_at, plateau)))
+        rows.append(_row(f"prefill_read_ahead "
+                         f"{int(values.get('prefill_read_ahead', Settings().prefill_read_ahead))}, "
+                         f"{human_bytes(stream.staging_bytes(spec, values))} of staging buffers"))
+        rows.append(log.line("args", _knobs(values, batch)))
         if self.reason:
-            out.append(self.reason)
-        return "\n".join(out)
+            rows.append(self.reason)
+        return "\n".join(rows)
 
     def to_dict(self) -> dict:
         return {"fits": self.fits, "cost": dict(self.cost), "budgets": dict(self.budgets),
@@ -190,6 +165,30 @@ def build(spec: ModelSpec, settings: Optional[Settings] = None) -> ModelPlan:
 
 def _breakdown(cost: dict) -> str:
     return " + ".join(f"{k} {human_bytes(v)}" for k, v in cost.items() if k != "total")
+
+
+def _row(text: str) -> str:
+    """One indented line of the report."""
+    return "        " + text
+
+
+def _resize_tail(policy: str, at: int, plateau: int) -> str:
+    """What the long-prompt resize policy resolves to."""
+    if at and policy != "keep":
+        return (f" -- drops to {human_bytes(plateau)} for a {human_count(at)}+ token prompt, "
+                f"rebuilds after")
+    return (" -- never pays for the resize" if policy == "auto"
+            else f" -- forced, rebuilds to {human_bytes(plateau)}")
+
+
+def _knobs(values: dict, batch: int) -> str:
+    """The generate arguments the run will use. prefill_batch_size is derived when unset, so this
+    shows the chunk that runs, not the one that was asked for."""
+    resolved = {**values, "prefill_batch_size": batch}
+    return ", ".join(f"{k} {int(v) if isinstance(v, float) and v.is_integer() else v}"
+                     for k in ("temperature", "top_p", "top_k", "min_p", "seed", "max_tokens",
+                               "prefill_batch_size", "kv_bits")
+                     if (v := resolved.get(k)) is not None)
 
 
 # the keys that ask mlx to quantize the cache, dropped together when it cannot
