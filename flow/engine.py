@@ -83,7 +83,7 @@ DETAIL = False                 # ``--metrics``: the full cache line, see :func:`
 
 # the stall that dominates a phase, and the knob that moves it. A percentage says how much time was
 # lost; this says what to turn.
-KNOBS = {"read": "threads, coalesce_reads, max_expert_cache_gb",
+KNOBS = {"read": "io_threads, coalesce_reads, max_expert_cache_gb",
          "sync": "the per-layer routing drain",
          "resize": "pool_block_size_mb",
          "compute": "prefill_batch_size"}

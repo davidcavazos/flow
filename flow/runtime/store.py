@@ -266,7 +266,7 @@ def build(spec, names: list, kind: str, budget: int, settings: dict) -> "Store":
     this kind. The clamp already happened (in :mod:`flow.runtime.stream`), so what it says is what it gets."""
     groups = groups_of(spec, names, kind)
     return Store(groups, {g: budget for g in groups}, spec.top_k(),
-                 threads=int(settings.get("threads", Settings().threads)),
+                 io_threads=int(settings.get("io_threads", Settings().io_threads)),
                  cache=bool(settings.get("store_cache", Settings().store_cache)),
                  readahead=bool(settings.get("store_readahead", Settings().store_readahead)),
                  coalesce=bool(settings.get("coalesce_reads")),
@@ -281,7 +281,7 @@ class Store:
     groups of one kind, which :func:`allocate_slots` splits.
     """
 
-    def __init__(self, groups: dict, budgets: dict, top_k: int, threads: int = 8,
+    def __init__(self, groups: dict, budgets: dict, top_k: int, io_threads: int = 8,
                  cache: bool = True, readahead: bool = False, coalesce: bool = False,
                  read_ahead: int = 2):
         self.groups, self.budgets, self.top_k = groups, budgets, int(top_k)
@@ -295,7 +295,7 @@ class Store:
             files |= items.files if isinstance(items, Rows) else {t[0] for t in items.values()}
         self.fds = {f: os.open(f, os.O_RDONLY) for f in files}
         self.floor = floor_slots(self.top_k)
-        self.threads = max(1, int(threads))
+        self.io_threads = max(1, int(io_threads))
         self.row_items = {g for g in groups if groups[g]["row_item"]}
         self.ids_memo = None            # (array, ids): mlx-vlm hands the same array to a layer
         # File-cache policy for the streamed reads. The mlock'd, residency-set arena is the
@@ -303,7 +303,8 @@ class Store:
         for fd in self.fds.values():
             fcntl.fcntl(fd, F_NOCACHE, 0 if cache else 1)
             fcntl.fcntl(fd, F_RDAHEAD, 1 if readahead else 0)
-        self.pool = ThreadPoolExecutor(max_workers=self.threads) if self.threads > 1 else None
+        self.pool = (ThreadPoolExecutor(max_workers=self.io_threads)
+                     if self.io_threads > 1 else None)
         # a layer's projections route the same experts, so one resolve fills the layer's arenas
         self.layer = {g: [g] + [o for o in groups if o != g and groups[o]["layer"] == groups[g]["layer"]]
                       for g in groups}

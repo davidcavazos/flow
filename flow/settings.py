@@ -60,7 +60,7 @@ HELP = {
     "checkpoints_disk_gb": "the disk tier's cap, 0 turns it off",
     "checkpoints_dir": "where the disk tier lives",
     "checkpoints_system_prompt": "keep the shared system-prompt checkpoint on disk",
-    "threads": "store read lanes",
+    "io_threads": "store read lanes",
     "coalesce_reads": "merge contiguous expert misses into one read; off, every miss is its own "
                       "preadv on its own lane, which measures faster -- the lanes are the depth",
     "store_cache": "let the OS page cache serve streamed reads; the arena stays the primary cache",
@@ -123,7 +123,7 @@ class Settings:
     checkpoints_dir: str = "~/.flow/checkpoints/"
     checkpoints_system_prompt: bool = True
     # store read knobs
-    threads: int = 8
+    io_threads: int = 8
     coalesce_reads: bool = False
     store_cache: bool = True        # OS page cache (UBC) as a second tier under the arena
     store_readahead: bool = False   # kernel readahead for streamed reads
