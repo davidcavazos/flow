@@ -56,7 +56,7 @@ class ModelPlan:
         spec, settings = self.spec, self.settings
         values = settings.to_dict()
         pool = stream.Pool(spec, values)
-        dtype = spec.kv_dtype(settings.kv_bits)
+        dtype = stream.kv_dtype(spec, values)
         policy = str(values.get("cache_for_prefill", Settings().cache_for_prefill))
         resize_at, marks = pool.resize_at(), max(
             1, int(values.get("checkpoints", Settings().checkpoints) or 0))
@@ -186,9 +186,10 @@ KV_QUANT_KEYS = ("kv_bits", "kv_key_bits", "kv_value_bits", "quantized_kv_start"
 
 
 def quantized_kv(spec: ModelSpec, args: dict) -> dict:
-    """``args`` without the quantization keys when mlx cannot quantize this cache: it groups along
-    the head, so a head dimension that is no multiple of the group size stays at its own width."""
-    if spec.kv_shape()[1] % int(args.get("kv_group_size") or 64):
+    """``args`` without the quantization keys when mlx cannot quantize this cache. Two cases: it
+    groups along the head, so a head dimension that is no multiple of the group size stays at its own
+    width; and a sliding window keeps a RotatingKVCache, which has no quantized form."""
+    if not spec.kv_quantizable(args.get("kv_group_size")):
         return {k: v for k, v in args.items() if k not in KV_QUANT_KEYS}
     return args
 

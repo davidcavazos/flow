@@ -93,6 +93,7 @@ def resolve_models(args):
 def plan(models, limit, args) -> None:
     """What will be served and what each model costs, from the file alone -- the same numbers the
     server decides with, printed before it starts."""
+    from flow.runtime import stream
     from flow.server.manager import Manager
     from flow.util import human_bytes
     print(f"serve  http://{args.host}:{args.port}/v1 -- {len(models)} models, "
@@ -109,7 +110,7 @@ def plan(models, limit, args) -> None:
                            for k in ("weights", "arenas", "kv", "prefill"))
         print(f"       {name:22} {entry.path} -- {parts} = {human_bytes(cost['total'])}, "
               f"ctx {p.context_size} of max {p.max_context}, "
-              f"kv {spec.kv_dtype(entry.settings.kv_bits)}", file=sys.stderr)
+              f"kv {stream.kv_dtype(spec, entry.settings.to_dict())}", file=sys.stderr)
     first = next(iter(models.values())).settings
     disk, shared = first.checkpoints_disk_gb, first.checkpoints_system_prompt
     tier = "off" if not disk and not shared else f"{disk:.0f} GB" if disk \

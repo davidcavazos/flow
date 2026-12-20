@@ -133,6 +133,14 @@ class ModelSpec:
         """The cache dtype a bits setting asks for, as a name :meth:`kv_bytes_per_token` takes."""
         return self.KV_BITS.get(int(bits) if bits is not None else 16, "float16")
 
+    def kv_quantizable(self, group_size) -> bool:
+        """Whether mlx can quantize this cache at all. It groups along the head, so a head dimension
+        that is no multiple of the group size stays at its own width; and a sliding window keeps a
+        RotatingKVCache, which has no quantized form."""
+        if self.kv_shape()[1] % int(group_size or 64):
+            return False
+        return not (self._cfg("sliding_window") or "sliding_attention" in self._list("layer_types"))
+
     def kv_layers(self) -> int:
         """The layers that keep a per-token cache: every layer that is not linear attention. A
         linear-attention layer holds a constant-size state, so it costs nothing per token."""

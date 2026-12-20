@@ -126,9 +126,18 @@ def block_bytes(settings: dict) -> int:
     return int(float(settings.get("pool_block_size_mb", Settings().pool_block_size_mb)) * 1e6)
 
 
+def kv_dtype(spec, settings: dict) -> str:
+    """The cache dtype the run uses: what ``kv_bits`` asks for, or f16 when the cache cannot be
+    quantized -- which is what the run then falls back to."""
+    bits = settings.get("kv_bits")
+    if not spec.kv_quantizable(settings.get("kv_group_size")):
+        bits = 16
+    return spec.kv_dtype(bits)
+
+
 def per_token(spec, settings: dict) -> int:
-    """What one cached token costs, at the settings' KV width."""
-    dtype = spec.kv_dtype(settings.get("kv_bits"))
+    """What one cached token costs, at the dtype the run uses."""
+    dtype = kv_dtype(spec, settings)
     return spec.kv_bytes_per_token(dtype, dtype)
 
 
