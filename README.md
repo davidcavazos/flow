@@ -90,6 +90,10 @@ curl http://127.0.0.1:8042/v1/chat/completions -d '{"model": "my-model",
 `tools/pi-run.py MODEL "prompt"` starts the server on port 8001, sends the prompts through the pi
 agent, and stops the server — an end-to-end check of the whole path.
 
+A tool call the parser cannot read is saved to `~/.flow/errors/tool_calls/<sha256>.log`: the model,
+the knobs, and the model's whole text. The text is what the parser reads, so the file parses again
+on its own — a shape that fails is one to add, and the directory is the list of them.
+
 ### Memory: the expert/context pool
 
 The expert cache and the KV cache share one pool: what the memory limit leaves after the resident

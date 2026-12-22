@@ -10,6 +10,7 @@ thinking split is flow's (:mod:`flow.server.thinking`); the bare-call rewrite an
 routing are :mod:`flow.server.tools`.
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -63,8 +64,20 @@ def _answer(text: Optional[str], module) -> Optional[str]:
     """Answer text out of text that carries call protocol: the parser's close marker and a marker
     the run never finished are protocol, not answer. A model can leave either outside a call."""
     text = (text or "").replace(CLOSE, "")
+    for opener in _openers(module):          # a marker that opened nothing is protocol too
+        text = text[len(opener):] if text.startswith(opener) else text
     held = _hold_prefix(text, _openers(module) + _closures(module))
     return text[:len(text) - len(held)].strip() or None
+
+
+# a call body carries a tag or JSON; prose after a closed call does not
+_CALL_BODY = re.compile(r"<(?:function|invoke|parameter|tool_call)\b|\{")
+
+
+def _is_a_call(text: str) -> bool:
+    """Whether held text is the body of a call the run cut short, and not prose the model wrote
+    after one it finished."""
+    return bool(_CALL_BODY.search(text))
 
 
 def _cut(text: str) -> str:
@@ -229,10 +242,11 @@ class StreamParser:
             except ValueError as e:
                 warning = str(e)
         if self.held or self.pending:
-            # a call the run cut short: the parser never saw it close, so say so -- the text is
-            # already in the answer, and the calls that did parse stand
+            # text the run left inside a call that never closed. A call: say so. Prose after a call
+            # the model did close: it is the answer, and there is nothing to report
             held = self._flush_held()
-            warning = f"held call the parser did not close: {held[:120]!r}"
+            if _is_a_call(held):
+                warning = f"held call the parser did not close: {held[:120]!r}"
             if held:
                 tail_message = delta(content=((tail_message.content or "") + held
                                               if tail_message else held))

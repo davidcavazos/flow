@@ -9,6 +9,29 @@ Two jobs, both text-in/text-out:
   than carry a second parser, the text is rewritten into the wrapped form before anything looks at
   it -- the way a compiler inserts a missing semicolon -- so one parser and one view of the text
   serve both shapes.
+
+The parser reads ``<function=NAME>`` and ``<parameter=K>``; everything else below is a shape the
+qwen family improvises, read by :func:`_improvised` when the parser's own reading comes up empty.
+Each is shown as the call body, between the parser's call markers::
+
+    <function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>       the parser's own
+    <function=NAME>\n<parameter name="K">V</parameter>\n</function>     a parameter with a name attribute
+    <function=NAME>\nV\n</function>                            a lone value, for a one-parameter tool
+    <function_calls=NAME>\nV\n</function>                      the same, the wrapper spelling
+    <function=NAME> {"K": "V"} </function>            arguments as inline JSON, the name on the tag
+    <function>\n{"K": "V"}\n</function>                       inline JSON, no name on the tag
+    <function>NAME</function>                              a name between tags, no arguments
+    <NAME>\n{"K": "V"}\n</NAME>                           the tool's own name as a tag
+    NAME\n{"K": "V"}\n</NAME>                             a name on its own line
+    NAME>\n{"K": "V"}\n</NAME>                          the same, the tag left open
+    <invoke name="NAME">\n<parameter name="K">V</parameter>\n</invoke>
+    <function_call>\n<name>NAME</name>\n<arguments>{"K": "V"}</arguments>\n</function_call>
+    <function_calls>\n...a call...\n</function_calls>            a wrapper the parser does not read
+
+Any of them may close with the tool's name instead of ``</function>``, may leave the last parameter
+unclosed, and may carry no arguments at all -- a call with a declared name and nothing else is a
+call. :mod:`tests/test_tools.py` runs every one of them at every chunk size; a shape that fails in
+use is saved to ``~/.flow/errors/tool_calls`` by :func:`flow.server.app.capture`.
 """
 
 import json
@@ -79,12 +102,15 @@ def parser_for(tokenizer, override=None):
 
 
 # the call shapes the qwen family improvises beyond its parser's own: inline JSON arguments,
-# a bare value for a tool's one parameter, a nameless function tag, a bare name>...</name> tag,
-# a name on its own line, and the invoke spelling of a parameter (<parameter name="k">v</parameter>)
+# a bare value for a tool's one parameter, a nameless function tag, the tool's own name as a tag
+# (<bash>), a name in a <name> tag, a bare name>...</name> tag, a name on its own line, and the
+# invoke spelling of a parameter (<parameter name="k">v</parameter>)
 _TOOL_MARKER = re.compile(r"</?tool_call>")
 _JSON_OBJ = re.compile(r"\{.*\}", re.DOTALL)
-_NAME_TAG = re.compile(r"<(?:function|function_calls|invoke)\s*=?\s*(?:name=\s*)?\s*\"?([^\">\s]+)\"?>")
-_NAME_BODY = re.compile(r"<(function|invoke)\s*>([^<\n]+)</\1>")
+_CALL_TAG = "function_calls|function_call|function|invoke"
+_NAME_TAG = re.compile(r"<(?:" + _CALL_TAG + r")\s*=?\s*(?:name=\s*)?\s*\"?([^\">\s]+)\"?>")
+_NAME_ONLY_TAG = re.compile(r"<([A-Za-z_]\w*)\s*>")
+_NAME_BODY = re.compile(r"<(" + _CALL_TAG + r"|name)\s*>([^<\n]+)</\1>")
 _BARE_TAG = re.compile(r"^\s*([A-Za-z_]\w*)>")
 _NAME_LINE = re.compile(r"^([A-Za-z_]\w*)\s*$", re.MULTILINE)
 # the close is optional: an unclosed last parameter runs to the call's close or the end of it,
@@ -92,6 +118,17 @@ _NAME_LINE = re.compile(r"^([A-Za-z_]\w*)\s*$", re.MULTILINE)
 _XML_PARAM = re.compile(r"<parameter\s*(?:=|\bname=\s*)\"?([^\"\s>]+)\"?\s*>"
                         r"(.*?)(?:</(?:parameter|function)>|<parameter|\Z)", re.DOTALL)
 _FIRST_LINE = re.compile(r"^\s*(\S.*?)\s*$", re.MULTILINE)
+# a parameter block: a tag inside one is the value's, not the call's
+_PARAMETER = re.compile(r"<parameter\b")
+_PARAMETER_CLOSE = re.compile(r"</parameter\s*>")
+_PARTIAL_TAG = re.compile(r"</?\w*$")
+
+
+def _closer(tools):
+    """The tags that close a call: the spellings a call opens with, and a tool's own name. Any
+    other tag belongs to the call's body -- a <name> or an <arguments> tag is not a close."""
+    names = "".join("|" + re.escape(n) for n in _names(tools))
+    return re.compile(r"</(?:" + _CALL_TAG + names + r")\s*>")
 
 
 class ParserWrapper:
@@ -138,10 +175,12 @@ def _improvised(body: str, tools):
     text = _TOOL_MARKER.sub("", body)
     name = ""
     match = _NAME_TAG.search(text)
+    if match and match.group(1) not in _names(tools):
+        match = None                     # not a declared tool: the tag is not a name
     if match:
         name, text = match.group(1), text[match.end():]
-        if name not in _names(tools):     # not a declared tool: the tag is not a name
-            name = ""
+    elif (found := _NAME_ONLY_TAG.search(text)) and found.group(1) in _names(tools):
+        name, text = found.group(1), text[found.end():]     # the tool's own name as the call's tag
     elif (match := _NAME_BODY.search(text)) and match.group(2).strip() in _names(tools):
         name, text = match.group(2).strip(), text[match.end():]
     else:
@@ -212,7 +251,7 @@ def _names(tools):
 
 
 # the openers a call can be written with, per tool name: (prefix, suffix)
-OPENERS = (("<function=", ">"), ("<function_calls=", ">"), ('<invoke name="', '">'))
+OPENERS = (("<function=", ">"), ("<function_calls=", ">"), ('<invoke name="', '">'), ("<", ">"))
 
 
 def _opener(tools):
@@ -297,11 +336,13 @@ class Wrapper:
     def __init__(self, start, end, tools):
         self.start, self.end = start or "", end or ""
         self.pat = _opener(tools)
+        self.closer = _closer(tools)
         self.holdables = [p for p in (self.start, self.end, CLOSE) if p]
         self.holdables += [pre + n + suf for n in _names(tools) for pre, suf in OPENERS]
         self.holdables += ["</invoke>"] + list(FUNCTION_CALLS)
         self.buf = ""
-        self.state = "text"          # text | wrapped | bare | closing | bareclosing
+        self.state = "text"          # text | wrapped | bare | closing
+        self.in_parameter = False    # inside a parameter's value: its tags are not the call's
 
     def feed(self, text, last=False):
         self.buf += text or ""
@@ -309,7 +350,7 @@ class Wrapper:
         while True:
             before, bstate = self.buf, self.state
             step = {"text": self._text, "wrapped": self._wrapped, "bare": self._bare,
-                    "closing": self._closing, "bareclosing": self._bareclosing}[self.state]
+                    "closing": self._closing}[self.state]
             out.append(step(last))
             if last and not self.buf and self.state == "text":
                 break
@@ -330,6 +371,9 @@ class Wrapper:
         if not cands:
             return self._flush(last)
         i, kind = min(cands)
+        if kind == "wrapped" and last and not self.buf[i + len(self.start):].strip():
+            return self.buf[:i]              # a marker with no call after it opens nothing
+        self.in_parameter = False
         out = self.buf[:i] + self.start      # the start marker opens both shapes
         # wrapped: the matched start marker is consumed; bare: the opener stays in the buffer
         self.buf = self.buf[i + len(self.start):] if kind == "wrapped" else self.buf[i:]
@@ -337,28 +381,19 @@ class Wrapper:
         return out
 
     def _wrapped(self, last):
-        # inside the markers: pass through until the end marker, or a close the model left open
+        # inside the markers: pass through until the end marker, or the close the model left open
         i = self.buf.find(self.end) if self.end else -1
-        j = self.buf.find(CLOSE)
-        # a bare-name tag closes with its own name, not </function>. An inner </parameter>, and the
-        # end marker itself (which ends the call outright), are not the close to look for
-        closes = [(j, len(CLOSE))] if j >= 0 else []
-        m = _CLOSE_TAG.search(self.buf)
-        while m:
-            if m.group(0) in ("</parameter>", self.end):
-                m = _CLOSE_TAG.search(self.buf, m.end())
-                continue
-            closes.append((m.start(), len(m.group(0))))
-            break
-        if self.end and i >= 0 and (not closes or i < min(c[0] for c in closes)):
+        m = self.closer.search(self.buf, self._scan_from(self.buf, last))
+        while m and m.group(0) == self.end:      # the end marker ends the call, not as a close
+            m = self.closer.search(self.buf, m.end())
+        if self.end and i >= 0 and (m is None or i < m.start()):
             out = self.buf[:i + len(self.end)]
             self.buf = self.buf[i + len(self.end):]
             self.state = "text"
             return out
-        if closes:
-            at, length = min(closes)
-            out = self.buf[:at + length]
-            self.buf = self.buf[at + length:]
+        if m is not None:
+            out = self.buf[:m.end()]
+            self.buf = self.buf[m.end():]
             self.state = "closing"
             return out
         return self._flush(last)
@@ -371,56 +406,36 @@ class Wrapper:
             i, length = min(hits)
             out = self.buf[:i + length]
             self.buf = self.buf[i + length:]
-            self.state = "bareclosing"
+            self.state = "closing"
             return out
         return self._flush(last)
 
+    def _scan_from(self, text: str, last: bool) -> int:
+        """Where this call's close can be read from: past a parameter block, whose tags belong to
+        the value. A block still open hides the rest of the text -- a value holds anything, and the
+        rest of it is on the way. At the end of the run nothing is on the way, so the first tag is
+        the close."""
+        if self.in_parameter:
+            close = _PARAMETER_CLOSE.search(text)
+            if close is None:
+                return 0 if last else len(text)
+            self.in_parameter = False
+            return close.end()
+        opener = _PARAMETER.search(text)
+        if opener is None:
+            return 0
+        closed = _PARAMETER_CLOSE.search(text, opener.end())
+        if closed is not None:
+            return closed.end()
+        self.in_parameter = True
+        return 0 if last else len(text)
+
     def _closing(self, last):
-        # just after a close in a wrapped call: the end marker may follow, past whitespace;
-        # if it does not, the whitespace is the call's tail and the end marker goes after it
-        k = self._whitespace()
-        if self.end and self.buf[k:].startswith(self.end):
-            out = self.buf[:k + len(self.end)]      # the call's tail: whitespace + end marker
-            self.buf = self.buf[k + len(self.end):]
-            self.state = "text"
-            return out
-        if last or (not self._could_grow_into_end(self.buf[k:])
-                    and not self._could_grow_into(self.buf[k:], FUNCTION_CALLS[1])):
-            out = self.buf[:k] + self.end
-            self.buf = self.buf[k:]
-            self.state = "text"
-            return out
-        return ""                      # wait for more text to decide
-
-    def _bareclosing(self, last):
-        # just after a close in a bare call: same look-ahead, but the whitespace separates
-        # calls -- the end marker goes right after the close, and the whitespace is text
-        k = self._whitespace()
-        if self.end and self.buf[k:].startswith(self.end):
-            out = self.buf[:k + len(self.end)]
-            self.buf = self.buf[k + len(self.end):]
-            self.state = "text"
-            return out
-        if last or not self._could_grow_into_end(self.buf[k:]):
-            out = self.end
-            self.state = "text"
-            return out
-        return ""
-
-    def _could_grow_into_end(self, rest: str) -> bool:
-        """True when ``rest`` is a prefix of the end marker -- it could still grow into it, so the
-        marker is not yet ruled out and more text must be waited for."""
-        return bool(self.end) and rest.startswith(self.end[:len(rest)])
-
-    def _could_grow_into(self, rest: str, marker: str) -> bool:
-        """True when ``rest`` is a prefix of ``marker`` -- it could still grow into it."""
-        return bool(marker) and rest.startswith(marker[:len(rest)])
-
-    def _whitespace(self):
-        k = 0
-        while k < len(self.buf) and self.buf[k] in "\n \t":
-            k += 1
-        return k
+        """Just after a close: the end marker goes right after it. The whitespace that follows is
+        the tail between calls -- a call after this one opens with its own marker, and a marker the
+        model wrote itself is the next call's start, not this call's end."""
+        self.state = "text"
+        return self.end
 
     def _flush(self, last):
         """Emit what is stable; hold back a suffix that could still grow into a marker."""
@@ -433,8 +448,8 @@ class Wrapper:
         return out
 
     def _held(self):
-        """The longest suffix of the buffer that is a prefix of a holdable -- the part that could
-        still grow into a marker and must not be emitted until it resolves."""
+        """The longest suffix of the buffer that could still grow into a marker -- it must not be
+        emitted until it resolves. A half-written tag counts: it may turn out to be the close."""
         best = ""
         for p in self.holdables:
             for length in range(min(len(self.buf), len(p)), 0, -1):
@@ -442,5 +457,7 @@ class Wrapper:
                     if length > len(best):
                         best = self.buf[len(self.buf) - length:]
                     break
+        if (partial := _PARTIAL_TAG.search(self.buf)) and len(partial.group(0)) > len(best):
+            best = partial.group(0)
         return best
 

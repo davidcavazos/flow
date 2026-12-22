@@ -17,9 +17,13 @@ device), on a single worker thread, so models never run side by side.
 """
 
 import asyncio
+import hashlib
+import re
 import threading
 import time
 import traceback
+from datetime import datetime
+from pathlib import Path
 from typing import Optional
 from concurrent.futures import ThreadPoolExecutor
 
@@ -38,6 +42,12 @@ from .manager import Manager, gc_collect
 from .mlx import ChatChoice, ChatRequest, ChatResponse, ModelInfo, ModelsResponse
 
 WORKERS = ThreadPoolExecutor(max_workers=1)      # one at a time, and never in the event loop
+
+# where a tool call the parser could not read is saved, for the parser to read again
+ERRORS = Path.home() / ".flow" / "errors" / "tool_calls"
+
+# the markup a call is written in: an answer carrying it and no call is a shape left to read
+CALL = re.compile(r"<(?:function|invoke|tool_call)\b|</?tool_call>")
 
 
 class App:
@@ -163,6 +173,9 @@ class App:
                                                     structured=bool(kwargs.get("logits_processors")),
                                                     parser=self.parser_of(request))
             log_request(request, name, metrics, calls, answer)
+            if (request.tools and not calls and not kwargs.get("raw_response")
+                    and CALL.search(answer or "")):
+                capture(name, model, request, answer, "no tool calls parsed")
             choices.append(ChatChoice(
                 index=index,
                 message=wire.delta(content=content or None, reasoning=reasoning or None,
@@ -241,6 +254,7 @@ class App:
             if finish.warning:
                 log.warning(log.line("warn", f"{name} -- tool call parse failed, "
                                              f"what was sent stands ({finish.warning})"))
+                capture(name, model, request, answer, finish.warning)
             if finish.tail is not None:
                 yield chunk(index, finish.tail)
             if finish.calls:
@@ -286,6 +300,37 @@ def log_request(request, name: str, metrics, calls: list, answer: str = "") -> N
         log.info(log.line("cancel", name))
     if calls:
         log.info(log.line("calls", f"{name} -- {len(calls)} tool calls"))
+
+
+def capture(name: str, model, request, text: str, why: str) -> None:
+    """A tool call the parser could not read, saved whole: the facts that produced it, then the
+    model's text. The text is the answer the parser feeds on, so the file parses again on its own
+    -- no model, no server -- and the directory is the list of shapes left to support. The file is
+    named for the text, so the same failure is saved once."""
+    if not (text or "").strip():
+        return
+    path = ERRORS / (hashlib.sha256(text.encode()).hexdigest() + ".log")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        header = "\n".join(f"{k}: {v}" for k, v in facts(name, model, request, why))
+        path.write_text(f"{header}\n\n{text}")
+        log.info(log.line("save", f"{name} -- tool call saved to {path}"))
+    except OSError as e:
+        log.warning(log.line("warn", f"{name} -- the tool call was not saved: {e}"))
+
+
+def facts(name: str, model, request, why: str) -> list:
+    """What produced this text: the model, when, the knobs that shape the answer, and the tools."""
+    out = [("model", name), ("path", str(model.spec.path)),
+           ("datetime", datetime.now().isoformat(timespec="seconds")), ("failure", why)]
+    for key in ("temperature", "top_p", "top_k", "min_p", "seed", "max_tokens",
+                "tool_parser", "tool_choice", "enable_thinking"):
+        value = getattr(request, key, None)
+        if value is not None:
+            out.append((key, str(value)))
+    out.append(("tools", ", ".join((t.get("function") or {}).get("name", "")
+                                    for t in request.tools or [])))
+    return out
 
 
 async def bad_request(request: Request, exc: RequestValidationError) -> JSONResponse:

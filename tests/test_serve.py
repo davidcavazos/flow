@@ -182,16 +182,6 @@ def test_a_fragmented_answer_streams_structure_not_markup():
         assert finish.reason == "tool_calls" and finish.warning == "", name
 
 
-def test_a_bare_call_is_wrapped_and_streamed():
-    # a call with no wrapper markers: the rewriter inserts them, and the call still streams whole
-    text = "The user wants the file read.\n" + CALL + "\n"
-    for name, chunk in _CHUNKINGS.items():
-        contents, reasonings, args, finish = _feed(text, chunk(text))
-        assert contents.strip() == "The user wants the file read.", name
-        assert args == '{"path": "README.md"}', name
-        assert finish.warning == "", name
-
-
 def test_a_repeated_parameter_does_not_break_the_stream():
     # a model that writes the same parameter twice: the incremental parse diverges, but the stream
     # carries on and the finish parse delivers one call
@@ -208,42 +198,13 @@ def _chunks(text: str, size: int):
     return [text[i:i + size] for i in range(0, len(text), size)]
 
 
-# the call shapes the qwen family writes, beyond the parser's canonical param-block form: inline
-# JSON arguments (named or not), a bare name tag, a name on its own line, a nested call marker,
-# and the invoke spelling of a call and of a parameter
+# the call shapes the structural tests below are built from; the format matrix itself is
+# tests/test_tools.py
 SHAPES = {
     "param-block": "<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>",
-    "inline-named": '<function=read_file> {"path": "README.md"} </function>',
-    "inline-anon": '<function>\n{"path": "README.md"}\n</function>',
-    "bare-tag": 'read_file>\n{"path": "README.md"}\n</read_file>',
-    "name-line": 'read_file\n{"path": "README.md"}\n</read_file>',
-    "nested-marker": 'read_file\n\n' + CALL_OPEN + '\n{"path": "README.md"}\n</read_file>',
     "invoke": '<invoke name="read_file">\n<parameter name="path">README.md</parameter>\n</invoke>',
-    "invoke-newline": '<invoke name="read_file">\n<parameter name="path">\nREADME.md\n</parameter>\n</invoke>',
-    "param-name": '<function=read_file>\n<parameter name="path">README.md</parameter>\n</function>',
-    "lone-value": '<function=read_file>\nREADME.md\n</function>',
-    "lone-value-fc": '<function_calls=read_file>\nREADME.md\n</function>',
-    "unclosed-parameter": '<function=read_file>\n<parameter name="path">README.md',
 }
 CHUNK_SIZES = (1, 4, 8, 16)
-
-
-def _wrapped(body: str) -> str:
-    """A full answer: content, then the call shape between the call markers."""
-    return "The user wants the file read.\n" + CALL_OPEN + "\n" + body + "\n" + CALL_CLOSE
-
-
-def test_every_call_shape_streams_at_every_chunk_size():
-    # however the tokens are cut -- one character at a time, or in wide chunks -- each call shape
-    # streams its call whole, with the arguments intact and no warning
-    for shape, body in SHAPES.items():
-        text = _wrapped(body)
-        for size in CHUNK_SIZES:
-            contents, reasonings, args, finish = _feed(text, _chunks(text, size))
-            assert [c["function"]["name"] for c in finish.all_calls] == ["read_file"], (shape, size)
-            assert "".join(c["function"]["arguments"] for c in finish.all_calls) == '{"path": "README.md"}', (shape, size)
-            assert finish.warning == "", (shape, size)
-            assert contents.strip() == "The user wants the file read.", (shape, size)
 
 
 def test_a_call_with_a_tail_and_a_sibling_streams_both():
@@ -256,7 +217,7 @@ def test_a_call_with_a_tail_and_a_sibling_streams_both():
         contents, reasonings, args, finish = _feed(text, _chunks(text, size))
         assert len(finish.all_calls) == 2, size
         assert finish.warning == "", size
-        assert contents.strip() == "The user wants the file read.\n\n\nDone.", size
+        assert " ".join(contents.split()) == "The user wants the file read. Done.", size
 
 
 def test_a_close_left_outside_a_call_is_not_answer():
@@ -269,58 +230,6 @@ def test_a_close_left_outside_a_call_is_not_answer():
         assert finish.all_calls, size
     reasoning, content, calls = parse.parse(text, Tok(), TOOLS, "", {})
     assert content == "What is this?", content
-
-
-def test_a_call_named_between_its_tags_is_delivered():
-    # <function>NAME</function>: the name is the text between the tags. The call ends at the close,
-    # so a value the model wrote after it stays as answer text
-    text = "The user wants the file read.\n" + CALL_OPEN + "\n<function>read_file</function>\n"
-    for size in CHUNK_SIZES:
-        contents, reasonings, args, finish = _feed(text, _chunks(text, size))
-        assert [c["function"]["name"] for c in finish.all_calls] == ["read_file"], size
-        assert finish.warning == "", size
-        assert contents.strip() == "The user wants the file read.", size
-
-
-def test_a_bare_invoke_call_is_wrapped_and_streamed():
-    # the invoke spelling with no call markers at all: the rewriter wraps it, and the call streams
-    text = "The user wants the file read.\n" + SHAPES["invoke"] + "\n"
-    for name, chunk in _CHUNKINGS.items():
-        contents, reasonings, args, finish = _feed(text, chunk(text))
-        assert contents.strip() == "The user wants the file read.", name
-        assert args == '{"path": "README.md"}', name
-        assert finish.warning == "", name
-
-
-def test_an_unterminated_invoke_call_is_surfaced():
-    # an invoke call that never closes: the held text surfaces with a warning, not silently dropped
-    text = "The user wants the file read.\n" + CALL_OPEN + "\n" + SHAPES["invoke"].replace("</invoke>", "")
-    contents, reasonings, args, finish = _feed(text, _chunks(text, 1))
-    assert finish.warning.startswith("held call"), finish.warning
-    assert finish.tail is not None and finish.tail.content, "the held text must surface"
-
-
-def test_a_function_calls_wrapper_is_protocol_not_answer():
-    # a model that wraps the call in a function_calls block, with or without the call markers:
-    # the wrapper is protocol, and the call still streams
-    body = "<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>"
-    wrapped = "<function_calls>\n" + body + "\n</function_calls>"
-    for text in (_wrapped(wrapped), _wrapped(CALL_OPEN + "\n" + wrapped + "\n" + CALL_CLOSE),
-                 "The user wants the file read.\n" + wrapped):
-        for size in CHUNK_SIZES:
-            contents, reasonings, args, finish = _feed(text, _chunks(text, size))
-            assert [c["function"]["name"] for c in finish.all_calls] == ["read_file"], size
-            assert finish.warning == "", size
-            assert contents.strip() == "The user wants the file read.", text[:20]
-
-
-def test_every_call_shape_parses_whole():
-    # the same shapes through the whole-answer parse: the call is delivered, no markup leaks
-    for shape, body in SHAPES.items():
-        reasoning, content, calls = parse.parse(_wrapped(body), Tok(), TOOLS, "", {})
-        assert [c["function"]["name"] for c in calls] == ["read_file"], shape
-        assert "".join(c["function"]["arguments"] for c in calls) == '{"path": "README.md"}', shape
-        assert content == "The user wants the file read.", shape
 
 
 def test_a_run_cut_mid_call_never_leaks_the_markup():
@@ -409,11 +318,29 @@ def test_a_held_call_is_surfaced_not_dropped():
 
 def test_raw_response_returns_the_model_text_unparsed():
     # raw_response: the model's markup is the answer -- no thinking split, no call parsing
-    text = _wrapped(SHAPES["param-block"])
+    text = ("The user wants the file read.\n" + CALL_OPEN + "\n"
+            + SHAPES["param-block"] + "\n" + CALL_CLOSE)
     reasoning, content, calls = parse.parse(text, Tok(), TOOLS, "", {"raw_response": True})
     assert reasoning is None
     assert calls == []
     assert content == text.strip()
+
+
+def test_a_failed_call_is_saved_for_the_parser(tmp_path, monkeypatch):
+    # a call the parser could not read is saved whole, and the saved text parses on its own
+    from flow.server import app as appmod
+
+    monkeypatch.setattr(appmod, "ERRORS", tmp_path)
+    model = SimpleNamespace(spec=SimpleNamespace(path="/models/m"))
+    request = SimpleNamespace(temperature=0, top_k=40, tools=TOOLS)
+    text = "The user wants the file read.\n" + CALL_OPEN + "\n" + SHAPES["param-block"] + "\n"
+    appmod.capture("m", model, request, text, "no function provided")
+    path = next(tmp_path.iterdir())
+    header, _, body = path.read_text().partition("\n\n")
+    assert path.name == __import__("hashlib").sha256(text.encode()).hexdigest() + ".log"
+    assert "model: m" in header and "temperature: 0" in header and "tools: read_file" in header
+    reasoning, content, calls = parse.parse(body, Tok(), TOOLS, "", {})
+    assert [c["function"]["name"] for c in calls] == ["read_file"]
 
 
 def _stream(model, request):
