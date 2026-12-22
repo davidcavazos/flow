@@ -223,6 +223,7 @@ SHAPES = {
     "param-name": '<function=read_file>\n<parameter name="path">README.md</parameter>\n</function>',
     "lone-value": '<function=read_file>\nREADME.md\n</function>',
     "lone-value-fc": '<function_calls=read_file>\nREADME.md\n</function>',
+    "unclosed-parameter": '<function=read_file>\n<parameter name="path">README.md',
 }
 CHUNK_SIZES = (1, 4, 8, 16)
 
@@ -268,6 +269,17 @@ def test_a_close_left_outside_a_call_is_not_answer():
         assert finish.all_calls, size
     reasoning, content, calls = parse.parse(text, Tok(), TOOLS, "", {})
     assert content == "What is this?", content
+
+
+def test_a_call_named_between_its_tags_is_delivered():
+    # <function>NAME</function>: the name is the text between the tags. The call ends at the close,
+    # so a value the model wrote after it stays as answer text
+    text = "The user wants the file read.\n" + CALL_OPEN + "\n<function>read_file</function>\n"
+    for size in CHUNK_SIZES:
+        contents, reasonings, args, finish = _feed(text, _chunks(text, size))
+        assert [c["function"]["name"] for c in finish.all_calls] == ["read_file"], size
+        assert finish.warning == "", size
+        assert contents.strip() == "The user wants the file read.", size
 
 
 def test_a_bare_invoke_call_is_wrapped_and_streamed():

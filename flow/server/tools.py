@@ -84,10 +84,13 @@ def parser_for(tokenizer, override=None):
 _TOOL_MARKER = re.compile(r"</?tool_call>")
 _JSON_OBJ = re.compile(r"\{.*\}", re.DOTALL)
 _NAME_TAG = re.compile(r"<(?:function|function_calls|invoke)\s*=?\s*(?:name=\s*)?\s*\"?([^\">\s]+)\"?>")
+_NAME_BODY = re.compile(r"<(function|invoke)\s*>([^<\n]+)</\1>")
 _BARE_TAG = re.compile(r"^\s*([A-Za-z_]\w*)>")
 _NAME_LINE = re.compile(r"^([A-Za-z_]\w*)\s*$", re.MULTILINE)
-_XML_PARAM = re.compile(r"<parameter\s*(?:=|\bname=\s*)\"?([^\"\s>]+)\"?\s*>(.*?)</parameter>",
-                        re.DOTALL)
+# the close is optional: an unclosed last parameter runs to the call's close or the end of it,
+# as the parser's own does
+_XML_PARAM = re.compile(r"<parameter\s*(?:=|\bname=\s*)\"?([^\"\s>]+)\"?\s*>"
+                        r"(.*?)(?:</(?:parameter|function)>|<parameter|\Z)", re.DOTALL)
 _FIRST_LINE = re.compile(r"^\s*(\S.*?)\s*$", re.MULTILINE)
 
 
@@ -128,8 +131,9 @@ def _improvised(body: str, tools):
     """An OpenAI call from an improvised body, or None when nothing parses.
 
     The tool-call markers are protocol, not part of the call: they are stripped, then the function
-    name is read from a function or invoke tag, a bare name tag, or a name on its own line, and the
-    arguments from an inline JSON object or from parameter tags.
+    name is read from a function or invoke tag -- as an attribute or between the tags -- a bare
+    name tag, or a name on its own line, and the arguments from an inline JSON object or from
+    parameter tags.
     """
     text = _TOOL_MARKER.sub("", body)
     name = ""
@@ -138,6 +142,8 @@ def _improvised(body: str, tools):
         name, text = match.group(1), text[match.end():]
         if name not in _names(tools):     # not a declared tool: the tag is not a name
             name = ""
+    elif (match := _NAME_BODY.search(text)) and match.group(2).strip() in _names(tools):
+        name, text = match.group(2).strip(), text[match.end():]
     else:
         match = _BARE_TAG.search(text)
         if match:
@@ -147,6 +153,8 @@ def _improvised(body: str, tools):
             if match:
                 name, text = match.group(1), text[:match.start()] + text[match.end():]
     args = _json_object(text) or _xml_args(text) or _lone_value(text, tools, name)
+    if args is None and name:
+        return {"name": name, "arguments": {}}   # a declared name in a call tag is a call, with
     if args is None:
         return None
     return {"name": name or _infer_name(args, tools), "arguments": args}
