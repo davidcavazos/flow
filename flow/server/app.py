@@ -85,10 +85,11 @@ class App:
         return getattr(request, "tool_parser", None)
 
     def generate_of(self, request, settings) -> dict:
-        """What reaches generate for this request: its own knobs, and the grammar its
-        ``response_format`` asks for."""
+        """What reaches generate for this request: its own knobs, the grammar its ``response_format``
+        asks for, and whether to return the model's raw text unparsed."""
         return {**chat.gen_kwargs(request),
-                **chat.structured(self.tokenizer_of(request), request, settings)}
+                **chat.structured(self.tokenizer_of(request), request, settings),
+                "raw_response": getattr(settings, "raw_response", False)}
 
     def checkpoints_of(self, request, settings, prompt, cancel=None) -> dict:
         """This request's view of the model's prefix cache: the turn boundaries it builds on -- the
@@ -129,7 +130,8 @@ class App:
         manager = kwargs.get("apc_manager")
         bounds = sorted(getattr(manager, "flow_keep", ()) or ()) if manager else []
         log.debug(log.line("debug", "generate -- " + str({
-            "prompt_chars": len(prompt), "tools": len(request.tools or []),
+            "prompt_chars": len(prompt),
+            "tools": [(t.get("function") or {}).get("name") for t in request.tools or []],
             "parser": tools.infer_tool_parser(self.tokenizer_of(request).chat_template,
                                               self.parser_of(request)) or "-",
             "checkpoints": "on" if manager else "off", "bounds": bounds,

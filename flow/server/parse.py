@@ -17,7 +17,7 @@ from .mlx import (ChatMessage, ToolCallDeltaState, ToolCallStreamState, finish_c
                   make_response_stream_state, process_tool_calls, prompt_has_open_thinking,
                   strip_protocol_markers)
 from .thinking import split_thinking
-from .tools import for_parser, parser_for, wrap
+from .tools import CLOSE, for_parser, parser_for, wrap
 from .wire import delta
 
 # the markers a half-written call leaves behind when the run is cut short: the qwen family writes
@@ -59,6 +59,14 @@ def _hold_prefix(text: str, markers: tuple) -> str:
     return best
 
 
+def _answer(text: Optional[str], module) -> Optional[str]:
+    """Answer text out of text that carries call protocol: the parser's close marker and a marker
+    the run never finished are protocol, not answer. A model can leave either outside a call."""
+    text = (text or "").replace(CLOSE, "")
+    held = _hold_prefix(text, _openers(module) + _closures(module))
+    return text[:len(text) - len(held)].strip() or None
+
+
 def _cut(text: str) -> str:
     """The text up to the first markup marker -- what the model wrote before it started a call."""
     at = min((text.find(m) for m in MARKERS if text.find(m) >= 0), default=-1)
@@ -76,7 +84,10 @@ def parse(text: str, tokenizer, tools, prompt: str, settings: dict,
     ``structured`` is a grammar-constrained answer: it is all answer, so there is no thinking block
     to split off -- the grammar starts at the first token. ``parser`` is a request's ``tool_parser``,
     which names the parser outright instead of inferring one from the template.
+    ``raw_response`` (a setting) returns the model's text as-is: no thinking split, no calls.
     """
+    if settings.get("raw_response"):
+        return None, text.strip() or None, []
     module = parser_for(tokenizer, parser)
     text = wrap(text, module, tools)      # bare calls take the wrapped form
     start, end = settings.get("thinking_start_token"), settings.get("thinking_end_token")
@@ -92,11 +103,11 @@ def parse(text: str, tokenizer, tools, prompt: str, settings: dict,
         # thinking block, so the reasoning is split from what is left too
         reasoning, content = split_thinking(result.remaining_text or "", start, end, opened,
                                             processor=tokenizer)
-        content = strip_protocol_markers(content, module) or None
+        content = strip_protocol_markers(content, module)
     elif _opens(text, module):
         # a call the run cut short: the markup is not an answer, only the text before it is
-        content = _cut(result.remaining_text or "") or None
-    return reasoning, content, result.calls
+        content = _cut(result.remaining_text or "")
+    return reasoning, _answer(content, module), result.calls
 
 
 @dataclass
@@ -137,9 +148,12 @@ class StreamParser:
         self.think_visible = ToolCallStreamState(*markers)   # and from the reasoning
         self.held = ""                     # a call the run has not finished writing yet
         self.pending = ""                 # a marker fragment held until it resolves
+        self.raw = bool(kwargs.get("raw_response"))   # no parsing: the model's text is the answer
 
     def feed(self, text: str, last: bool = False) -> Optional[ChatMessage]:
         """One chunk -> the delta it produces, or None when nothing visible changed."""
+        if self.raw:
+            return delta(content=text) if text else None
         if self.rewriter is not None:
             text = self.rewriter.feed(text, last=last)
         # the call parser sees the text before the hold drops the call span. A call whose arguments
@@ -156,51 +170,56 @@ class StreamParser:
         return message if message.model_dump(exclude_none=True, exclude={"role"}) else None
 
     def _hold(self, text: str, last: bool = False) -> str:
-        """The chunk's answer text, with a call the run has not finished held back.
+        """The chunk's answer text, with the call protocol removed.
 
         A call is not answer text: the client would see its markup, and a run cut short would leave
         it there for good. Text from an opener is held until the call's end marker arrives, then the
-        whole span is dropped -- the same as :func:`parse` does with the whole answer at once. The
-        end marker, not the inner close, ends the call: it is the last piece of protocol, and a
-        split marker must not leak into the answer.
+        whole span is dropped -- the same as :func:`parse` does with the whole answer at once. A
+        close marker with no open call is residue too, and so is a marker the run never finished.
         """
         if self.module is None:
             return text
-        buf = self.pending + text
+        buf, out = self.pending + text, ""
         self.pending = ""
-        if not self.held:
-            if not _opens(buf, self.module):
-                if last:                      # no marker can complete now: it is all answer text
-                    return buf
+        markers = _openers(self.module) + _closures(self.module)
+        while True:
+            if self.held:
+                # inside a call: the end marker ends it, and the span is dropped
+                self.held += buf
+                buf = self.held
+                end = self.module.tool_call_end
+                closed = _match(buf, (end,) if end else _closures(self.module))
+                if closed is None:
+                    return out            # the call is still being written
+                self.held, buf = "", buf[closed[0] + closed[1]:]
+                continue
+            at = _match(buf, _openers(self.module))
+            if at is not None:
+                out += buf[:at[0]]
+                self.held, buf = buf[at[0]:], ""
+                continue            # the close may already be in this chunk
+            for marker in _closures(self.module):
+                buf = buf.replace(marker, "")
+            held = _hold_prefix(buf, markers)
+            if not last:
                 # hold back a suffix that could still grow into a marker, so a split marker does
                 # not leak into the answer as ordinary text
-                held = _hold_prefix(buf, _openers(self.module) + _closures(self.module))
-                if held:
-                    self.pending = held
-                    return buf[:len(buf) - len(held)]
-                return buf
-            at = _match(buf, _openers(self.module))[0]
-            self.held = buf[at:]
-            return buf[:at]
-        # inside a call: the end marker ends it; until then everything is held
-        end = self.module.tool_call_end
-        closed = _match(buf, (end,) if end else _closures(self.module))
-        if closed is None:
-            return ""
-        self.held = ""
-        return buf[closed[0] + closed[1]:]
+                self.pending = held
+            return out + buf[:len(buf) - len(held)]
 
     def finish(self, answer: str) -> StreamFinish:
         """The end of the stream: flush the state, then final-parse the whole answer the same
         wrapped form the stream saw."""
+        if self.raw:
+            return StreamFinish(reason="stop")   # every token already streamed as content
         reasoning, content = finish_content_streams(self.thinking, self.visible)
         tail = self.think_visible.feed(reasoning or "", last=True)
         tail_message = None
         if reasoning or content or tail:
             tail_message = delta(content=content, reasoning=(reasoning or "") + (tail or "") or None)
 
-        parsed = (process_tool_calls(wrap(answer, self.module, self.tools), self.module, self.tools)
-                  if self.module else None)
+        parsed = (process_tool_calls(wrap(answer, self.module, self.tools),
+                                     self.module, self.tools) if self.module else None)
         calls_out = parsed.calls if parsed else []
         reason = "tool_calls" if calls_out else "stop"
         calls, warning = [], ""
@@ -209,5 +228,21 @@ class StreamParser:
                 calls = self.calls.finish(calls_out) if self.calls else calls_out
             except ValueError as e:
                 warning = str(e)
+        if self.held or self.pending:
+            # a call the run cut short: the parser never saw it close, so say so -- the text is
+            # already in the answer, and the calls that did parse stand
+            held = self._flush_held()
+            warning = f"held call the parser did not close: {held[:120]!r}"
+            if held:
+                tail_message = delta(content=((tail_message.content or "") + held
+                                              if tail_message else held))
+                reason = "tool_calls"
         return StreamFinish(tail=tail_message, calls=calls, all_calls=calls_out,
                             reason=reason, warning=warning)
+
+    def _flush_held(self) -> str:
+        """The text a call the run cut short left held, with the markers stripped: what the model
+        wrote between the call's opener and wherever it stopped."""
+        text = self.held + self.pending
+        self.held = self.pending = ""
+        return _answer(text, self.module) or ""

@@ -73,6 +73,7 @@ HELP = {
     "reasoning_effort": "the thinking level to hand the template",
     "thinking_budget": "thinking tokens before the end marker is forced",
     "preserve_thinking": "keep earlier thinking blocks in the history",
+    "raw_response": "return the model's raw text: no thinking split, no tool-call parsing",
 }
 
 
@@ -136,6 +137,8 @@ class Settings:
     reasoning_effort: Optional[str] = None
     thinking_budget: Optional[int] = None
     preserve_thinking: Optional[bool] = None
+    # return the model's raw text, unparsed
+    raw_response: bool = False
 
     # the thinking settings the chat template reads, in template order
     TEMPLATE = ("enable_thinking", "thinking_mode", "reasoning_effort", "preserve_thinking")
