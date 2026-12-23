@@ -27,6 +27,7 @@ Each is shown as the call body, between the parser's call markers::
     <invoke name="NAME">\n<parameter name="K">V</parameter>\n</invoke>
     <function_call>\n<name>NAME</name>\n<arguments>{"K": "V"}</arguments>\n</function_call>
     <function_calls>\n...a call...\n</function_calls>            a wrapper the parser does not read
+    [{"name": "NAME", "input": {"K": "V"}}]             calls as JSON, no tags at all
 
 Any of them may close with the tool's name instead of ``</function>``, may leave the last parameter
 unclosed, and may carry no arguments at all -- a call with a declared name and nothing else is a
@@ -203,12 +204,42 @@ def _improvised(body: str, tools):
             match = _NAME_LINE.search(text)
             if match:
                 name, text = match.group(1), text[:match.start()] + text[match.end():]
+    calls = _json_calls(text, tools)
+    if calls:
+        return calls[0] if len(calls) == 1 else calls
     args = _json_object(text) or _xml_args(text) or _lone_value(text, tools, name)
     if args is None and name:
         return {"name": name, "arguments": {}}   # a declared name in a call tag is a call, with
     if args is None:
         return None
     return {"name": name or _infer_name(args, tools), "arguments": args}
+
+
+_JSON_ARRAY = re.compile(r"\[.*\]", re.DOTALL)
+
+
+def _json_calls(text: str, tools):
+    """Calls written as JSON -- ``[{"name": N, "input": {...}}, ...]``, or one such object. The
+    arguments key is the model's own: input, arguments and parameters all appear. Only a declared
+    tool counts, so prose that happens to be JSON is not a call."""
+    for pattern in (_JSON_ARRAY, _JSON_OBJ):
+        match = pattern.search(text)
+        if match is None:
+            continue
+        try:
+            value = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            continue
+        entries = value if isinstance(value, list) else [value]
+        calls = [{"name": entry["name"].strip(),
+                  "arguments": entry.get("input") or entry.get("arguments")
+                  or entry.get("parameters") or {}}
+                 for entry in entries
+                 if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+                 and entry["name"].strip() in _names(tools)]
+        if calls:
+            return calls
+    return []
 
 
 def _xml_args(text: str):
@@ -410,6 +441,13 @@ class Wrapper:
             out = self.buf[:m.end()]
             self.buf = self.buf[m.end():]
             self.state = "closing"
+            return out
+        if last:
+            # the run ended inside the call: close it, so what was written is delivered rather
+            # than held. A call the run cut short mid-value still parses -- the parser reads an
+            # unclosed last parameter
+            out, self.buf = self.buf + self.end, ""
+            self.state = "text"
             return out
         return self._flush(last)
 

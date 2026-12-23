@@ -72,6 +72,12 @@ FORMATS = {
     "function-body": ("<function_calls>\n<function>read_file</function>\n"
                       '<parameter name="path">README.md</parameter>\n</function_calls>',
                       [("read_file", ARG)]),
+    "json-array": ('[\n  {"name": "read_file", "input": {"path": "README.md"}}\n]',
+                   [("read_file", ARG)]),
+    "json-object": ('{"name": "read_file", "arguments": {"path": "README.md"}}',
+                    [("read_file", ARG)]),
+    "json-parameters": ('[{"name": "read_file", "parameters": {"path": "README.md"}}]',
+                        [("read_file", ARG)]),
     "lone-value": ("<function=read_file>\nREADME.md\n</function>", [("read_file", ARG)]),
     "lone-value-fc": ("<function_calls=read_file>\nREADME.md\n</function>", [("read_file", ARG)]),
     "wrapper": ("<function_calls>\n<function=read_file>\n<parameter=path>\nREADME.md\n"
@@ -154,6 +160,22 @@ def test_two_calls_in_one_turn(size):
 
 
 @pytest.mark.parametrize("size", CHUNKS)
+def test_two_json_calls_in_one_turn(size):
+    """A JSON array of two calls: both arrive, with their arguments."""
+    text = (LEAD + OPEN + "\n["
+            + '{"name": "read_file", "input": {"path": "a"}}, '
+            + '{"name": "read_file", "input": {"path": "b"}}]\n' + CLOSE)
+    parser = parse.StreamParser(Tok(), TOOLS, "", {})
+    chunks = _chunks(text, size)
+    for i, chunk in enumerate(chunks):
+        parser.feed(chunk, last=(i == len(chunks) - 1))
+    finish = parser.finish(text)
+    assert _calls(finish) == [("read_file", '{"path": "a"}'),
+                              ("read_file", '{"path": "b"}')], (size, _calls(finish))
+    assert finish.warning == "", (size, finish.warning)
+
+
+@pytest.mark.parametrize("size", CHUNKS)
 def test_prose_after_a_call_is_the_answer(size):
     """A call, then the model's end marker, then prose: the marker opens nothing."""
     text = (LEAD + OPEN + "\n<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n"
@@ -171,12 +193,18 @@ def test_prose_after_a_call_is_the_answer(size):
 
 
 @pytest.mark.parametrize("size", CHUNKS)
-def test_a_call_cut_short_is_surfaced(size):
-    """A call the run never finished: the markup is surfaced as text, with a warning."""
+def test_a_call_cut_short_is_still_delivered(size):
+    """A call the run cut short: the end of the run closes it, so the call is delivered and no
+    markup is left in the answer."""
     text = LEAD + OPEN + "\n<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n"
     parser = parse.StreamParser(Tok(), TOOLS, "", {})
-    for i, chunk in enumerate(_chunks(text, size)):
-        parser.feed(chunk, last=(i == len(text) - 1))
+    contents = []
+    chunks = _chunks(text, size)
+    for i, chunk in enumerate(chunks):
+        message = parser.feed(chunk, last=(i == len(chunks) - 1))
+        if message is not None:
+            contents.append(message.content or "")
     finish = parser.finish(text)
-    assert finish.warning.startswith("held call"), (size, finish.warning)
-    assert finish.tail is not None and finish.tail.content, size
+    assert _calls(finish) == [("read_file", ARG)], (size, _calls(finish))
+    assert finish.warning == "", (size, finish.warning)
+    assert "".join(contents).strip() == LEAD.strip(), (size, contents)

@@ -307,13 +307,14 @@ def test_an_answer_that_is_only_a_call_has_no_content():
     assert [c["function"]["name"] for c in finish.all_calls] == ["read_file"]
 
 
-def test_a_held_call_is_surfaced_not_dropped():
-    # a call the run cut short -- the opener written, the close never arrives -- is surfaced as
-    # content with a warning, never dropped silently
+def test_a_call_the_run_cut_short_is_still_a_call():
+    # the opener written, the close never arrives: the run's end closes the call, so it is
+    # delivered with what it had, and no markup is left in the answer
     text = "The user wants the file read.\n" + CALL_OPEN + "\n<function=read_file>\n"
     contents, reasonings, args, finish = _feed(text, _chunks(text, 1))
-    assert finish.warning.startswith("held call"), finish.warning
-    assert finish.tail is not None and finish.tail.content, "the held text must surface"
+    assert [c["function"]["name"] for c in finish.all_calls] == ["read_file"], finish.all_calls
+    assert finish.warning == "", finish.warning
+    assert "".join(contents).strip() == "The user wants the file read.", contents
 
 
 def test_raw_response_returns_the_model_text_unparsed():
