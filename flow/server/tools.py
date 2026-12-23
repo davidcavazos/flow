@@ -20,7 +20,7 @@ Each is shown as the call body, between the parser's call markers::
     <function_calls=NAME>\nV\n</function>                      the same, the wrapper spelling
     <function=NAME> {"K": "V"} </function>            arguments as inline JSON, the name on the tag
     <function>\n{"K": "V"}\n</function>                       inline JSON, no name on the tag
-    <function>NAME</function>                              a name between tags, no arguments
+    <function>NAME</function>                    a name between tags, the equals sign dropped
     <NAME>\n{"K": "V"}\n</NAME>                           the tool's own name as a tag
     NAME\n{"K": "V"}\n</NAME>                             a name on its own line
     NAME>\n{"K": "V"}\n</NAME>                          the same, the tag left open
@@ -122,6 +122,18 @@ _FIRST_LINE = re.compile(r"^\s*(\S.*?)\s*$", re.MULTILINE)
 _PARAMETER = re.compile(r"<parameter\b")
 _PARAMETER_CLOSE = re.compile(r"</parameter\s*>")
 _PARTIAL_TAG = re.compile(r"</?\w*$")
+
+
+# a name written between tags is the parser's own spelling with the equals sign dropped
+_INLINE_NAME = re.compile(r"<function>\s*([^<\n]+)\s*</function>")
+
+
+def _inline(text: str, names) -> str:
+    """``<function>NAME</function>`` written as ``<function=NAME>``, so the call has one shape.
+    The streaming parser reads the equals spelling; anything else is left alone."""
+    return _INLINE_NAME.sub(
+        lambda m: f"<function={m.group(1).strip()}>" if m.group(1).strip() in names else m.group(0),
+        text)
 
 
 def _closer(tools):
@@ -337,6 +349,7 @@ class Wrapper:
         self.start, self.end = start or "", end or ""
         self.pat = _opener(tools)
         self.closer = _closer(tools)
+        self.names = _names(tools)
         self.holdables = [p for p in (self.start, self.end, CLOSE) if p]
         self.holdables += [pre + n + suf for n in _names(tools) for pre, suf in OPENERS]
         self.holdables += ["</invoke>"] + list(FUNCTION_CALLS)
@@ -345,7 +358,9 @@ class Wrapper:
         self.in_parameter = False    # inside a parameter's value: its tags are not the call's
 
     def feed(self, text, last=False):
-        self.buf += text or ""
+        # a name written between tags is the parser's spelling with the equals sign dropped, and
+        # the close scan would read it as the call's close -- so it is put back first
+        self.buf = _inline(self.buf + (text or ""), self.names)
         out = []
         while True:
             before, bstate = self.buf, self.state
@@ -442,10 +457,16 @@ class Wrapper:
         if last:
             out, self.buf = self.buf, ""
             return out
-        held = self._held()
+        held = max(self._held(), self._held_name(), key=len)
         out = self.buf[:len(self.buf) - len(held)]
         self.buf = held
         return out
+
+    def _held_name(self):
+        """A ``<function>NAME</function>`` that has not closed yet: it is rewritten into the
+        parser's own spelling as one piece, so the half of it must not be emitted."""
+        at = self.buf.rfind("<function>")
+        return self.buf[at:] if at >= 0 and "</function>" not in self.buf[at:] else ""
 
     def _held(self):
         """The longest suffix of the buffer that could still grow into a marker -- it must not be

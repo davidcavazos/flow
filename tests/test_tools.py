@@ -69,6 +69,9 @@ FORMATS = {
     "function-call": ("<function_call>\n<name>read_file</name>\n"
                       '<arguments> {"path": "README.md"} </arguments>\n</function_call>',
                       [("read_file", ARG)]),
+    "function-body": ("<function_calls>\n<function>read_file</function>\n"
+                      '<parameter name="path">README.md</parameter>\n</function_calls>',
+                      [("read_file", ARG)]),
     "lone-value": ("<function=read_file>\nREADME.md\n</function>", [("read_file", ARG)]),
     "lone-value-fc": ("<function_calls=read_file>\nREADME.md\n</function>", [("read_file", ARG)]),
     "wrapper": ("<function_calls>\n<function=read_file>\n<parameter=path>\nREADME.md\n"
@@ -110,13 +113,19 @@ def test_a_format_streams_whole(name, size):
     body, expected = FORMATS[name]
     text = LEAD + OPEN + "\n" + body + "\n" + CLOSE
     parser = parse.StreamParser(Tok(), TOOLS, "", {})
-    contents = []
-    for i, chunk in enumerate(_chunks(text, size)):
-        message = parser.feed(chunk, last=(i == len(_chunks(text, size)) - 1))
-        if message is not None:
-            contents.append(message.content or "")
+    contents, streamed = [], []
+    chunks = _chunks(text, size)
+    for i, chunk in enumerate(chunks):
+        message = parser.feed(chunk, last=(i == len(chunks) - 1))
+        if message is None:
+            continue
+        contents.append(message.content or "")
+        streamed += message.tool_calls or []
     finish = parser.finish(text)
     assert _calls(finish) == expected, (name, size, _calls(finish))
+    # what streamed is what the client keeps: the arguments have to be there, not only at the end
+    args = "".join(c["function"].get("arguments", "") for c in streamed)
+    assert args == "".join(a for _, a in expected), (name, size, args)
     assert finish.warning == "", (name, size, finish.warning)
     assert "".join(contents).strip() == LEAD.strip(), (name, size, contents)
 
