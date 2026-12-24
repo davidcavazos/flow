@@ -150,6 +150,9 @@ def verify(spec) -> list:
     """The gaps this file's placement has, empty when every tensor lands, every module is fed, and
     every fact the file states is consumed. Nothing is loaded."""
     from ..formats.gguf import models as gguf_models
+    if spec.format != "gguf":
+        return []     # an MLX checkpoint is already in mlx-vlm's own spelling; mlx-vlm maps the
+                      # names, so there is no file->tree landing for this phase to check
     module = gguf_models.get(spec.arch)
     if not spec.model_type or spec.gaps:
         return []                                      # the module could not be named: already a gap
