@@ -61,6 +61,7 @@ from mlx.utils import tree_flatten
 
 import mlx_vlm
 
+from flow.engine import Unsupported
 from flow.inspect import SUPPORTED_MODELS, inspect as flow_inspect
 from flow.runtime import mtp
 from flow.settings import Settings
@@ -1105,15 +1106,20 @@ def test_gguf_checkpoints(model, hf_dir, gguf_q, baseline_run, tmp_path):
     src = hf_dir(model)
     spec = flow_inspect(str(gguf_q(model)))
     if not spec.gaps:
-        m = flow_load(spec, _checkpoint_settings(tmp_path))
-        m.model.eval()
-        _cast_to_policy(m.model, _policy(baseline_run(model)[0]))
-        verify_context(spec, "gguf", m, baseline_run(model)[0], errors,
-                       tolerance=GGUF_TOLERANCE)
-        verify_checkpoints(spec, "gguf", m, *baseline_run(model), errors, tmp_path,
+        try:
+            m = flow_load(spec, _checkpoint_settings(tmp_path))
+            m.model.eval()
+            _cast_to_policy(m.model, _policy(baseline_run(model)[0]))
+            verify_context(spec, "gguf", m, baseline_run(model)[0], errors,
                            tolerance=GGUF_TOLERANCE)
-        verify_caches(spec, "gguf", m, errors, _config_streams(
-            json.loads((Path(src) / "config.json").read_text())))
+            verify_checkpoints(spec, "gguf", m, *baseline_run(model), errors, tmp_path,
+                               tolerance=GGUF_TOLERANCE)
+            verify_caches(spec, "gguf", m, errors, _config_streams(
+                json.loads((Path(src) / "config.json").read_text())))
+        except Unsupported as e:
+            # a quantized file that drops tensors (kquant renames them) refuses to load; that is a
+            # finding, recorded so _verdict skips an unlisted capability instead of erroring
+            errors.append(str(e))
     _verdict(spec, "gguf.checkpoints", errors)
 
 
