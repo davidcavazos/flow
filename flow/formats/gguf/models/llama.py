@@ -4,25 +4,19 @@ the builder derives for any architecture, plus what only llama's files need."""
 import math
 
 from .. import header
+from .dense import DENSE_DECODER
 
 # what the file cannot state, at the values llama has always used
 DEFAULTS = {"hidden_act": "silu", "rms_norm_eps": 1e-6}
 
+# the rope tensor states llama3 scaling (fix_config reads it); it is a fact, not a weight
+FACTS = ("rope_freqs.weight",)
+
 # llama 3's turn end; llama 2's is "</s>", which no file flow serves states
 CHECKPOINT_CLOSE = "<|eot_id|>"
 
-# file name -> mlx-vlm tree path
-NAME_MAP = {".attn_q.weight": ".self_attn.q_proj.weight",
-            ".attn_k.weight": ".self_attn.k_proj.weight",
-            ".attn_v.weight": ".self_attn.v_proj.weight",
-            ".attn_output.weight": ".self_attn.o_proj.weight",
-            ".attn_q_norm.weight": ".self_attn.q_norm.weight",
-            ".attn_k_norm.weight": ".self_attn.k_norm.weight",
-            ".attn_norm.weight": ".input_layernorm.weight",
-            ".ffn_gate.weight": ".mlp.gate_proj.weight",
-            ".ffn_up.weight": ".mlp.up_proj.weight",
-            ".ffn_down.weight": ".mlp.down_proj.weight",
-            ".ffn_norm.weight": ".post_attention_layernorm.weight"}
+# file name -> mlx-vlm tree path: the decoder skeleton plus llama's post-attention norm spelling
+NAME_MAP = {**DENSE_DECODER, ".ffn_norm.weight": ".post_attention_layernorm.weight"}
 
 # the converter interleaves each head's Q and K rows for its rope kernel (conversion/llama.py,
 # LlamaModel.permute); the tree wants HF's order. Q is split by head count, K by key-head count.

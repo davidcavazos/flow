@@ -6,6 +6,8 @@ the two disagree on. The config: what the file states about the gated-delta bloc
 top of the shape the generic path derives for any architecture.
 """
 
+from .dense import DENSE_DECODER
+
 # mlx-vlm's module is the wrapper (vision plus a nested text config), not the text config the
 # GGUF builder names
 MODEL_TYPE = "qwen3_5"
@@ -13,16 +15,9 @@ MODEL_TYPE = "qwen3_5"
 # the marker the template ends every turn with -- the boundary a checkpoint is taken at
 CHECKPOINT_CLOSE = "<|im_end|>"
 
-# file suffix -> mlx-vlm module path, for the numbered per-layer tensors
-NAME_MAP = {
-    ".attn_q.weight": ".self_attn.q_proj.weight",
-    ".attn_k.weight": ".self_attn.k_proj.weight",
-    ".attn_v.weight": ".self_attn.v_proj.weight",
-    ".attn_output.weight": ".self_attn.o_proj.weight",
-    ".attn_q_norm.weight": ".self_attn.q_norm.weight",
-    ".attn_k_norm.weight": ".self_attn.k_norm.weight",
-    ".attn_norm.weight": ".input_layernorm.weight",
-    ".post_attention_norm.weight": ".post_attention_layernorm.weight",
+# file suffix -> mlx-vlm module path, for the numbered per-layer tensors: the decoder skeleton plus
+# the gated-delta block and the MoE block
+NAME_MAP = {**DENSE_DECODER,
     # the gated-delta block
     ".attn_qkv.weight": ".linear_attn.in_proj_qkv.weight",
     ".attn_gate.weight": ".linear_attn.in_proj_z.weight",
@@ -33,10 +28,6 @@ NAME_MAP = {
     ".ssm_beta.weight": ".linear_attn.in_proj_b.weight",
     ".ssm_a": ".linear_attn.A_log",
     ".ssm_dt.bias": ".linear_attn.dt_bias",
-    # the dense FFN
-    ".ffn_gate.weight": ".mlp.gate_proj.weight",
-    ".ffn_up.weight": ".mlp.up_proj.weight",
-    ".ffn_down.weight": ".mlp.down_proj.weight",
     # the MoE block: the router, the stacked experts, the shared expert
     ".ffn_gate_inp.weight": ".mlp.gate.weight",
     ".ffn_gate_inp_shexp.weight": ".mlp.shared_expert_gate.weight",

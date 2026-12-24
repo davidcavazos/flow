@@ -12,6 +12,12 @@ from . import qwen35moe
 ARCH = "qwen4exp"
 MODEL_TYPE = "qwen4_moe"
 
+# module paths the file does not feed: the PLE embedding's per-head bookkeeping is config-backed
+# (the metadata states ple.layer_multipliers / head_offsets / head_vocab_sizes), not a weight
+BACKED = ("ple.ple_embedding.layer_multipliers",
+          "ple.ple_embedding.ngram_heads_offsets",
+          "ple.ple_embedding.ngram_heads_vocab_sizes")
+
 # keys the GGUF cannot state, at HF's own defaults (mlx-vlm's dataclass requires them)
 DEFAULTS = {"output_gate_type": "sigmoid", "split_ngram_parts": 128, "indexer_kv_heads": 1,
             "rope_parameters": {"rope_type": "default"}}

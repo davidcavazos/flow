@@ -30,6 +30,7 @@ def inspect(model) -> ModelSpec:
     sizes(spec)
     verify_tokenizer(spec, plugin)
     verify_module(spec)
+    verify_placement(spec)
     mark_supported(spec)
     return spec
 
@@ -85,6 +86,15 @@ def verify_tokenizer(spec: ModelSpec, plugin) -> None:
         spec.tokenizer = plugin.build_tokenizer(spec)
     except Exception as e:
         spec.gaps.append(f"tokenizer: {type(e).__name__}: {e}")
+
+
+def verify_placement(spec: ModelSpec) -> None:
+    """Would the file load into the tree it claims? Cross-checks the tensors against the tree's
+    parameter paths (a skeleton build), the modules against the tensors, and the config against the
+    facts the file states -- from the header alone. A gap here is a model that will not load
+    correctly, so it is not supported."""
+    from .runtime import placement
+    spec.gaps += placement.verify(spec)
 
 
 def verify_module(spec: ModelSpec) -> None:

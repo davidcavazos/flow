@@ -4,33 +4,30 @@ The file writes the routed experts as one fused tensor per layer, ``ffn_gate_up_
 gate and up stacked along the middle axis; the tree keeps them as two. ``SPLIT`` cuts it apart.
 """
 
+from .dense import DENSE_DECODER
+
 MODEL_TYPE = "gemma4"
 
 # keys the file does not state, at the values gemma has always used: K and V are one projection,
 # and the dense MLP is not double-wide
 DEFAULTS = {"attention_k_eq_v": True, "use_double_wide_mlp": False}
 
+# tensors that state a config value rather than a weight: the rope tensor is consumed by
+# fix_config, never loaded as a parameter (placement.verify excludes it from the landing check)
+FACTS = ("rope_freqs.weight",)
+# the rope tensor's partial rotary factor must agree with the config (placement.verify checks it)
+ROPE_PARTIAL_FROM_TENSOR = True
+
 # the marker the template ends every turn with
 CHECKPOINT_CLOSE = "<end_of_turn>"
 
 # file suffix -> mlx-vlm module path, for the numbered per-layer tensors
-NAME_MAP = {
-    ".attn_q.weight": ".self_attn.q_proj.weight",
-    ".attn_k.weight": ".self_attn.k_proj.weight",
-    ".attn_v.weight": ".self_attn.v_proj.weight",
-    ".attn_output.weight": ".self_attn.o_proj.weight",
-    ".attn_q_norm.weight": ".self_attn.q_norm.weight",
-    ".attn_k_norm.weight": ".self_attn.k_norm.weight",
-    ".attn_norm.weight": ".input_layernorm.weight",
-    ".post_attention_norm.weight": ".post_attention_layernorm.weight",
+NAME_MAP = {**DENSE_DECODER,
     ".pre_ffw_norm_2.weight": ".pre_feedforward_layernorm_2.weight",
     ".post_ffw_norm.weight": ".post_feedforward_layernorm.weight",
     ".post_ffw_norm_1.weight": ".post_feedforward_layernorm_1.weight",
     ".post_ffw_norm_2.weight": ".post_feedforward_layernorm_2.weight",
     ".ffn_norm.weight": ".pre_feedforward_layernorm.weight",
-    ".ffn_gate.weight": ".mlp.gate_proj.weight",
-    ".ffn_up.weight": ".mlp.up_proj.weight",
-    ".ffn_down.weight": ".mlp.down_proj.weight",
     ".ffn_gate_inp.weight": ".router.proj.weight",
     # the router's two scales, which the file writes beside the tensors they scale
     ".ffn_gate_inp.scale": ".router.scale",
@@ -66,6 +63,23 @@ def split_axis(suffix: str) -> int:
 def split_rows(suffix: str, config: dict) -> int:
     """One landing's share of the fused stack: half of it is the gate, half the up."""
     return config["moe_intermediate_size"]
+
+
+def fix_config(config: dict, metadata: dict, spec) -> dict:
+    """The partial rotary factor the metadata cannot state lives in the rope tensor: ``rope_freqs``
+    holds one factor per band -- 1.0 where the band rotates, a sentinel where it does not -- and the
+    share of active bands is the factor. Full attention uses proportional rope with it; the sliding
+    layers use default rope and rotate every band."""
+    from ..header import values
+    ref = next((r for r in spec.tensors.values() if r.name.endswith("rope_freqs.weight")), None)
+    if ref is None or ref.dtype != "float32":
+        return config
+    factors = values(ref)
+    factor = sum(1 for v in factors if v == 1.0) / len(factors)
+    full = (config.get("rope_parameters") or {}).get("full_attention")
+    if isinstance(full, dict):
+        full["partial_rotary_factor"] = factor
+    return config
 
 
 KEYS = {"num_kv_shared_layers": "attention.shared_kv_layers",
