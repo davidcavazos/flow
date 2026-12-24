@@ -1,170 +1,172 @@
-"""Generate tiny random checkpoints from mlx-vlm's own config and tree, so the supported-model
-tests need no external tiny-random download.
+"""Generate tiny random checkpoints from transformers, so the supported-model tests need no
+external tiny-random download and no per-architecture name mapping.
 
-The tree mlx-vlm builds is saved under the HF names the llama.cpp converter reads (the inverse of
-flow's name map), with a synthetic tokenizer: the tests compare logits on token ids, so a gibberish
-vocab is enough as long as flow and the baseline share it. A generated checkpoint is a real model
-of the same architecture at test scale -- same transforms (reorder, expert fusion, ngram sharding),
-same tree -- so it exercises the GGUF and quantized paths the tiny-random files exercise.
+transformers' runtime ``state_dict`` already carries the HF weight names (``experts.gate_up_proj``,
+``shard_N``, ``model.language_model.*``), so a generated checkpoint is converter-ready with no
+tree->HF rewriting. The config is transformers' own (``AutoConfig.for_model``), shrunk to test
+scale. The tokenizer is synthetic: the tests compare logits on token ids, so a gibberish vocab is
+enough as long as flow and the baseline share it.
 
-Per architecture, ``ARCHES`` states how to shrink mlx-vlm's config and how the tree's parameter
-names map to the HF names; everything else is shared.
+What stays per architecture (``ARCHES``) is only what transformers cannot derive: the model class,
+the converter's ``architectures`` name, the tiny model's structural shape (expert count, layer
+types, PLE layer), the MTP attach (transformers has no MTP for these), and the PLE shard expansion.
 """
 
-import dataclasses
-import importlib
 import json
-import re
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
 import torch
-from mlx.utils import tree_flatten
 from safetensors.torch import save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
+from transformers import (AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText,
+                          set_seed)
 
-from flow.runtime import tree
+# width-like config keys a tiny model shrinks; structure keys (expert count, layer types, PLE) are
+# set per arch below, after this, so they win
+WIDTHS = ("hidden_size", "intermediate_size", "moe_intermediate_size",
+          "shared_expert_intermediate_size", "head_dim", "vocab_size", "max_position_embeddings",
+          "linear_key_head_dim", "linear_value_head_dim", "ple_embed_dim", "ngram_vocab_size_base")
 
-# config-backed buffers: integer tensors the config states, not weights -- saved with the tree's
-# own (config-derived) values and dtype, never randomized
+# config-backed buffers: integer tensors the config states, not weights -- left at the tree's
+# values, never randomized
 BACKED = ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")
 
-# the shrunk dimensions a tiny model uses, by config key. Structure keys (layer count, expert
-# count, shard count, layer types) are set per arch below; widths are shrunk so the tree is small.
-WIDTHS = {"hidden_size": 8, "intermediate_size": 32, "moe_intermediate_size": 128,
-          "shared_expert_intermediate_size": 128, "head_dim": 64, "vocab_size": 512,
-          "max_position_embeddings": 1024, "linear_key_head_dim": 32, "linear_value_head_dim": 32,
-          "ple_embed_dim": 16, "ngram_vocab_size_base": 512}
 
-
-def _qwen4_map(name: str) -> str | None:
-    """mlx-vlm tree path -> HF name. Expert stacks are fused (gate+up on axis 1), the ngram table
-    is spelled ``shard_N`` (not ``shards.N``), and the wrapper prefix is HF's. Returns None for
-    names handled by the expert fusion pass."""
-    if name == "language_model.lm_head.weight":
-        return "lm_head.weight"
-    n = name
-    if n.startswith("language_model.model."):
-        n = "model.language_model." + n[len("language_model.model."):]
-    return re.sub(r"\.shards\.(\d+)\.weight", r".shard_\1.weight", n)
-
-
-def _llama_map(name: str) -> str:
-    """llama's tree nests under ``language_model.`` but the HF checkpoint does not; strip it."""
-    return name[len("language_model."):] if name.startswith("language_model.") else name
+def _qwen4_mtp(model, config) -> None:
+    """Attach the MTP head transformers lacks: two projections, two pre-fusion norms, one QSA
+    decoder layer and the shared hyper-connection mixer (the source checkpoint's own structure)."""
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextRMSNorm
+    backbone = model.model.language_model
+    tc = backbone.config
+    width = tc.hidden_size
+    model.mtp = torch.nn.ModuleDict({
+        "fc_embedding": torch.nn.Linear(width, width, bias=False, dtype=torch.bfloat16),
+        "fc_hidden": torch.nn.Linear(width, width, bias=False, dtype=torch.bfloat16),
+        "pre_fc_norm_embedding": Qwen4MoeTextRMSNorm(width, eps=tc.rms_norm_eps).to(torch.bfloat16),
+        "pre_fc_norm_hidden": Qwen4MoeTextRMSNorm(width * tc.hc_count, eps=tc.rms_norm_eps).to(torch.bfloat16),
+        "layers": torch.nn.ModuleList([deepcopy(backbone.layers[-1])]),
+        "hyper_connection_mixer": deepcopy(backbone.hyper_connection_mixer),
+    })
 
 
 ARCHES = {
     "qwen4_moe": {
-        "config": "mlx_vlm.models.qwen4_moe.config",
-        "arch": "qwen4exp",                       # flow's GGUF architecture name
-        "architectures": ["Qwen4MoeForConditionalGeneration"],  # the converter's registered name
+        "model": AutoModelForImageTextToText,
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
         "structure": {"num_hidden_layers": 8, "num_attention_heads": 16, "num_key_value_heads": 2,
-                      "linear_num_key_heads": 4, "linear_num_value_heads": 8, "num_experts": 32,
-                      "num_experts_per_tok": 8, "hc_lowrank": 4, "split_ngram_parts": 128,
-                      "ple_layer_ids": [2],
+                      "head_dim": 64, "linear_num_key_heads": 4, "linear_num_value_heads": 8,
+                      "linear_key_head_dim": 32, "linear_value_head_dim": 32, "num_experts": 32,
+                      "num_experts_per_tok": 8, "moe_intermediate_size": 128,
+                      "shared_expert_intermediate_size": 128, "hc_lowrank": 4, "ple_embed_dim": 16,
+                      "ngram_vocab_size_base": 512, "split_ngram_parts": 128, "ple_layer_ids": [2],
                       "eos_token_id": 1, "bos_token_id": 0, "pad_token_id": 2,
                       "layer_types": (["linear_attention"] * 3 + ["indexed_attention"]) * 2},
-        "map": _qwen4_map,
-        "fuse_experts": True,                     # switch_mlp.{gate,up}_proj -> experts.gate_up_proj
+        "mtp": _qwen4_mtp,
+        "ple_shards": 128,
+        # fields mlx-vlm's config requires that transformers' does not state: the output gate and
+        # the full rope block (mrope section, partial rotary) the MTP drafter validates strictly
+        "patch": {"output_gate_type": "sigmoid",
+                  "rope_parameters": {"mrope_interleaved": True, "mrope_section": [3, 3, 2],
+                                      "partial_rotary_factor": 0.25, "rope_theta": 10000000,
+                                      "type": "default", "rope_type": "default"}},
     },
     "llama": {
-        "config": "mlx_vlm.models.llama.config",
-        "arch": "llama",
+        "model": AutoModelForCausalLM,
         "architectures": ["LlamaForCausalLM"],
-        "flat": True,                             # a flat config, not a text/vision wrapper
-        "structure": {"model_type": "llama", "rms_norm_eps": 1e-5, "num_hidden_layers": 2,
-                      "num_attention_heads": 4, "num_key_value_heads": 2},
-        "map": _llama_map,
+        "structure": {"num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+                      "rms_norm_eps": 1e-5},
+        "mtp": None,
+        "ple_shards": None,
     },
 }
 
 
-def _config(arch: str, spec: dict) -> dict:
-    """mlx-vlm's own config dataclass for the architecture, shrunk to test scale."""
-    mod = importlib.import_module(f"{spec['config']}")
-    text = {**WIDTHS, **spec["structure"]}
-    if spec.get("flat"):
-        mc = mod.ModelConfig(**{k: v for k, v in text.items()
-                                if k in {f.name for f in dataclasses.fields(mod.ModelConfig)}})
-    else:
-        tc = mod.TextConfig(**{k: v for k, v in text.items()
-                               if k in {f.name for f in dataclasses.fields(mod.TextConfig)}})
-        mc = mod.ModelConfig(text_config=tc)
-    d = dataclasses.asdict(mc)
-
-    def clean(section):
-        # transformers validates its config dataclasses strictly and rejects None for a typed field;
-        # drop the None values so each falls back to the dataclass default
-        return {k: (clean(v) if isinstance(v, dict) else v) for k, v in section.items()
-                if v is not None}
-    d = clean(d)
-    d["tie_word_embeddings"] = False              # qwen4 keeps a separate lm_head
-    d["architectures"] = spec["architectures"]
-    d["model_type"] = spec["config"].split(".")[-2]
-    return d
+def _config(model_type: str, spec: dict):
+    """transformers' own config for the architecture, shrunk to test scale."""
+    cfg = AutoConfig.for_model(model_type)
+    section = getattr(cfg, "text_config", cfg)
+    for target in (section, cfg):
+        for key in WIDTHS:
+            if hasattr(target, key):
+                setattr(target, key, 8)
+    for key, value in spec["structure"].items():
+        setattr(section, key, value)
+    cfg.architectures = spec["architectures"]
+    return cfg
 
 
-def _init(name: str, value) -> torch.Tensor:
+def _init(model) -> None:
     """Random weights with the few conventions the transforms need: ``A_log`` zeroed (its
     ``log_negate`` would NaN otherwise), config-backed buffers left at the tree's values."""
-    a = np.array(value)
-    if any(b in name for b in BACKED):
-        return torch.from_numpy(a)
-    if name.endswith("A_log"):
-        a[:] = 0
-    elif name.endswith("dt_bias"):
-        a[:] = 1
-    elif name.endswith("bias"):
-        a[:] = 0
-    else:
-        a[:] = np.random.default_rng(42).normal(0, 0.02, a.shape)
-    return torch.from_numpy(a).to(torch.bfloat16)
+    with torch.no_grad():
+        for name, param in sorted(model.named_parameters()):
+            if any(b in name for b in BACKED):
+                continue
+            if name.endswith("A_log"):
+                param.zero_()
+            elif name.endswith("dt_bias"):
+                param.fill_(1)
+            elif "norm" in name and name.endswith("weight"):
+                param.fill_(1 if "visual" in name or ".linear_attn.norm." in name else 0)
+            elif name.endswith("bias"):
+                param.zero_()
+            else:
+                torch.nn.init.normal_(param, mean=0, std=0.02)
+
+
+def _expand_ple(state: dict, parts: int) -> None:
+    """The PLE table is one tensor in transformers' state dict; the HF checkpoint stores it as
+    ``parts`` row shards. Cut it the way mlx-vlm's ShardedEmbedding does (divmod, first ``rem``
+    shards one row wider)."""
+    suffix = ".ple.ple_embedding.ngram_embedding.weight"
+    for name in [k for k in state if k.endswith(suffix)]:
+        table = state.pop(name)
+        rows = (table.shape[0] + parts - 1) // parts
+        prefix = name.removesuffix(".weight")
+        for part in range(parts):
+            state[f"{prefix}.shard_{part}.weight"] = table[part * rows:(part + 1) * rows].contiguous()
 
 
 def _save_tokenizer(out: Path, vocab_size: int, eos: int, bos: int, pad: int) -> None:
     """A gibberish tokenizer: ``vocab_size`` placeholder tokens, a one-line chat template, and the
     config's special ids. Shared by flow and the baseline, so the ids they compare are identical."""
     tokens = [f"<tok_{i}>" for i in range(vocab_size - 1)] + ["[UNK]"]   # max id < vocab_size
-    tok = Tokenizer(WordLevel(vocab={t: i for i, t in enumerate(tokens)}, unk_token="[UNK]"))
-    tok.save(str(out / "tokenizer.json"))
+    Tokenizer(WordLevel(vocab={t: i for i, t in enumerate(tokens)}, unk_token="[UNK]")).save(
+        str(out / "tokenizer.json"))
     (out / "tokenizer_config.json").write_text(json.dumps({
         "tokenizer_class": "PreTrainedTokenizerFast",
         "chat_template": "{% for m in messages %}{{ m['content'] }}{% endfor %}",
         "eos_token": f"<tok_{eos}>", "bos_token": f"<tok_{bos}>", "pad_token": f"<tok_{pad}>"}))
 
 
-def generate(model_type: str, out: str | Path, **overrides) -> Path:
-    """Write a tiny checkpoint for ``model_type`` (an mlx-vlm module) to ``out`` and return it."""
+def generate(model_type: str, out: str | Path, mtp: bool = False) -> Path:
+    """Write a tiny checkpoint for ``model_type`` (a transformers model type) to ``out``.
+    ``mtp`` attaches the MTP head where the architecture has one."""
     spec = ARCHES[model_type]
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     cfg = _config(model_type, spec)
-    cfg.get("text_config", cfg).update(overrides.pop("text", {}))
+    conf = cfg.to_dict()
+    section = conf.get("text_config", conf)
+    section.update(spec.get("patch", {}))
+    (out / "config.json").write_text(json.dumps(conf, indent=2))
 
-    _mod, _nested, model = tree.build(model_type, cfg, spec["arch"])
-    flat = dict(tree_flatten(model.parameters()))
+    set_seed(42)
+    model = spec["model"].from_config(cfg, dtype=torch.bfloat16)
+    if mtp and spec["mtp"]:
+        spec["mtp"](model, cfg)
+    _init(model)
 
-    state = {}
-    if spec.get("fuse_experts"):
-        for li in {int(m.group(1)) for m in
-                   (re.match(r"language_model\.model\.layers\.(\d+)\.", k) for k in flat) if m}:
-            p = f"language_model.model.layers.{li}.mlp.switch_mlp."
-            gate, up = np.array(flat[p + "gate_proj.weight"]), np.array(flat[p + "up_proj.weight"])
-            down = np.array(flat[p + "down_proj.weight"])
-            hf = f"model.language_model.layers.{li}.mlp.experts."
-            state[hf + "gate_up_proj"] = torch.from_numpy(
-                np.concatenate([gate, up], axis=1)).to(torch.bfloat16)
-            state[hf + "down_proj"] = torch.from_numpy(down).to(torch.bfloat16)
-    for name, value in flat.items():
-        if ".mlp.switch_mlp." in name:
-            continue
-        state[spec["map"](name)] = _init(name, value)
-
-    (out / "config.json").write_text(json.dumps(cfg, indent=2))
+    state = {n: v.detach().cpu().contiguous() for n, v in model.state_dict().items()}
+    if spec["ple_shards"]:
+        _expand_ple(state, spec["ple_shards"])
     save_file(state, str(out / "model.safetensors"), metadata={"format": "pt"})
-    tc = cfg.get("text_config", cfg)
-    _save_tokenizer(out, tc["vocab_size"], tc.get("eos_token_id") or 1,
-                    tc.get("bos_token_id") or 0, tc.get("pad_token_id") or 2)
+
+    section = getattr(cfg, "text_config", cfg)
+    _save_tokenizer(out, section.vocab_size, getattr(section, "eos_token_id", 1) or 1,
+                    getattr(section, "bos_token_id", 0) or 0,
+                    getattr(section, "pad_token_id", 2) or 2)
     return out
