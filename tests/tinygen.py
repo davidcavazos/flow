@@ -50,6 +50,11 @@ def _qwen4_map(name: str) -> str | None:
     return re.sub(r"\.shards\.(\d+)\.weight", r".shard_\1.weight", n)
 
 
+def _llama_map(name: str) -> str:
+    """llama's tree nests under ``language_model.`` but the HF checkpoint does not; strip it."""
+    return name[len("language_model."):] if name.startswith("language_model.") else name
+
+
 ARCHES = {
     "qwen4_moe": {
         "config": "mlx_vlm.models.qwen4_moe.config",
@@ -64,6 +69,15 @@ ARCHES = {
         "map": _qwen4_map,
         "fuse_experts": True,                     # switch_mlp.{gate,up}_proj -> experts.gate_up_proj
     },
+    "llama": {
+        "config": "mlx_vlm.models.llama.config",
+        "arch": "llama",
+        "architectures": ["LlamaForCausalLM"],
+        "flat": True,                             # a flat config, not a text/vision wrapper
+        "structure": {"model_type": "llama", "rms_norm_eps": 1e-5, "num_hidden_layers": 2,
+                      "num_attention_heads": 4, "num_key_value_heads": 2},
+        "map": _llama_map,
+    },
 }
 
 
@@ -71,9 +85,13 @@ def _config(arch: str, spec: dict) -> dict:
     """mlx-vlm's own config dataclass for the architecture, shrunk to test scale."""
     mod = importlib.import_module(f"{spec['config']}")
     text = {**WIDTHS, **spec["structure"]}
-    tc = mod.TextConfig(**{k: v for k, v in text.items() if k in
-                           {f.name for f in dataclasses.fields(mod.TextConfig)}})
-    mc = mod.ModelConfig(text_config=tc)
+    if spec.get("flat"):
+        mc = mod.ModelConfig(**{k: v for k, v in text.items()
+                                if k in {f.name for f in dataclasses.fields(mod.ModelConfig)}})
+    else:
+        tc = mod.TextConfig(**{k: v for k, v in text.items()
+                               if k in {f.name for f in dataclasses.fields(mod.TextConfig)}})
+        mc = mod.ModelConfig(text_config=tc)
     d = dataclasses.asdict(mc)
 
     def clean(section):
@@ -123,7 +141,7 @@ def generate(model_type: str, out: str | Path, **overrides) -> Path:
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     cfg = _config(model_type, spec)
-    cfg["text_config"].update(overrides.pop("text", {}))
+    cfg.get("text_config", cfg).update(overrides.pop("text", {}))
 
     _mod, _nested, model = tree.build(model_type, cfg, spec["arch"])
     flat = dict(tree_flatten(model.parameters()))
@@ -146,7 +164,7 @@ def generate(model_type: str, out: str | Path, **overrides) -> Path:
 
     (out / "config.json").write_text(json.dumps(cfg, indent=2))
     save_file(state, str(out / "model.safetensors"), metadata={"format": "pt"})
-    tc = cfg["text_config"]
+    tc = cfg.get("text_config", cfg)
     _save_tokenizer(out, tc["vocab_size"], tc.get("eos_token_id") or 1,
                     tc.get("bos_token_id") or 0, tc.get("pad_token_id") or 2)
     return out
