@@ -1159,3 +1159,29 @@ def test_gguf_vision(model, hf_dir, gguf, vision_baseline):
         m.model.eval()
         verify_vision(spec, fmt, m.model, vision_baseline(model), errors)
     _verdict(spec, fmt, errors)
+
+
+# --------------------------------------------------------------------------- regressions
+
+@pytest.mark.models
+def test_gemma4_rope_derived_from_tensor(gguf):
+    """gemma4's partial rotary factor is read from rope_freqs.weight (the share of active bands),
+    not hardcoded: the file states it and the config must agree."""
+    from flow.formats.gguf import header
+    main, _mmproj = gguf("gemma-4-moe")
+    spec = flow_inspect(str(main))
+    ref = next(r for r in spec.tensors.values() if r.name.endswith("rope_freqs.weight"))
+    values = header.values(ref)
+    expected = sum(1 for v in values if v == 1.0) / len(values)
+    t = spec.config.get("text_config", spec.config)
+    got = (t.get("rope_parameters") or {}).get("full_attention", {}).get("partial_rotary_factor")
+    assert got is not None and abs(got - expected) < 1e-6, f"config says {got}, tensor says {expected}"
+
+
+@pytest.mark.models
+def test_gemma4_quantized_refuses_on_dropped_scale(gguf_q):
+    """A quantized gemma4 drops router.per_expert_scale (kquant renames it on a codec tensor); the
+    load refuses rather than serve a model with its expert scaling lost."""
+    spec = flow_inspect(str(gguf_q("gemma-4-moe")))
+    with pytest.raises(Unsupported):
+        flow_load(spec)
