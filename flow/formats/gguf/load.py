@@ -22,7 +22,7 @@ from mlx_kquant.nn import install_kquant_modules
 from flow import log
 from flow.runtime import leaves, mtp, ops, stream, tree
 from flow.util import human_bytes
-from flow.engine import Model
+from flow.engine import Model, Unsupported
 from flow.tokenizer import Processor
 
 from . import models, vision
@@ -81,12 +81,19 @@ def load(spec, options: dict | None = None) -> Model:
         log.info(log.line("mtp", f"{spec.path.stem} -- {drafter_kind} drafter, "
                                  f"{human_bytes(spec.mtp.bytes)}"))
     # strict=False lets a checkpoint carry tensors the model has no module for, so it cannot also be
-    # the thing that hides a name that matched nothing
+    # the thing that hides a name that matched nothing. A tensor that matches nothing is dropped and
+    # the model answers wrongly in silence, so this refuses instead: a fact tensor (rope_freqs, read
+    # by the config, never a weight) is expected to miss, anything else is a placement bug.
     flat = dict(tree_flatten(model.parameters()))
-    missed = [k for k, v in weights.items() if k not in flat and v.shape != (1,)]
+    facts = getattr(models.get(spec.arch), "FACTS", ())
+    missed = [k for k, v in weights.items()
+              if k not in flat and v.shape != (1,)
+              and not any(k.endswith(s) for s in facts)]   # sanitize may re-prefix a fact's path
     if missed:
-        log.warning(log.line("warn", f"{spec.path.stem} -- {len(missed)} weights matched no "
-                                     f"module ({', '.join(sorted(missed)[:4])})"))
+        raise Unsupported(
+            f"{spec.path.name}: {len(missed)} weights matched no module and would be dropped "
+            f"({', '.join(sorted(missed)[:4])}) -- flow does not place these tensors; fix the "
+            f"name map / load handling for {spec.arch}")
     # the weights are graph nodes on the loader's views, so the dicts that hold those views outlive
     # the loader: dropped here, the views die and the modules read the file's raw bytes instead
     return Model(spec=spec, model=model, tokenizer=Processor(spec.tokenizer), stores=stores,
