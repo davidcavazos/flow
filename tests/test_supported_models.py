@@ -73,6 +73,12 @@ def flow_load(spec, settings=None):
 MODELS = ["qwen3.5", "qwen3.5-moe", "qwen4-moe", "llama-3.3-dim64", "gemma-4-moe"]
 HF_ORG = "tiny-random"
 
+# the architecture each fixture stands for. The coverage test ties these to supported_models.json:
+# an architecture cannot be listed as supported without a fixture testing it, nor a fixture tested
+# for an unlisted architecture. Generated fixtures (tests/tinygen.py) cover the same model_types.
+FIXTURE_ARCH = {"qwen3.5": "qwen3_5", "qwen3.5-moe": "qwen3_5_moe", "qwen4-moe": "qwen4_moe",
+                "llama-3.3-dim64": "llama", "gemma-4-moe": "gemma4"}
+
 MODELS_DIR = Path(__file__).parent / "models"
 
 # the llama.cpp converter, downloaded once into tests/models: the script and the two flat packages
@@ -161,6 +167,15 @@ TURNS = 3
 # goes to the mlx-vlm baseline, so the two are compared at the same boundaries -- and if one of them
 # needs a minimum to align to a boundary, this is where that shows up.
 CHECKPOINT_INTERVAL = 256
+
+
+def test_coverage_listed_archs_have_fixtures():
+    """Every architecture listed as supported has a fixture testing it, and every fixture's
+    architecture is listed. Fast: no model is loaded, so this runs in the default suite."""
+    assert set(FIXTURE_ARCH) == set(MODELS), "FIXTURE_ARCH drifted from the suite's MODELS"
+    tested, listed = set(FIXTURE_ARCH.values()), set(SUPPORTED_MODELS)
+    assert listed == tested, (f"listed but untested: {sorted(listed - tested)}; "
+                              f"tested but unlisted: {sorted(tested - listed)}")
 
 
 # --------------------------------------------------------------------------- fixtures
