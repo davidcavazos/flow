@@ -4,8 +4,9 @@ external tiny-random download and no per-architecture name mapping.
 transformers' runtime ``state_dict`` already carries the HF weight names (``experts.gate_up_proj``,
 ``shard_N``, ``model.language_model.*``), so a generated checkpoint is converter-ready with no
 tree->HF rewriting. The config is transformers' own (``AutoConfig.for_model``), shrunk to test
-scale. The tokenizer is synthetic: the tests compare logits on token ids, so a gibberish vocab is
-enough as long as flow and the baseline share it.
+scale. The tokenizer is synthetic for archs without a repo; archs with one fetch the real
+assets -- qwen4's GGUF pre-tokenizer hash detection rejects a synthetic one, and the converter
+rejects a tokenizer wider than the config's vocab_size.
 
 What stays per architecture (``ARCHES``) is only what transformers cannot derive: the model class,
 the converter's ``architectures`` name, the tiny model's structural shape (expert count, layer
@@ -24,8 +25,6 @@ import numpy as np
 import torch
 from huggingface_hub import snapshot_download
 from safetensors.torch import save_file
-from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
 from transformers import (AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText,
                           set_seed)
 
@@ -48,6 +47,8 @@ BACKED = ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")
 CONFIG_CACHE = Path(__file__).parent / "models" / "_configs"
 # each architecture's tokenizer assets, cached the same way
 TOKENIZER_CACHE = Path(__file__).parent / "models" / "_tokenizers"
+# the llama.cpp converter, as the supported-models suite leaves it
+CONVERTER_DIR = Path(__file__).parent / "models" / "llama.cpp"
 
 
 def _fetch_config(arch: str, repo: str) -> dict:
@@ -60,6 +61,14 @@ def _fetch_config(arch: str, repo: str) -> dict:
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_bytes(response.read())
     return json.loads(cache.read_text())
+
+
+def _vocab_size(arch: str) -> int:
+    """The fetched tokenizer's vocab size, rounded up to a multiple of 64 so the embedding stays
+    quantizable; the GGUF converter rejects a tokenizer wider than the config's vocab_size."""
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(str(TOKENIZER_CACHE / arch))
+    return -(-len(tok.vocab) // 64) * 64
 
 
 def _fetch_tokenizer(arch: str, repo: str) -> Path:
@@ -147,6 +156,11 @@ def _config(model_type: str, spec: dict):
                 setattr(target, key, BASE_WIDTH)
     for key, value in spec["structure"].items():
         setattr(section, key, value)
+    if spec.get("repo"):
+        # the GGUF converter rejects a tokenizer wider than vocab_size, so the tiny vocab must
+        # cover the real tokenizer's ids
+        _fetch_tokenizer(model_type, spec["repo"])
+        section.vocab_size = _vocab_size(model_type)
     cfg.architectures = spec["architectures"]
     return cfg
 
@@ -185,10 +199,16 @@ def _expand_ple(state: dict, parts: int) -> None:
 
 def _save_tokenizer(out: Path, vocab_size: int, eos: int, bos: int, pad: int) -> None:
     """A gibberish tokenizer: ``vocab_size`` placeholder tokens, a one-line chat template, and the
-    config's special ids. Shared by flow and the baseline, so the ids they compare are identical."""
+    config's special ids. Shared by flow and the baseline, so the ids they compare are identical.
+    The model is a byte-fallback BPE with an empty Sequence decoder -- the shape the GGUF
+    converter's LlamaHfVocab path accepts, so no pre-tokenizer hash detection runs on it."""
     tokens = [f"<tok_{i}>" for i in range(vocab_size - 1)] + ["[UNK]"]   # max id < vocab_size
-    Tokenizer(WordLevel(vocab={t: i for i, t in enumerate(tokens)}, unk_token="[UNK]")).save(
-        str(out / "tokenizer.json"))
+    (out / "tokenizer.json").write_text(json.dumps({
+        "version": "1.0", "truncation": None, "padding": None, "added_tokens": [],
+        "normalizer": None, "pre_tokenizer": None, "post_processor": None,
+        "decoder": {"type": "Sequence", "decoders": []},
+        "model": {"type": "BPE", "vocab": {t: i for i, t in enumerate(tokens)},
+                  "merges": [], "byte_fallback": True}}))
     (out / "tokenizer_config.json").write_text(json.dumps({
         "tokenizer_class": "PreTrainedTokenizerFast",
         "chat_template": "{% for m in messages %}{{ m['content'] }}{% endfor %}",
@@ -244,6 +264,66 @@ def _can_quant(path, module):
     if "vision_tower" in path or not hasattr(module, "to_quantized"):
         return False
     return hasattr(module, "weight") and module.weight.size % 64 == 0
+
+
+def to_gguf(arch: str, src: str | Path, out: str | Path, outtype: str) -> Path:
+    """Convert a generated checkpoint to GGUF with the llama.cpp converter. ``outtype`` is the
+    converter's own (f32/f16/bf16/q8_0/tq1_0/tq2_0); it has no q4, so ``q4`` converts to bf16
+    first and rewrites the 2D tensors to Q4_0 with gguf-py."""
+    src, out = Path(src), Path(out)
+    if outtype == "q4":
+        bf16 = out.with_name(out.stem + ".bf16.gguf")
+        _convert(arch, src, bf16, "bf16")
+        _to_q4(bf16, out)
+        bf16.unlink()
+        return out
+    return _convert(arch, src, out, outtype)
+
+
+def _convert(arch: str, src: Path, out: Path, outtype: str) -> Path:
+    import subprocess
+    import sys
+    # the generated checkpoints carry no MTP tensors even where the config declares an MTP head,
+    # and the converter errors on a declared head with no tensors; --no-mtp is MTP-arch-only
+    cmd = [sys.executable, str(CONVERTER_DIR / "convert_hf_to_gguf.py"),
+           str(src.resolve()), "--outtype", outtype, "--outfile", str(out.resolve())]
+    if ARCHES[arch]["mtp"]:
+        cmd.append("--no-mtp")
+    r = subprocess.run(cmd, capture_output=True, text=True, cwd=CONVERTER_DIR)
+    if r.returncode != 0:
+        raise RuntimeError(f"conversion to {out.name} failed: {r.stderr.strip()[-400:]}")
+    return out
+
+
+def _to_q4(src: Path, out: Path) -> None:
+    """Rewrite a bf16 GGUF to Q4_0: 2D tensors whose last dim is a multiple of 32 get quantized,
+    the rest (norms, 1D, odd shapes) stay bf16."""
+    import sys
+    import numpy as np
+    sys.path.insert(0, str(CONVERTER_DIR / "gguf-py"))
+    from gguf import GGMLQuantizationType, GGUFReader, GGUFWriter
+    from gguf.quants import dequantize, quantize
+
+    reader = GGUFReader(str(src))
+    writer = GGUFWriter(str(out), reader.fields["general.architecture"].contents())
+    for key, field in reader.fields.items():
+        # the writer adds the GGUF.* header fields and the architecture itself
+        if not key.startswith("GGUF.") and key != "general.architecture":
+            writer.add_key_value(key, field.contents(), field.types[0],
+                                 field.types[-1] if field.types else None)
+    for t in reader.tensors:
+        # the reader's shape is the stored (reversed) dims; its data is the logical numpy shape
+        shape = tuple(int(s) for s in reversed(t.shape))
+        if t.tensor_type == GGMLQuantizationType.BF16 and len(shape) == 2 and shape[-1] % 32 == 0:
+            data = dequantize(t.data, t.tensor_type).astype(np.float32)
+            writer.add_tensor(t.name, quantize(data, GGMLQuantizationType.Q4_0),
+                              raw_dtype=GGMLQuantizationType.Q4_0)
+        else:
+            writer.add_tensor(t.name, t.data, raw_dtype=t.tensor_type)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
 
 
 def quantize(src: str | Path, dst: str | Path) -> Path:

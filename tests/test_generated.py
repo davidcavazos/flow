@@ -6,8 +6,9 @@ bit-identically to the mlx-vlm baseline, that the streaming plan sees exactly wh
 has, and that the MTP head builds a drafter when attached.
 
 Tests are parametrized over ``(arch, format, dtype)`` -- add an architecture to ``ARCHES`` and every
-case covers it. GGUF is pending the tokenizer (a synthetic one fails qwen4's pre-tokenizer hash
-detection), so only the mlx cases run; the gguf cases slot into ``CASES`` when that lands.
+case covers it. A converted GGUF is held to ``GGUF_TOLERANCE`` rather than bit-identity: random
+weights make near-tied heads that quantization noise flips, so the gguf cases check the tolerance
+and not the head.
 """
 
 from pathlib import Path
@@ -23,13 +24,15 @@ import tinygen
 from flow.inspect import inspect as flow_inspect
 from flow.settings import Settings
 
-IDS = list(range(100, 108))
+IDS = list(range(8))   # within every generated model's vocab
 MODELS_DIR = Path(__file__).parent / "models"
 
 ARCHES = ["qwen4_moe", "llama"]
-CASES = [("mlx", "bf16"), ("mlx", "q4")]   # + ("gguf", "bf16"), ("gguf", "q4") with the tokenizer
+CASES = [("mlx", "bf16"), ("mlx", "q4"), ("gguf", "bf16"), ("gguf", "q4")]
 # archs with streaming tensors; an arch not listed here streams nothing (dense)
 STREAMING = {"qwen4_moe": {"expert", "ngram"}}
+# a converted file's logits are within this of the baseline's, not bit-identical
+GGUF_TOLERANCE = 6e-2
 
 
 def _path(arch: str, fmt: str, dtype: str) -> Path:
@@ -39,11 +42,14 @@ def _path(arch: str, fmt: str, dtype: str) -> Path:
 
 def _ensure(arch: str, fmt: str, dtype: str) -> Path:
     """Materialize the checkpoint for this case, generating what is missing."""
-    if fmt != "mlx":
-        pytest.skip(f"{fmt} is pending the tokenizer")
     bf16 = _path(arch, "mlx", "bf16")
     tinygen.generate(arch, bf16)
-    return bf16 if dtype == "bf16" else tinygen.quantize(bf16, _path(arch, "mlx", dtype))
+    if fmt == "mlx":
+        return bf16 if dtype == "bf16" else tinygen.quantize(bf16, _path(arch, "mlx", dtype))
+    out = _path(arch, "gguf", dtype)
+    if not out.exists():
+        tinygen.to_gguf(arch, bf16, out, dtype)
+    return out
 
 
 def _logits(model, ids):
@@ -53,7 +59,8 @@ def _logits(model, ids):
 
 def _cast(model, policy):
     for k, v in tree_flatten(model.parameters()):
-        if k in policy and v.dtype != policy[k] and v.dtype != mx.uint8:
+        # uint8/uint32 are packed quantized weights, not parameters a dtype policy applies to
+        if k in policy and v.dtype != policy[k] and v.dtype not in (mx.uint8, mx.uint32):
             parts = k.split(".")
             mod = model
             for p in parts[:-1]:
@@ -69,15 +76,18 @@ def generated(request):
 
 @pytest.mark.models
 def test_generated_matches_baseline(generated):
-    """flow's MLX path on the generated checkpoint is bit-identical to mlx-vlm's on the same file.
+    """flow on the generated checkpoint matches mlx-vlm's on the same weights: bit-identical for
+    mlx, within ``GGUF_TOLERANCE`` for a converted file.
 
     Both models load before either forwards. A forward between the two loads leaves the GPU's
     allocation state such that the second forward's matmul reduction order drifts a last bit, which
     a random-weight MoE amplifies through near-tied expert routing into a different answer. Running
     each side in its own subprocess would restore bit-identity whatever the order, if this ever
     becomes a problem worth the extra process and reload."""
-    _arch, _fmt, _dtype, path = generated
-    net, _proc = mlx_vlm.utils.load(str(path))
+    arch, fmt, _dtype, path = generated
+    # mlx compares against the same file; a gguf has no mlx-vlm reader, so its baseline is the
+    # bf16 directory the file was converted from
+    net, _proc = mlx_vlm.utils.load(str(path if fmt == "mlx" else _path(arch, "mlx", "bf16")))
     net.eval()
 
     spec = flow_inspect(str(path))
@@ -86,7 +96,13 @@ def test_generated_matches_baseline(generated):
     m.model.eval()
     _cast(m.model, {k: v.dtype for k, v in tree_flatten(net.parameters())})
 
-    assert np.array_equal(_logits(net, IDS), _logits(m.model, IDS), equal_nan=True)
+    base, got = _logits(net, IDS), _logits(m.model, IDS)
+    if fmt == "mlx":
+        assert np.array_equal(base, got, equal_nan=True)
+    else:
+        # no head check on a converted file: random weights make near-tied heads that the
+        # conversion's own noise flips
+        assert np.abs(base - got).max() < GGUF_TOLERANCE
 
 
 @pytest.mark.models
