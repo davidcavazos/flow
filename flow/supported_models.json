@@ -27,6 +27,7 @@
     "mlx",
     "mlx.checkpoints",
     "mlx.mtp",
+    "mlx.quant",
     "mlx.vision"
   ],
   "llama": [
@@ -34,6 +35,7 @@
     "gguf.checkpoints",
     "mlx",
     "mlx.checkpoints",
+    "mlx.quant",
     "no-mtp",
     "no-vision"
   ],

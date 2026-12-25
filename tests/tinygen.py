@@ -13,9 +13,13 @@ types, PLE layer), the MTP attach (transformers has no MTP for these), and the P
 """
 
 import json
+import shutil
+import urllib.request
 from copy import deepcopy
 from pathlib import Path
 
+import mlx.nn as nn
+import mlx_vlm
 import numpy as np
 import torch
 from safetensors.torch import save_file
@@ -30,9 +34,29 @@ WIDTHS = ("hidden_size", "intermediate_size", "moe_intermediate_size",
           "shared_expert_intermediate_size", "head_dim", "vocab_size", "max_position_embeddings",
           "linear_key_head_dim", "linear_value_head_dim", "ple_embed_dim", "ngram_vocab_size_base")
 
+# the shrunk width. 32, not smaller: mlx quantizes in groups of 32/64/128 and a layer's input dim
+# must be divisible by the group size, so a width below 32 leaves the hidden projections and the
+# embedding unquantizable -- the q4 variant would barely be quantized at all
+BASE_WIDTH = 32
+
 # config-backed buffers: integer tensors the config states, not weights -- left at the tree's
 # values, never randomized
 BACKED = ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")
+
+# each architecture's real config.json, cached so the (tiny) download happens once
+CONFIG_CACHE = Path(__file__).parent / "models" / "_configs"
+
+
+def _fetch_config(arch: str, repo: str) -> dict:
+    """The architecture's real config.json from its HF repo, cached under tests/models/_configs --
+    ~5 KB per model, versus the ~10-20 MB a tiny-random checkpoint needed."""
+    cache = CONFIG_CACHE / f"{arch}.json"
+    if not cache.exists():
+        url = f"https://huggingface.co/{repo}/raw/main/config.json"
+        with urllib.request.urlopen(url, timeout=30) as response:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_bytes(response.read())
+    return json.loads(cache.read_text())
 
 
 def _qwen4_mtp(model, config) -> None:
@@ -55,21 +79,21 @@ def _qwen4_mtp(model, config) -> None:
 ARCHES = {
     "qwen4_moe": {
         "model": AutoModelForImageTextToText,
+        "repo": "Qwen/Qwen4-35B-A3B",
         "architectures": ["Qwen4MoeForConditionalGeneration"],
         "structure": {"num_hidden_layers": 8, "num_attention_heads": 16, "num_key_value_heads": 2,
                       "head_dim": 64, "linear_num_key_heads": 4, "linear_num_value_heads": 8,
                       "linear_key_head_dim": 32, "linear_value_head_dim": 32, "num_experts": 32,
                       "num_experts_per_tok": 8, "moe_intermediate_size": 128,
-                      "shared_expert_intermediate_size": 128, "hc_lowrank": 4, "ple_embed_dim": 16,
+                      "shared_expert_intermediate_size": 128, "hc_lowrank": 32, "ple_embed_dim": 32,
                       "ngram_vocab_size_base": 512, "split_ngram_parts": 128, "ple_layer_ids": [2],
                       "eos_token_id": 1, "bos_token_id": 0, "pad_token_id": 2,
                       "layer_types": (["linear_attention"] * 3 + ["indexed_attention"]) * 2},
         "mtp": _qwen4_mtp,
-        "ple_shards": 128,
-        # fields mlx-vlm's config requires that transformers' does not state: the output gate and
-        # the full rope block (mrope section, partial rotary) the MTP drafter validates strictly
-        "patch": {"output_gate_type": "sigmoid",
-                  "rope_parameters": {"mrope_interleaved": True, "mrope_section": [3, 3, 2],
+        # the rope block (mrope section, partial rotary) the MTP drafter validates strictly; it must
+        # scale with head_dim, so it stays here. output_gate_type and the PLE shard count come from
+        # the fetched config instead
+        "patch": {"rope_parameters": {"mrope_interleaved": True, "mrope_section": [3, 3, 2],
                                       "partial_rotary_factor": 0.25, "rope_theta": 10000000,
                                       "type": "default", "rope_type": "default"}},
     },
@@ -91,7 +115,7 @@ def _config(model_type: str, spec: dict):
     for target in (section, cfg):
         for key in WIDTHS:
             if hasattr(target, key):
-                setattr(target, key, 8)
+                setattr(target, key, BASE_WIDTH)
     for key, value in spec["structure"].items():
         setattr(section, key, value)
     cfg.architectures = spec["architectures"]
@@ -152,6 +176,11 @@ def generate(model_type: str, out: str | Path, mtp: bool = False) -> Path:
     conf = cfg.to_dict()
     section = conf.get("text_config", conf)
     section.update(spec.get("patch", {}))
+    ple_shards = spec.get("ple_shards")
+    if spec.get("repo"):
+        real = _fetch_config(model_type, spec["repo"]).get("text_config", {})
+        section["output_gate_type"] = real["output_gate_type"]
+        ple_shards = real["split_ngram_parts"]
     (out / "config.json").write_text(json.dumps(conf, indent=2))
 
     set_seed(42)
@@ -161,8 +190,8 @@ def generate(model_type: str, out: str | Path, mtp: bool = False) -> Path:
     _init(model)
 
     state = {n: v.detach().cpu().contiguous() for n, v in model.state_dict().items()}
-    if spec["ple_shards"]:
-        _expand_ple(state, spec["ple_shards"])
+    if ple_shards:
+        _expand_ple(state, ple_shards)
     save_file(state, str(out / "model.safetensors"), metadata={"format": "pt"})
 
     section = getattr(cfg, "text_config", cfg)
@@ -170,3 +199,32 @@ def generate(model_type: str, out: str | Path, mtp: bool = False) -> Path:
                     getattr(section, "bos_token_id", 0) or 0,
                     getattr(section, "pad_token_id", 2) or 2)
     return out
+
+
+# q4 affine -- the settings do not matter, only that the checkpoint reloads to the layers they
+# describe; group_size 32 is mlx's smallest and divides the tiny widths
+QUANT = {"group_size": 32, "bits": 4, "mode": "affine"}
+
+
+def _can_quant(path, module):
+    """Mirror mlx-vlm's load predicate so the quantized checkpoint reloads to the same layers: a
+    quantizable module, not vision, weight size divisible by 64 (mlx-vlm skips the rest)."""
+    if "vision_tower" in path or not hasattr(module, "to_quantized"):
+        return False
+    return hasattr(module, "weight") and module.weight.size % 64 == 0
+
+
+def quantize(src: str | Path, dst: str | Path) -> Path:
+    """Quantize a bf16 mlx checkpoint to q4 affine, writing an HF directory to ``dst``."""
+    src, dst = Path(src), Path(dst)
+    net, _ = mlx_vlm.utils.load(str(src))
+    net.eval()
+    nn.quantize(net, class_predicate=_can_quant, **QUANT)
+    cfg = json.loads((src / "config.json").read_text())
+    cfg["quantization"] = dict(QUANT)
+    dst.mkdir(parents=True, exist_ok=True)
+    mlx_vlm.utils.save_weights(dst, net)
+    (dst / "config.json").write_text(json.dumps(cfg, indent=2))
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        shutil.copy(src / name, dst / name)
+    return dst

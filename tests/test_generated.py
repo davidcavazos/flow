@@ -1,10 +1,13 @@
 """Generated tiny models, exercised end to end without the tiny-random download.
 
 ``tests/tinygen.py`` builds a checkpoint from transformers (HF weight names native, no per-arch
-name map) with a synthetic tokenizer; this checks each generated model loads through flow's MLX
-path bit-identically to the mlx-vlm baseline, that the streaming plan sees exactly what the
-architecture has, and that the MTP head builds a drafter when attached. The GGUF path needs a
-converter-recognized tokenizer (qwen4 hash-detects the pre-tokenizer), so it is not covered here.
+name map) with a synthetic tokenizer; this checks each generated model loads through flow's MLX path
+bit-identically to the mlx-vlm baseline, that the streaming plan sees exactly what the architecture
+has, and that the MTP head builds a drafter when attached.
+
+Tests are parametrized over ``(arch, format, dtype)`` -- add an architecture to ``ARCHES`` and every
+case covers it. GGUF is pending the tokenizer (a synthetic one fails qwen4's pre-tokenizer hash
+detection), so only the mlx cases run; the gguf cases slot into ``CASES`` when that lands.
 """
 
 from pathlib import Path
@@ -23,13 +26,24 @@ from flow.settings import Settings
 IDS = list(range(100, 108))
 MODELS_DIR = Path(__file__).parent / "models"
 
-# (arch, mtp) for the bit-identity and streaming checks; what the plan must detect per arch
-CASES = [("qwen4_moe", False), ("llama", False)]
-STREAMING = {"qwen4_moe": {"expert", "ngram"}, "llama": set()}
+ARCHES = ["qwen4_moe", "llama"]
+CASES = [("mlx", "bf16"), ("mlx", "q4")]   # + ("gguf", "bf16"), ("gguf", "q4") with the tokenizer
+# archs with streaming tensors; an arch not listed here streams nothing (dense)
+STREAMING = {"qwen4_moe": {"expert", "ngram"}}
 
 
-def _dir(arch: str, mtp: bool) -> Path:
-    return MODELS_DIR / f"generated-{arch}{'-mtp' if mtp else ''}"
+def _path(arch: str, fmt: str, dtype: str) -> Path:
+    """An mlx checkpoint is an HF directory ``<dtype>-mlx``; a gguf is the file ``<dtype>.gguf``."""
+    return MODELS_DIR / arch / (f"{dtype}-mlx" if fmt == "mlx" else f"{dtype}.gguf")
+
+
+def _ensure(arch: str, fmt: str, dtype: str) -> Path:
+    """Materialize the checkpoint for this case, generating what is missing."""
+    if fmt != "mlx":
+        pytest.skip(f"{fmt} is pending the tokenizer")
+    bf16 = _path(arch, "mlx", "bf16")
+    tinygen.generate(arch, bf16)
+    return bf16 if dtype == "bf16" else tinygen.quantize(bf16, _path(arch, "mlx", dtype))
 
 
 def _logits(model, ids):
@@ -47,20 +61,22 @@ def _cast(model, policy):
             setattr(mod, parts[-1], v.astype(policy[k]))
 
 
-@pytest.fixture(params=CASES, ids=lambda c: f"{c[0]}-mtp{int(c[1])}")
+@pytest.fixture(params=[(a, f, d) for a in ARCHES for (f, d) in CASES], ids=lambda c: "-".join(c))
 def generated(request):
-    arch, mtp = request.param
-    return arch, tinygen.generate(arch, _dir(arch, mtp), mtp=mtp)
+    arch, fmt, dtype = request.param
+    return arch, fmt, dtype, _ensure(arch, fmt, dtype)
 
 
 @pytest.mark.models
-def test_generated_mlx_matches_baseline(generated):
+def test_generated_matches_baseline(generated):
     """flow's MLX path on the generated checkpoint is bit-identical to mlx-vlm's on the same file.
 
     Both models load before either forwards. A forward between the two loads leaves the GPU's
     allocation state such that the second forward's matmul reduction order drifts a last bit, which
-    a random-weight MoE amplifies through near-tied expert routing into a different answer."""
-    _arch, path = generated
+    a random-weight MoE amplifies through near-tied expert routing into a different answer. Running
+    each side in its own subprocess would restore bit-identity whatever the order, if this ever
+    becomes a problem worth the extra process and reload."""
+    _arch, _fmt, _dtype, path = generated
     net, _proc = mlx_vlm.utils.load(str(path))
     net.eval()
 
@@ -74,18 +90,22 @@ def test_generated_mlx_matches_baseline(generated):
 
 
 @pytest.mark.models
-def test_generated_streaming_plan(generated):
+@pytest.mark.parametrize("arch", ARCHES)
+def test_generated_streaming_plan(arch):
     """The plan detects exactly what the architecture states -- no more, no less."""
-    arch, path = generated
+    path = _ensure(arch, "mlx", "bf16")
     kinds = {k for k in flow_inspect(str(path)).plan_streams().values()}
-    assert kinds == STREAMING[arch], f"{arch}: plan detected {sorted(kinds)}"
+    assert kinds == STREAMING.get(arch, set()), f"{arch}: plan detected {sorted(kinds)}"
 
 
 @pytest.mark.models
-def test_generated_mtp_builds_drafter():
+@pytest.mark.parametrize("arch", ARCHES)
+def test_generated_mtp_builds_drafter(arch):
     """With the MTP head attached, flow builds a drafter from the checkpoint's MTP tensors and
-    generates; the same architecture without MTP has no drafter."""
-    path = tinygen.generate("qwen4_moe", _dir("qwen4_moe", True), mtp=True)
+    generates; an architecture without an MTP head is skipped."""
+    if not tinygen.ARCHES[arch]["mtp"]:
+        pytest.skip(f"{arch} has no MTP head")
+    path = tinygen.generate(arch, MODELS_DIR / arch / "bf16-mlx-mtp", mtp=True)
     spec = flow_inspect(str(path))
     assert spec.mtp.names, "the generated checkpoint carries no MTP tensors"
     m = spec.plan(Settings(mtp="on", vision="off")).load()
