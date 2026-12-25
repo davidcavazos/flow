@@ -1,5 +1,5 @@
 """Generate tiny random checkpoints from transformers, so the supported-model tests need no
-external tiny-random download and no per-architecture name mapping.
+downloaded checkpoint and no per-architecture name mapping.
 
 transformers' runtime ``state_dict`` already carries the HF weight names (``experts.gate_up_proj``,
 ``shard_N``, ``model.language_model.*``), so a generated checkpoint is converter-ready with no
@@ -57,7 +57,7 @@ CONVERTER_DIR = Path(__file__).parent / "models" / "llama.cpp"
 
 def _fetch_config(arch: str, repo: str) -> dict:
     """The architecture's real config.json from its HF repo, cached under tests/models/_configs --
-    ~5 KB per model, versus the ~10-20 MB a tiny-random checkpoint needed."""
+    ~5 KB per model, versus the ~10-20 MB a full checkpoint would be."""
     cache = CONFIG_CACHE / f"{arch}.json"
     if not cache.exists():
         url = f"https://huggingface.co/{repo}/raw/main/config.json"

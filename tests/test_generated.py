@@ -1,9 +1,9 @@
-"""Generated tiny models, exercised end to end without the tiny-random download.
+"""Generated tiny models, exercised end to end.
 
 ``tests/tinygen.py`` builds a checkpoint from transformers (HF weight names native, no per-arch
-name map) with a synthetic tokenizer; this checks each generated model loads through flow's MLX path
-bit-identically to the mlx-vlm baseline, that the streaming plan sees exactly what the architecture
-has, and that the MTP head builds a drafter when attached.
+name map); this checks each generated model loads through flow's MLX path bit-identically to the
+mlx-vlm baseline, that the streaming plan sees exactly what the architecture has, and that the MTP
+head builds a drafter when attached.
 
 Tests are parametrized over ``(arch, format, dtype)`` -- add an architecture to ``ARCHES`` and every
 case covers it. A converted GGUF is held to ``GGUF_TOLERANCE`` rather than bit-identity: random
