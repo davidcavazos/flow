@@ -114,6 +114,35 @@ def _qwen4_mtp(model, config) -> None:
     })
 
 
+def _qwen35_mtp(model, config) -> None:
+    """Attach the MTP head transformers lacks: an fc, two pre-fusion norms, a final norm and one
+    full-attention decoder layer (the source checkpoint's own structure)."""
+    backbone = model.model.language_model
+    tc = backbone.config
+    width = tc.hidden_size
+    norm = type(backbone.layers[-1].input_layernorm)
+    model.mtp = torch.nn.ModuleDict({
+        "fc": torch.nn.Linear(width * 2, width, bias=False, dtype=torch.bfloat16),
+        "pre_fc_norm_embedding": norm(width, eps=tc.rms_norm_eps).to(torch.bfloat16),
+        "pre_fc_norm_hidden": norm(width, eps=tc.rms_norm_eps).to(torch.bfloat16),
+        "norm": norm(width, eps=tc.rms_norm_eps).to(torch.bfloat16),
+        "layers": torch.nn.ModuleList([deepcopy(backbone.layers[-1])]),
+    })
+
+
+# the qwen3.5 pair share their text structure; the moe one adds the expert counts
+_QWEN35 = {"num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 4,
+           "head_dim": 32, "layer_types": ["linear_attention"] * 3 + ["full_attention"],
+           "full_attention_interval": 4, "linear_num_key_heads": 4, "linear_num_value_heads": 8,
+           "linear_key_head_dim": 32, "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
+           "attn_output_gate": True, "mtp_num_hidden_layers": 1,
+           "mtp_use_dedicated_embeddings": False, "rms_norm_eps": 1e-6,
+           "max_position_embeddings": 4096,
+           "eos_token_id": 1, "bos_token_id": 0, "pad_token_id": 2}
+_QWEN35_ROPE = {"rope_parameters": {"mrope_interleaved": True, "mrope_section": [1, 1, 2],
+                                    "partial_rotary_factor": 0.25, "rope_theta": 10000000,
+                                    "type": "default", "rope_type": "default"}}
+
 ARCHES = {
     "qwen4_moe": {
         "model": AutoModelForImageTextToText,
@@ -125,6 +154,7 @@ ARCHES = {
                       "num_experts_per_tok": 8, "moe_intermediate_size": 128,
                       "shared_expert_intermediate_size": 128, "hc_lowrank": 32, "ple_embed_dim": 32,
                       "ngram_vocab_size_base": 512, "split_ngram_parts": 128, "ple_layer_ids": [2],
+                      "max_position_embeddings": 4096,
                       "eos_token_id": 1, "bos_token_id": 0, "pad_token_id": 2,
                       "layer_types": (["linear_attention"] * 3 + ["indexed_attention"]) * 2},
         "mtp": _qwen4_mtp,
@@ -135,11 +165,48 @@ ARCHES = {
                                       "partial_rotary_factor": 0.25, "rope_theta": 10000000,
                                       "type": "default", "rope_type": "default"}},
     },
+    "qwen3_5": {
+        "model": AutoModelForImageTextToText,
+        # the converter's qwen vocab path hash-checks the tokenizer, so the real one is needed
+        "repo": "Qwen/Qwen3.5-0.8B",
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "structure": dict(_QWEN35),
+        "mtp": _qwen35_mtp,
+        "patch": dict(_QWEN35_ROPE),
+    },
+    "qwen3_5_moe": {
+        "model": AutoModelForImageTextToText,
+        "repo": "Qwen/Qwen3.5-0.8B",
+        "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+        "structure": {**_QWEN35, "num_experts": 32, "num_experts_per_tok": 8},
+        "mtp": _qwen35_mtp,
+        "patch": dict(_QWEN35_ROPE),
+    },
+    "gemma4": {
+        "model": AutoModelForImageTextToText,
+        "architectures": ["Gemma4ForConditionalGeneration"],
+        "structure": {"num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 4,
+                      "head_dim": 32, "global_head_dim": 64, "num_global_key_value_heads": 2,
+                      "layer_types": ["sliding_attention", "full_attention"] * 2,
+                      "sliding_window": 1024, "num_experts": 32, "top_k_experts": 8,
+                      "enable_moe_block": True, "attention_k_eq_v": True,
+                      "tie_word_embeddings": True, "hidden_size_per_layer_input": 0,
+                      "vocab_size_per_layer_input": 32, "rms_norm_eps": 1e-6,
+                      # the full-attention layers carry the global head dim and kv-head count;
+                      # the 32-layer default's overrides name layers this model does not have
+                      "per_layer_config": {"1": {"head_dim": 64, "num_key_value_heads": 2},
+                                           "3": {"head_dim": 64, "num_key_value_heads": 2}},
+                      "max_position_embeddings": 4096,
+                      "eos_token_id": 1, "bos_token_id": 2, "pad_token_id": 0},
+        "vision": {"hidden_size": 32, "intermediate_size": 32, "num_hidden_layers": 2,
+                   "num_attention_heads": 4, "num_key_value_heads": 4, "head_dim": 32},
+        "mtp": None,
+    },
     "llama": {
         "model": AutoModelForCausalLM,
         "architectures": ["LlamaForCausalLM"],
         "structure": {"num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
-                      "rms_norm_eps": 1e-5},
+                      "rms_norm_eps": 1e-5, "max_position_embeddings": 4096},
         "mtp": None,
         "ple_shards": None,
     },
@@ -151,6 +218,8 @@ def _config(model_type: str, spec: dict):
     cfg = AutoConfig.for_model(model_type)
     section = getattr(cfg, "text_config", cfg)
     for target in (section, cfg):
+        # gemma4 declares head_dim per layer; the tiny model is uniform, so allow the global view
+        target.allow_global_per_layer_attribute_access = True
         for key in WIDTHS:
             if hasattr(target, key):
                 setattr(target, key, BASE_WIDTH)
@@ -160,7 +229,18 @@ def _config(model_type: str, spec: dict):
         # the GGUF converter rejects a tokenizer wider than vocab_size, so the tiny vocab must
         # cover the real tokenizer's ids
         _fetch_tokenizer(model_type, spec["repo"])
+        real = _fetch_config(model_type, spec["repo"]).get("text_config", {})
         section.vocab_size = _vocab_size(model_type)
+        # a key only some families state (qwen4's output gate)
+        if "output_gate_type" in real:
+            section.output_gate_type = real["output_gate_type"]
+    else:
+        # the synthetic tokenizer's ids run to BASE_WIDTH-1; the converter pads the rest as unused
+        section.vocab_size = 2 * BASE_WIDTH
+    if spec.get("vision") is not None and getattr(cfg, "vision_config", None) is None:
+        # gemma4's default config carries no vision tower; the tiny one states its own
+        from transformers.models.gemma4 import Gemma4VisionConfig
+        cfg.vision_config = Gemma4VisionConfig(**spec["vision"])
     cfg.architectures = spec["architectures"]
     return cfg
 
@@ -208,7 +288,10 @@ def _save_tokenizer(out: Path, vocab_size: int, eos: int, bos: int, pad: int) ->
         "normalizer": None, "pre_tokenizer": None, "post_processor": None,
         "decoder": {"type": "Sequence", "decoders": []},
         "model": {"type": "BPE", "vocab": {t: i for i, t in enumerate(tokens)},
-                  "merges": [], "byte_fallback": True}}))
+                  "merges": [], "byte_fallback": True,
+                  # the default "##" continuation prefix lands in the vocab as an extra id, which
+                  # the converter's vocab-width check then rejects
+                  "continuing_subword_prefix": ""}}))
     (out / "tokenizer_config.json").write_text(json.dumps({
         "tokenizer_class": "PreTrainedTokenizerFast",
         "chat_template": "{% for m in messages %}{{ m['content'] }}{% endfor %}",
@@ -224,12 +307,14 @@ def generate(model_type: str, out: str | Path, mtp: bool = False) -> Path:
     cfg = _config(model_type, spec)
     conf = cfg.to_dict()
     section = conf.get("text_config", conf)
+    for target in (conf, section):
+        target.pop("allow_global_per_layer_attribute_access", None)
     section.update(spec.get("patch", {}))
     ple_shards = spec.get("ple_shards")
     if spec.get("repo"):
         real = _fetch_config(model_type, spec["repo"]).get("text_config", {})
-        section["output_gate_type"] = real["output_gate_type"]
-        ple_shards = real["split_ngram_parts"]
+        if "split_ngram_parts" in real:
+            ple_shards = real["split_ngram_parts"]
     (out / "config.json").write_text(json.dumps(conf, indent=2))
 
     set_seed(42)
@@ -239,6 +324,10 @@ def generate(model_type: str, out: str | Path, mtp: bool = False) -> Path:
     _init(model)
 
     state = {n: v.detach().cpu().contiguous() for n, v in model.state_dict().items()}
+    if section.get("tie_word_embeddings", False):
+        # a tied head shares storage with the embedding; save_file rejects shared tensors, and a
+        # tied checkpoint carries no head key -- the loader re-ties from the config
+        state.pop("lm_head.weight", None)
     if ple_shards:
         _expand_ple(state, ple_shards)
     save_file(state, str(out / "model.safetensors"), metadata={"format": "pt"})
@@ -247,7 +336,9 @@ def generate(model_type: str, out: str | Path, mtp: bool = False) -> Path:
         _copy_assets(_fetch_tokenizer(model_type, spec["repo"]), out)
     else:
         section = getattr(cfg, "text_config", cfg)
-        _save_tokenizer(out, section.vocab_size, getattr(section, "eos_token_id", 1) or 1,
+        # BASE_WIDTH tokens, not the config's vocab_size: the converter pads the rest, and a slow
+        # tokenizer's continuation token must stay under vocab_size
+        _save_tokenizer(out, BASE_WIDTH, getattr(section, "eos_token_id", 1) or 1,
                         getattr(section, "bos_token_id", 0) or 0,
                         getattr(section, "pad_token_id", 2) or 2)
     return out
