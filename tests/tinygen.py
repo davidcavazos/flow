@@ -177,7 +177,7 @@ def _init(model) -> None:
             elif name.endswith("dt_bias"):
                 param.fill_(1)
             elif "norm" in name and name.endswith("weight"):
-                param.fill_(1 if "visual" in name or ".linear_attn.norm." in name else 0)
+                param.fill_(1)
             elif name.endswith("bias"):
                 param.zero_()
             else:
