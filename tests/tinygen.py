@@ -22,6 +22,7 @@ import mlx.nn as nn
 import mlx_vlm
 import numpy as np
 import torch
+from huggingface_hub import snapshot_download
 from safetensors.torch import save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -45,6 +46,8 @@ BACKED = ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")
 
 # each architecture's real config.json, cached so the (tiny) download happens once
 CONFIG_CACHE = Path(__file__).parent / "models" / "_configs"
+# each architecture's tokenizer assets, cached the same way
+TOKENIZER_CACHE = Path(__file__).parent / "models" / "_tokenizers"
 
 
 def _fetch_config(arch: str, repo: str) -> dict:
@@ -57,6 +60,32 @@ def _fetch_config(arch: str, repo: str) -> dict:
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_bytes(response.read())
     return json.loads(cache.read_text())
+
+
+def _fetch_tokenizer(arch: str, repo: str) -> Path:
+    """The architecture's tokenizer assets from its HF repo, cached under tests/models/_tokenizers.
+    The GGUF converter needs the real tokenizer -- qwen4 hash-detects the pre-tokenizer and rejects
+    a synthetic one -- so fetch it alongside the config rather than fake one."""
+    cache = TOKENIZER_CACHE / arch
+    if not (cache / "tokenizer_config.json").exists():
+        cache.mkdir(parents=True, exist_ok=True)
+        snapshot_download(repo_id=repo, local_dir=str(cache),
+                          ignore_patterns=["*.safetensors", "*.bin", "*.gguf", "*.h5"])
+    return cache
+
+
+def _copy_assets(src: Path, dst: Path) -> None:
+    """Copy a checkpoint dir's tokenizer assets into ``dst`` -- everything tinygen did not write
+    itself; config.json and model.safetensors are tinygen's, the rest are the fetched assets."""
+    for item in sorted(src.iterdir()):
+        if item.name in ("config.json", "model.safetensors") \
+                or item.name.endswith((".index.json", ".safetensors")) \
+                or item.name.startswith("."):
+            continue
+        if item.is_dir():
+            shutil.copytree(item, dst / item.name, dirs_exist_ok=True)
+        else:
+            shutil.copy(item, dst / item.name)
 
 
 def _qwen4_mtp(model, config) -> None:
@@ -194,10 +223,13 @@ def generate(model_type: str, out: str | Path, mtp: bool = False) -> Path:
         _expand_ple(state, ple_shards)
     save_file(state, str(out / "model.safetensors"), metadata={"format": "pt"})
 
-    section = getattr(cfg, "text_config", cfg)
-    _save_tokenizer(out, section.vocab_size, getattr(section, "eos_token_id", 1) or 1,
-                    getattr(section, "bos_token_id", 0) or 0,
-                    getattr(section, "pad_token_id", 2) or 2)
+    if spec.get("repo"):
+        _copy_assets(_fetch_tokenizer(model_type, spec["repo"]), out)
+    else:
+        section = getattr(cfg, "text_config", cfg)
+        _save_tokenizer(out, section.vocab_size, getattr(section, "eos_token_id", 1) or 1,
+                        getattr(section, "bos_token_id", 0) or 0,
+                        getattr(section, "pad_token_id", 2) or 2)
     return out
 
 
@@ -225,6 +257,5 @@ def quantize(src: str | Path, dst: str | Path) -> Path:
     dst.mkdir(parents=True, exist_ok=True)
     mlx_vlm.utils.save_weights(dst, net)
     (dst / "config.json").write_text(json.dumps(cfg, indent=2))
-    for name in ("tokenizer.json", "tokenizer_config.json"):
-        shutil.copy(src / name, dst / name)
+    _copy_assets(src, dst)
     return dst
