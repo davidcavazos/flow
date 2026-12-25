@@ -1,4 +1,4 @@
-"""Supported-model tests: tiny-random checkpoints, flow against a pure mlx-vlm baseline.
+"""Supported-model tests: tinygen-generated checkpoints, flow against a pure mlx-vlm baseline.
 
 Marked ``models``, out of the fast default run. Each test loads its model once and runs the shared
 checks against an accumulated ``errors`` list, so a run reports everything wrong with a model, not
@@ -61,6 +61,7 @@ from mlx.utils import tree_flatten
 
 import mlx_vlm
 
+import tinygen
 from flow.engine import Unsupported
 from flow.inspect import SUPPORTED_MODELS, inspect as flow_inspect
 from flow.runtime import mtp
@@ -70,15 +71,9 @@ from flow.settings import Settings
 def flow_load(spec, settings=None):
     return spec.plan(settings or Settings()).load()
 
-# tiny-random checkpoints, named by model type; the tiny-random/ org prefix is added at download
-MODELS = ["qwen3.5", "qwen3.5-moe", "qwen4-moe", "llama-3.3-dim64", "gemma-4-moe"]
-HF_ORG = "tiny-random"
-
-# the architecture each fixture stands for. The coverage test ties these to supported_models.json:
-# an architecture cannot be listed as supported without a fixture testing it, nor a fixture tested
-# for an unlisted architecture. Generated fixtures (tests/tinygen.py) cover the same model_types.
-FIXTURE_ARCH = {"qwen3.5": "qwen3_5", "qwen3.5-moe": "qwen3_5_moe", "qwen4-moe": "qwen4_moe",
-                "llama-3.3-dim64": "llama", "gemma-4-moe": "gemma4"}
+# the architectures tinygen generates, named by their HF model_type -- the same keys
+# supported_models.json lists, so the coverage test ties the two directly
+MODELS = list(tinygen.ARCHES)
 
 MODELS_DIR = Path(__file__).parent / "models"
 
@@ -173,8 +168,7 @@ CHECKPOINT_INTERVAL = 256
 def test_coverage_listed_archs_have_fixtures():
     """Every architecture listed as supported has a fixture testing it, and every fixture's
     architecture is listed. Fast: no model is loaded, so this runs in the default suite."""
-    assert set(FIXTURE_ARCH) == set(MODELS), "FIXTURE_ARCH drifted from the suite's MODELS"
-    tested, listed = set(FIXTURE_ARCH.values()), set(SUPPORTED_MODELS)
+    tested, listed = set(MODELS), set(SUPPORTED_MODELS)
     assert listed == tested, (f"listed but untested: {sorted(listed - tested)}; "
                               f"tested but unlisted: {sorted(tested - listed)}")
 
@@ -183,30 +177,26 @@ def test_coverage_listed_archs_have_fixtures():
 
 @pytest.fixture(scope="module")
 def hf_dir():
-    """Download (once) and return the HF checkpoint directory for a repo id."""
+    """Generate (once) and return the tiny checkpoint directory for an architecture."""
     def get(model: str) -> Path:
-        from huggingface_hub import snapshot_download
-        local = MODELS_DIR / model
-        if (local / "config.json").exists():
-            return local
-        local.mkdir(parents=True, exist_ok=True)
-        snapshot_download(repo_id=f"{HF_ORG}/{model}", local_dir=str(local))
-        return local
+        out = MODELS_DIR / model / "bf16-mlx"
+        if not (out / "config.json").exists():
+            tinygen.generate(model, out)
+        return out
     return get
 
 
-# the checkpoint's stored dtype -> the llama.cpp converter's --outtype
-_DTYPE_TO_OUTTYPE = {"bfloat16": "bf16", "float16": "f16", "float32": "f32"}
-
-
-def _checkpoint_outtype(src) -> str:
-    """The GGUF outtype matching the checkpoint's own dtype (root or text config)."""
-    cfg = json.loads((Path(src) / "config.json").read_text())
-    for section in (cfg, cfg.get("text_config") or {}):
-        dtype = section.get("dtype") or section.get("torch_dtype")
-        if dtype:
-            return _DTYPE_TO_OUTTYPE.get(str(dtype).removeprefix("torch."), "f32")
-    return "f32"
+@pytest.fixture(scope="module")
+def mtp_src():
+    """The MTP-attached checkpoint directory, or None for an architecture without an MTP head."""
+    def get(model: str):
+        if not tinygen.ARCHES[model]["mtp"]:
+            return None
+        out = MODELS_DIR / model / "bf16-mlx-mtp"
+        if not (out / "config.json").exists():
+            tinygen.generate(model, out, mtp=True)
+        return out
+    return get
 
 
 @pytest.fixture(scope="module")
@@ -216,23 +206,14 @@ def gguf(hf_dir):
     MTP baseline comparison is only exact between same-dtype models."""
     def get(model: str):
         src = hf_dir(model)
-        outtype = _checkpoint_outtype(src)
-        main = MODELS_DIR / f"{model}-{outtype}.gguf"
-        mmproj = MODELS_DIR / f"mmproj-{model}-{outtype}.gguf"
-        if main.exists() and mmproj.exists():
-            return main, mmproj
+        main = MODELS_DIR / model / "bf16.gguf"   # tinygen's weights are bf16
         if _no_torch():
             pytest.skip("torch is unavailable, so the GGUF converter cannot run (install torch)")
-        converter = _converter()
-        for out, extra in ((main, []), (mmproj, ["--mmproj"])):
-            cmd = [sys.executable, str(converter), str(src), "--outtype", outtype,
-                   "--outfile", str(out), *extra]
-            r = subprocess.run(cmd, capture_output=True, text=True, cwd=CONVERTER_DIR)
-            if r.returncode != 0:
-                if not extra:
-                    pytest.skip(f"conversion to {out.name} failed: {r.stderr.strip()[-400:]}")
-                return main, None          # a checkpoint with no vision tower has no mmproj
-        return main, mmproj
+        _converter()
+        if not main.exists():
+            tinygen.to_gguf(model, src, main, "bf16")
+        mmproj = main.with_name("mmproj-bf16.gguf")
+        return main, (mmproj if mmproj.exists() else None)
     return get
 
 
@@ -245,17 +226,12 @@ def gguf_q(hf_dir):
     what a real streamed model looks like, so this is the one that exercises the caches.
     """
     def get(model: str) -> Path:
-        out = MODELS_DIR / f"{model}-q8_0.gguf"
-        if out.exists():
-            return out
+        out = MODELS_DIR / model / "q8_0.gguf"
         if _no_torch():
             pytest.skip("torch is unavailable, so the GGUF converter cannot run (install torch)")
-        converter = _converter()
-        r = subprocess.run([sys.executable, str(converter), str(hf_dir(model)),
-                            "--outtype", "q8_0", "--outfile", str(out)],
-                           capture_output=True, text=True, cwd=CONVERTER_DIR)
-        if r.returncode != 0 or not out.exists():
-            pytest.skip(f"conversion to {out.name} failed: {r.stderr.strip()[-400:]}")
+        _converter()
+        if not out.exists():
+            tinygen.to_gguf(model, hf_dir(model), out, "q8_0")
         return out
     return get
 
@@ -305,7 +281,7 @@ def _load_baseline(hf_dir, model):
     return net
 
 
-def _mtp_baseline_text(hf_dir, model: str) -> str:
+def _mtp_baseline_text(mtp_src, model: str) -> str:
     """Pure mlx-vlm's MTP-on generation for a model: the reference flow's MTP path must
     reproduce. The target is mlx-vlm's own load and the drafter is mlx-vlm's own splitter; the
     one thing shared with flow is the architecture alias (``mtp.MODEL_TYPE_ALIASES``), because
@@ -317,7 +293,7 @@ def _mtp_baseline_text(hf_dir, model: str) -> str:
 
     from flow.plan import generate_args
 
-    src = hf_dir(model)
+    src = mtp_src(model)
     spec = flow_inspect(str(src))
     splitter = mtp.splitter_for(spec)
     if splitter is None:
@@ -340,13 +316,13 @@ def _mtp_baseline_text(hf_dir, model: str) -> str:
 
 
 @pytest.fixture(scope="module")
-def mtp_baseline(hf_dir):
+def mtp_baseline(mtp_src):
     """Pure mlx-vlm's MTP output per model, computed once and cached (see ``_mtp_baseline_text``)."""
     computed = {}
 
     def get(model: str) -> str:
         if model not in computed:
-            computed[model] = _mtp_baseline_text(hf_dir, model)
+            computed[model] = _mtp_baseline_text(mtp_src, model)
         return computed[model]
     return get
 
@@ -633,7 +609,9 @@ def _ids(n, vocab: int) -> list:
     ride, so a repeated prompt would let a cache error hide behind a cache hit.
     """
     rng = np.random.default_rng(7)
-    return [int(x) for x in rng.integers(100, max(101, min(vocab - 1, 3000)), size=max(n, 1))]
+    hi = min(vocab - 1, 3000)
+    lo = min(3, hi - 1)          # clear the special ids (0-2), and stay in range for a tiny vocab
+    return [int(x) for x in rng.integers(lo, max(lo + 1, hi), size=max(n, 1))]
 
 
 def _rows(net, ids: list, rows: list) -> list:
@@ -1032,11 +1010,12 @@ def test_gguf(model, hf_dir, gguf, baseline):
 
 @pytest.mark.models
 @pytest.mark.parametrize("model", MODELS)
-def test_mlx_mtp(model, hf_dir, baseline, mtp_baseline):
+def test_mlx_mtp(model, hf_dir, mtp_src, baseline, mtp_baseline):
     """flow's MLX path with MTP: a separate MTP load, the baseline comparison, and the
     verify_model checks on it. A file with no MTP block checks the ``no-mtp`` entry."""
     errors = []
-    src = hf_dir(model)
+    # tinygen keeps the MTP head in its own checkpoint; inspect that one to see the MTP block
+    src = mtp_src(model) or hf_dir(model)
     spec = flow_inspect(str(src))
     fmt = "mlx.mtp" if spec.mtp.names else "no-mtp"
     m = _mtp_load(spec, fmt, errors)
@@ -1053,12 +1032,27 @@ def test_mlx_mtp(model, hf_dir, baseline, mtp_baseline):
 
 @pytest.mark.models
 @pytest.mark.parametrize("model", MODELS)
-def test_gguf_mtp(model, hf_dir, gguf, baseline, mtp_baseline):
+def test_gguf_mtp(model, hf_dir, mtp_src, baseline, mtp_baseline):
     """flow's GGUF path with MTP: a separate MTP load, the baseline comparison, and the
     verify_model checks on it. A file with no MTP block checks the ``no-mtp`` entry."""
     errors = []
     src = hf_dir(model)
-    main, _mmproj = gguf(model)
+    mtp_dir = mtp_src(model)
+    if mtp_dir is not None:
+        # the MTP head lives in its own checkpoint; convert that one so the GGUF carries the head
+        main = MODELS_DIR / model / "bf16-mtp.gguf"
+        if _no_torch():
+            pytest.skip("torch is unavailable, so the GGUF converter cannot run (install torch)")
+        _converter()
+        if not main.exists():
+            tinygen.to_gguf(model, mtp_dir, main, "bf16")
+    else:
+        main = MODELS_DIR / model / "bf16.gguf"
+        if _no_torch():
+            pytest.skip("torch is unavailable, so the GGUF converter cannot run (install torch)")
+        _converter()
+        if not main.exists():
+            tinygen.to_gguf(model, src, main, "bf16")
     spec = flow_inspect(str(main))
     fmt = "gguf.mtp" if spec.mtp.names else "no-mtp"
     m = _mtp_load(spec, fmt, errors)
@@ -1168,7 +1162,7 @@ def test_gemma4_rope_derived_from_tensor(gguf):
     """gemma4's partial rotary factor is read from rope_freqs.weight (the share of active bands),
     not hardcoded: the file states it and the config must agree."""
     from flow.formats.gguf import header
-    main, _mmproj = gguf("gemma-4-moe")
+    main, _mmproj = gguf("gemma4")
     spec = flow_inspect(str(main))
     ref = next(r for r in spec.tensors.values() if r.name.endswith("rope_freqs.weight"))
     values = header.values(ref)
@@ -1182,6 +1176,6 @@ def test_gemma4_rope_derived_from_tensor(gguf):
 def test_gemma4_quantized_refuses_on_dropped_scale(gguf_q):
     """A quantized gemma4 drops router.per_expert_scale (kquant renames it on a codec tensor); the
     load refuses rather than serve a model with its expert scaling lost."""
-    spec = flow_inspect(str(gguf_q("gemma-4-moe")))
+    spec = flow_inspect(str(gguf_q("gemma4")))
     with pytest.raises(Unsupported):
         flow_load(spec)

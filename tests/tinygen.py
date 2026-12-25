@@ -39,6 +39,10 @@ WIDTHS = ("hidden_size", "intermediate_size", "moe_intermediate_size",
 # embedding unquantizable -- the q4 variant would barely be quantized at all
 BASE_WIDTH = 32
 
+# the synthetic tokenizer's vocab: three specials + unk at the low ids the config names, then the
+# 256 byte-fallback tokens that let it encode arbitrary text. The config states this as vocab_size
+_SYNTH_VOCAB = 4 + 256
+
 # config-backed buffers: integer tensors the config states, not weights -- left at the tree's
 # values, never randomized
 BACKED = ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")
@@ -157,6 +161,8 @@ ARCHES = {
                       "max_position_embeddings": 4096,
                       "eos_token_id": 1, "bos_token_id": 0, "pad_token_id": 2,
                       "layer_types": (["linear_attention"] * 3 + ["indexed_attention"]) * 2},
+        "vision": {"hidden_size": 32, "depth": 2, "out_hidden_size": 32,
+                   "intermediate_size": 32, "num_attention_heads": 4},
         "mtp": _qwen4_mtp,
         # the rope block (mrope section, partial rotary) the MTP drafter validates strictly; it must
         # scale with head_dim, so it stays here. output_gate_type and the PLE shard count come from
@@ -171,6 +177,8 @@ ARCHES = {
         "repo": "Qwen/Qwen3.5-0.8B",
         "architectures": ["Qwen3_5ForConditionalGeneration"],
         "structure": dict(_QWEN35),
+        "vision": {"hidden_size": 32, "depth": 2, "out_hidden_size": 32,
+                   "intermediate_size": 32, "num_attention_heads": 4},
         "mtp": _qwen35_mtp,
         "patch": dict(_QWEN35_ROPE),
     },
@@ -179,6 +187,8 @@ ARCHES = {
         "repo": "Qwen/Qwen3.5-0.8B",
         "architectures": ["Qwen3_5MoeForConditionalGeneration"],
         "structure": {**_QWEN35, "num_experts": 32, "num_experts_per_tok": 8},
+        "vision": {"hidden_size": 32, "depth": 2, "out_hidden_size": 32,
+                   "intermediate_size": 32, "num_attention_heads": 4},
         "mtp": _qwen35_mtp,
         "patch": dict(_QWEN35_ROPE),
     },
@@ -199,7 +209,8 @@ ARCHES = {
                       "max_position_embeddings": 4096,
                       "eos_token_id": 1, "bos_token_id": 2, "pad_token_id": 0},
         "vision": {"hidden_size": 32, "intermediate_size": 32, "num_hidden_layers": 2,
-                   "num_attention_heads": 4, "num_key_value_heads": 4, "head_dim": 32},
+                   "num_attention_heads": 4, "num_key_value_heads": 4, "head_dim": 32,
+                   "out_hidden_size": 32},
         "mtp": None,
     },
     "llama": {
@@ -235,21 +246,33 @@ def _config(model_type: str, spec: dict):
         if "output_gate_type" in real:
             section.output_gate_type = real["output_gate_type"]
     else:
-        # the synthetic tokenizer's ids run to BASE_WIDTH-1; the converter pads the rest as unused
-        section.vocab_size = 2 * BASE_WIDTH
-    if spec.get("vision") is not None and getattr(cfg, "vision_config", None) is None:
-        # gemma4's default config carries no vision tower; the tiny one states its own
-        from transformers.models.gemma4 import Gemma4VisionConfig
-        cfg.vision_config = Gemma4VisionConfig(**spec["vision"])
+        section.vocab_size = _SYNTH_VOCAB
+    vision = spec.get("vision")
+    if vision is not None:
+        # shrink the family's vision tower to test scale; gemma4's default config carries none
+        vc = getattr(cfg, "vision_config", None)
+        if vc is None:
+            from transformers.models.gemma4 import Gemma4VisionConfig
+            vc = Gemma4VisionConfig()
+            cfg.vision_config = vc
+        for key, value in vision.items():
+            setattr(vc, key, value)
     cfg.architectures = spec["architectures"]
     return cfg
 
 
 def _init(model) -> None:
     """Random weights with the few conventions the transforms need: ``A_log`` zeroed (its
-    ``log_negate`` would NaN otherwise), config-backed buffers left at the tree's values."""
+    ``log_negate`` would NaN otherwise), config-backed buffers left at the tree's values.
+
+    Re-seeded and ordered so the base weights are identical with and without an attached MTP head:
+    the head's own construction consumes RNG, and mtp.* names sort last, so the base parameters
+    draw the same values in either checkpoint -- an MTP checkpoint is the base one plus a head."""
+    set_seed(42)
     with torch.no_grad():
-        for name, param in sorted(model.named_parameters()):
+        order = sorted(model.named_parameters(),
+                       key=lambda item: (item[0].startswith("mtp."), item[0]))
+        for name, param in order:
             if any(b in name for b in BACKED):
                 continue
             if name.endswith("A_log"):
@@ -277,12 +300,13 @@ def _expand_ple(state: dict, parts: int) -> None:
             state[f"{prefix}.shard_{part}.weight"] = table[part * rows:(part + 1) * rows].contiguous()
 
 
-def _save_tokenizer(out: Path, vocab_size: int, eos: int, bos: int, pad: int) -> None:
-    """A gibberish tokenizer: ``vocab_size`` placeholder tokens, a one-line chat template, and the
-    config's special ids. Shared by flow and the baseline, so the ids they compare are identical.
-    The model is a byte-fallback BPE with an empty Sequence decoder -- the shape the GGUF
-    converter's LlamaHfVocab path accepts, so no pre-tokenizer hash detection runs on it."""
-    tokens = [f"<tok_{i}>" for i in range(vocab_size - 1)] + ["[UNK]"]   # max id < vocab_size
+def _save_tokenizer(out: Path) -> int:
+    """A tokenizer that encodes arbitrary text: the 256 byte-fallback tokens carry any byte, and
+    three specials plus unk sit at the low ids the config's special tokens name, so a chat-template
+    prompt tokenizes to valid ids on both sides. byte-fallback BPE with an empty Sequence decoder
+    -- the shape the GGUF converter's LlamaHfVocab path accepts, so no pre-tokenizer hash detection
+    runs on it. Returns the vocab size the config must state."""
+    tokens = ["<tok_0>", "<tok_1>", "<tok_2>", "[UNK]"] + [f"<0x{i:02x}>" for i in range(256)]
     (out / "tokenizer.json").write_text(json.dumps({
         "version": "1.0", "truncation": None, "padding": None, "added_tokens": [],
         "normalizer": None, "pre_tokenizer": None, "post_processor": None,
@@ -295,7 +319,8 @@ def _save_tokenizer(out: Path, vocab_size: int, eos: int, bos: int, pad: int) ->
     (out / "tokenizer_config.json").write_text(json.dumps({
         "tokenizer_class": "PreTrainedTokenizerFast",
         "chat_template": "{% for m in messages %}{{ m['content'] }}{% endfor %}",
-        "eos_token": f"<tok_{eos}>", "bos_token": f"<tok_{bos}>", "pad_token": f"<tok_{pad}>"}))
+        "eos_token": "<tok_1>", "bos_token": "<tok_0>", "pad_token": "<tok_2>"}))
+    return len(tokens)
 
 
 def generate(model_type: str, out: str | Path, mtp: bool = False) -> Path:
@@ -335,12 +360,7 @@ def generate(model_type: str, out: str | Path, mtp: bool = False) -> Path:
     if spec.get("repo"):
         _copy_assets(_fetch_tokenizer(model_type, spec["repo"]), out)
     else:
-        section = getattr(cfg, "text_config", cfg)
-        # BASE_WIDTH tokens, not the config's vocab_size: the converter pads the rest, and a slow
-        # tokenizer's continuation token must stay under vocab_size
-        _save_tokenizer(out, BASE_WIDTH, getattr(section, "eos_token_id", 1) or 1,
-                        getattr(section, "bos_token_id", 0) or 0,
-                        getattr(section, "pad_token_id", 2) or 2)
+        _save_tokenizer(out)
     return out
 
 
@@ -360,7 +380,8 @@ def _can_quant(path, module):
 def to_gguf(arch: str, src: str | Path, out: str | Path, outtype: str) -> Path:
     """Convert a generated checkpoint to GGUF with the llama.cpp converter. ``outtype`` is the
     converter's own (f32/f16/bf16/q8_0/tq1_0/tq2_0); it has no q4, so ``q4`` converts to bf16
-    first and rewrites the 2D tensors to Q4_0 with gguf-py."""
+    first and rewrites the 2D tensors to Q4_0 with gguf-py. A vision architecture also gets its
+    tower as ``mmproj-<outtype>.gguf`` beside the file, which is how flow finds it."""
     src, out = Path(src), Path(out)
     if outtype == "q4":
         bf16 = out.with_name(out.stem + ".bf16.gguf")
@@ -368,17 +389,32 @@ def to_gguf(arch: str, src: str | Path, out: str | Path, outtype: str) -> Path:
         _to_q4(bf16, out)
         bf16.unlink()
         return out
-    return _convert(arch, src, out, outtype)
+    _convert(arch, src, out, outtype)
+    # the tower only needs an mmproj when flow carries it over GGUF -- gemma4's is no-vision.
+    # gate on the source checkpoint's own vision tensors: the gguf's vision comes from the mmproj,
+    # so checking the gguf here would be circular
+    from flow.inspect import inspect
+    if ARCHES[arch].get("vision") and inspect(str(src)).vision.names:
+        _convert(arch, src, out.with_name(f"mmproj-{outtype}.gguf"), outtype, mmproj=True)
+    return out
 
 
-def _convert(arch: str, src: Path, out: Path, outtype: str) -> Path:
+def _has_mtp(src: Path) -> bool:
+    from safetensors import safe_open
+    with safe_open(str(src / "model.safetensors"), framework="np") as f:
+        return any(k.startswith("mtp.") for k in f.keys())
+
+
+def _convert(arch: str, src: Path, out: Path, outtype: str, mmproj: bool = False) -> Path:
     import subprocess
     import sys
-    # the generated checkpoints carry no MTP tensors even where the config declares an MTP head,
-    # and the converter errors on a declared head with no tensors; --no-mtp is MTP-arch-only
     cmd = [sys.executable, str(CONVERTER_DIR / "convert_hf_to_gguf.py"),
            str(src.resolve()), "--outtype", outtype, "--outfile", str(out.resolve())]
-    if ARCHES[arch]["mtp"]:
+    if mmproj:
+        cmd.append("--mmproj")          # the tower extraction takes no MTP flags
+    elif ARCHES[arch]["mtp"] and not _has_mtp(src):
+        # the config declares an MTP head the checkpoint does not carry; the converter errors on
+        # that mismatch unless told to skip the head
         cmd.append("--no-mtp")
     r = subprocess.run(cmd, capture_output=True, text=True, cwd=CONVERTER_DIR)
     if r.returncode != 0:
