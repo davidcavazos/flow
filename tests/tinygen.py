@@ -62,15 +62,64 @@ TOKENIZER_CACHE = Path(__file__).parent / "models" / "_tokenizers"
 CONVERTER_DIR = Path(__file__).parent / "models" / "llama.cpp"
 
 
+def _provenance_path(arch: str) -> Path:
+    return CONFIG_CACHE / f"{arch}.provenance.json"
+
+
+def _read_provenance(arch: str) -> dict:
+    try:
+        return json.loads(_provenance_path(arch).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_provenance(arch: str, **fields) -> None:
+    prov = _read_provenance(arch)
+    prov.update(fields)
+    _provenance_path(arch).parent.mkdir(parents=True, exist_ok=True)
+    _provenance_path(arch).write_text(json.dumps(prov, indent=2))
+
+
+_META = {}
+
+
+def _repo_meta(repo: str):
+    """The repo's current file hashes and timestamp -- metadata only, no file contents. The cheap
+    way to ask "has this repo changed since we cached it" without re-downloading anything. Memoized:
+    the config and the tokenizer both ask, and the suite asks per checkpoint."""
+    if repo not in _META:
+        _META[repo] = _compute_meta(repo)
+    return _META[repo]
+
+
+def _compute_meta(repo: str):
+    from huggingface_hub import HfApi
+    try:
+        info = HfApi().model_info(repo, files_metadata=True)
+    except Exception:
+        return None
+    return {"sha": info.sha, "lastModified": str(info.lastModified),
+            "blobs": {s.rfilename: s.blob_id for s in info.siblings if s.blob_id}}
+
+
 def _fetch_config(arch: str, repo: str) -> dict:
     """The architecture's real config.json from its HF repo, cached under tests/models/_configs --
-    ~5 KB per model, versus the ~10-20 MB a full checkpoint would be."""
+    ~5 KB per model, versus the ~10-20 MB a full checkpoint would be. The cache is kept honest by
+    the repo's current config.json hash (metadata, no re-download): a changed hash re-fetches, and
+    the hash, commit and timestamp are recorded beside it as provenance."""
     cache = CONFIG_CACHE / f"{arch}.json"
-    if not cache.exists():
-        url = f"https://huggingface.co/{repo}/raw/main/config.json"
-        with urllib.request.urlopen(url, timeout=30) as response:
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            cache.write_bytes(response.read())
+    meta = _repo_meta(repo)
+    current = (meta or {}).get("blobs", {}).get("config.json")
+    if cache.exists() and (current is None
+                           or current == _read_provenance(arch).get("config_blob")):
+        return json.loads(cache.read_text())
+    url = f"https://huggingface.co/{repo}/raw/main/config.json"
+    with urllib.request.urlopen(url, timeout=30) as response:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_bytes(response.read())
+    if meta:
+        _write_provenance(arch, repo=repo, sha=meta["sha"],
+                          lastModified=meta["lastModified"], config_blob=current)
     return json.loads(cache.read_text())
 
 
@@ -136,13 +185,38 @@ def _vocab_size(arch: str) -> int:
 def _fetch_tokenizer(arch: str, repo: str) -> Path:
     """The architecture's tokenizer assets from its HF repo, cached under tests/models/_tokenizers.
     The GGUF converter needs the real tokenizer -- qwen4 hash-detects the pre-tokenizer and rejects
-    a synthetic one -- so fetch it alongside the config rather than fake one."""
+    a synthetic one -- so fetch it alongside the config rather than fake one. snapshot_download
+    re-fetches what changed; the tokenizer hashes ride in the provenance for the record."""
     cache = TOKENIZER_CACHE / arch
     if not (cache / "tokenizer_config.json").exists():
         cache.mkdir(parents=True, exist_ok=True)
         snapshot_download(repo_id=repo, local_dir=str(cache),
                           ignore_patterns=["*.safetensors", "*.bin", "*.gguf", "*.h5"])
+    meta = _repo_meta(repo)
+    if meta:
+        _write_provenance(arch, tokenizer_blobs={k: v for k, v in meta["blobs"].items()
+                                                 if k.startswith("tokenizer") or k.endswith(".jinja")})
     return cache
+
+
+_STALE = {}
+
+
+def stale(model_type: str):
+    """Has the arch's repo changed since its config was cached? True or False, or None when unknown
+    (no repo, opted out, no provenance yet, or the metadata call failed). Memoized: the suite asks
+    per checkpoint, and the answer is a metadata call, not a download."""
+    if model_type in _STALE:
+        return _STALE[model_type]
+    repo = ARCHES.get(model_type, {}).get("repo")
+    result = None
+    if repo and not str(repo).startswith("skip:"):
+        recorded = _read_provenance(model_type).get("config_blob")
+        current = (_repo_meta(repo) or {}).get("blobs", {}).get("config.json")
+        if recorded and current:
+            result = current != recorded
+    _STALE[model_type] = result
+    return result
 
 
 def _copy_assets(src: Path, dst: Path) -> None:

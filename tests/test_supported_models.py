@@ -180,7 +180,7 @@ def hf_dir():
     """Generate (once) and return the tiny checkpoint directory for an architecture."""
     def get(model: str) -> Path:
         out = MODELS_DIR / model / "bf16-mlx"
-        if not (out / "config.json").exists():
+        if not (out / "config.json").exists() or tinygen.stale(model):
             tinygen.generate(model, out)
         return out
     return get
@@ -193,7 +193,7 @@ def mtp_src():
         if not tinygen.ARCHES[model]["mtp"]:
             return None
         out = MODELS_DIR / model / "bf16-mlx-mtp"
-        if not (out / "config.json").exists():
+        if not (out / "config.json").exists() or tinygen.stale(model):
             tinygen.generate(model, out, mtp=True)
         return out
     return get
@@ -925,7 +925,10 @@ def verify_resume(spec, fmt, model, base_net, base_proc, errors, tolerance: floa
     # is that the later turns were served from it
     if late and not tolerance:
         errors.append(f"{spec.model_type}/{fmt}: the resumed cache drifts from a cold prefill -- "
-                      + "; ".join(late))
+                      + "; ".join(late) + ". A rewind restores the last mark the prompt "
+                      "reproduces and recomputes the tail from there, so a divergence there means "
+                      "the restored state is not what a cold prefill holds -- check which mark the "
+                      "rewind took (flow.runtime.session.prefix_of logs the ones it skips)")
     # an early break leaves fewer than two turns; the break's own error is the report then
     if len(reused) > 1 and min(reused[1:]) == 0:
         errors.append(f"{spec.model_type}/{fmt}: the conversation's cache served nothing on turns "
@@ -1184,7 +1187,10 @@ def test_logit_softcap_is_applied(model, hf_dir):
     m = flow_load(flow_inspect(str(hf_dir(model))))
     m.model.eval()
     worst = float(np.abs(_logits(m.model, IDS)).max())
-    assert worst <= cap + 1e-3, f"{model}: logits reach {worst}, past the {cap} softcap"
+    assert worst <= cap + 1e-3, (
+        f"{model}: logits reach {worst}, past the config's final_logit_softcapping {cap} -- the "
+        f"cap is part of the model (logits = tanh(logits/cap)*cap); check the loader carries the "
+        f"config value into the model it builds")
 
 
 # --------------------------------------------------------------------------- regressions

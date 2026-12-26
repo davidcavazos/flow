@@ -100,9 +100,16 @@ class Session:
         rollback point at all -- its window state belongs to another turn's text -- so it is skipped
         and the next one down is offered.
         """
+        from flow import log
         shared = self._shared(token_ids, **kw)
         ids = list(token_ids)
-        found = [n for n in self.marks if n <= shared and self.marks[n]["tokens"] == ids[:n]]
+        candidates = [n for n in self.marks if n <= shared]
+        found = [n for n in candidates if self.marks[n]["tokens"] == ids[:n]]
+        skipped = [n for n in candidates if n not in found]
+        if skipped:
+            log.debug(f"session: marks {skipped} skipped -- their tokens differ from the prompt's "
+                      f"inside the shared prefix (another turn's rendering); offering "
+                      f"{max(found) if found else 0}")
         return max(found) if found else 0
 
     def owns(self, cache) -> bool:
