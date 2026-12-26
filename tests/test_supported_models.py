@@ -629,6 +629,17 @@ def _rows(net, ids: list, rows: list) -> list:
     return picked
 
 
+def _margin(model, proc, prompt) -> float:
+    """The relative top-1/top-2 margin at the prompt's last position -- the band a converted file's
+    own dtype noise can flip a greedy token inside. A flip within it is a coin toss on near-tied
+    random weights, not a disagreement; the suite's own measured drift (GGUF_TOLERANCE) is the band."""
+    enc = _backend(proc).encode(prompt, add_special_tokens=False)
+    ids = list(enc.ids if hasattr(enc, "ids") else enc)
+    (row,) = _rows(model, ids, [len(ids) - 1])
+    top = np.sort(np.asarray(row, dtype=np.float64))[-2:]
+    return float((top[1] - top[0]) / max(abs(top[1]), 1e-30))
+
+
 def _finite(a, b):
     """The entries finite in both, and their indices. A random-weight model at a long context
     overflows to inf and NaN, and a NaN sorts last whatever its value -- so an unfixed comparison
@@ -802,6 +813,8 @@ def verify_chain(spec, fmt, model, base_net, base_proc, errors, prompt: str, lab
     part = next((i for i, (a, b) in enumerate(zip(want, got)) if a != b), min(len(want), len(got)))
     if tolerance and part:
         return                     # a converted file drifts; what it must not change is the first
+    if tolerance and _margin(model.model, base_proc, prompt) <= tolerance:
+        return                     # the first token is a near-tie inside the file's own noise band
     errors.append(f"{spec.model_type}/{fmt}: {label} chain parts at step {part} of {CHAIN_STEPS}\n"
                   f"  baseline: {want[:part + 2]}\n  flow:     {got[:part + 2]}")
 
@@ -890,7 +903,8 @@ def verify_resume(spec, fmt, model, base_net, base_proc, errors, tolerance: floa
         # a rewind is not bit-exact: the tail is prefilled from a different position, and a
         # quantized file amplifies that into a different token eventually. What a broken rewind
         # changes is what the model says first.
-        if got[:1] != cold[:1]:
+        if got[:1] != cold[:1] and not (tolerance and
+                                        _margin(model.model, base_proc, prompt) <= tolerance):
             errors.append(f"{spec.model_type}/{fmt}: turn {turn}'s first token differs from a cold "
                           f"prefill of the same prompt -- the cache was rewound to something else\n"
                           f"  cold: {cold[:40]!r}\n  resumed: {got[:40]!r}")
@@ -912,7 +926,8 @@ def verify_resume(spec, fmt, model, base_net, base_proc, errors, tolerance: floa
     if late and not tolerance:
         errors.append(f"{spec.model_type}/{fmt}: the resumed cache drifts from a cold prefill -- "
                       + "; ".join(late))
-    if min(reused[1:]) == 0:
+    # an early break leaves fewer than two turns; the break's own error is the report then
+    if len(reused) > 1 and min(reused[1:]) == 0:
         errors.append(f"{spec.model_type}/{fmt}: the conversation's cache served nothing on turns "
                       f"{reused} -- the turns were recomputed, so no rewind was exercised")
     # only a checkpoint-strategy baseline stores at these boundaries; another strategy is
@@ -1153,6 +1168,23 @@ def test_gguf_vision(model, hf_dir, gguf, vision_baseline):
         m.model.eval()
         verify_vision(spec, fmt, m.model, vision_baseline(model), errors)
     _verdict(spec, fmt, errors)
+
+
+@pytest.mark.models
+@pytest.mark.parametrize("model", MODELS)
+def test_logit_softcap_is_applied(model, hf_dir):
+    """An arch whose config declares ``final_logit_softcapping`` must have its logits capped: the
+    cap is part of the model, not a loader detail. A baseline-independent oracle -- the bound is a
+    property of the logits themselves, so it holds whatever the baseline does (or does not do).
+    Archs without a cap skip."""
+    cfg = json.loads((Path(hf_dir(model)) / "config.json").read_text())
+    cap = (cfg.get("text_config") or cfg).get("final_logit_softcapping")
+    if cap is None:
+        pytest.skip(f"{model}: the config declares no final_logit_softcapping")
+    m = flow_load(flow_inspect(str(hf_dir(model))))
+    m.model.eval()
+    worst = float(np.abs(_logits(m.model, IDS)).max())
+    assert worst <= cap + 1e-3, f"{model}: logits reach {worst}, past the {cap} softcap"
 
 
 # --------------------------------------------------------------------------- regressions
