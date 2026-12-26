@@ -13,12 +13,14 @@ tokens. The backend (a ``tokenizers.Tokenizer``) answers for itself where it can
 
 import datetime
 import json
+from functools import partial
 from types import SimpleNamespace
 
 import jinja2
 from jinja2.ext import Extension
 import mlx.core as mx
-from mlx_vlm.tokenizer_utils import TokenizerWrapper
+from mlx_vlm.tokenizer_utils import (BPEStreamingDetokenizer, NaiveStreamingDetokenizer,
+                                     SPMStreamingDetokenizer, TokenizerWrapper)
 
 SPECIAL_TOKENS = {"bos_token": "bos_token_id", "eos_token": "eos_token_id",
                   "unk_token": "unknown_token_id", "pad_token": "padding_token_id"}
@@ -58,6 +60,10 @@ class Tokenizer:
     @property
     def vocab_size(self):
         return len(self.get_vocab())
+
+    @property
+    def vocab(self):
+        return self.tok.get_vocab()   # what the streaming detokenizers index by
 
     @property
     def special_token_ids(self):
@@ -139,11 +145,54 @@ class Tokenizer:
         return Processor(self)
 
 
+# the decoder shapes the incremental detokenizers are written for, as ``tokenizer.json`` describes
+# them: SentencePiece's ▁-fold-plus-byte-fallback chain, with and without the leading-space strip,
+# and OpenAI-style byte-level BPE
+_SPM_DECODER = {"type": "Sequence", "decoders": [
+    {"type": "Replace", "pattern": {"String": "\u2581"}, "content": " "},
+    {"type": "ByteFallback"}, {"type": "Fuse"},
+    {"type": "Strip", "content": " ", "start": 1, "stop": 0}]}
+_SPM_DECODER_NO_STRIP = {**_SPM_DECODER, "decoders": _SPM_DECODER["decoders"][:3]}
+
+
+def _matches(pattern, value) -> bool:
+    """Subset match: every key of the pattern present and equal in ``value``, lists element-wise."""
+    if type(pattern) is not type(value):
+        return False
+    if isinstance(pattern, dict):
+        return all(k in value and _matches(pattern[k], value[k]) for k in pattern)
+    if isinstance(pattern, list):
+        return len(pattern) == len(value) and all(_matches(a, b) for a, b in zip(pattern, value))
+    return pattern == value
+
+
+def _detokenizer_class(tok):
+    """The streaming detokenizer mlx-vlm's ``load_tokenizer`` infers for a backend, from its
+    ``tokenizer.json`` decoder. The naive one re-decodes the whole tail per token and renders
+    byte-fallback pieces differently from the incremental ones, and flow's text has to be the
+    baseline's text -- so both formats infer the same way, off the decoder the backend carries."""
+    backend = getattr(tok, "tok", tok)   # the wrapper carries the backend as .tok
+    try:
+        decoder = json.loads(backend.to_str()).get("decoder")
+    except Exception:
+        decoder = None
+    if _matches(_SPM_DECODER, decoder):
+        return SPMStreamingDetokenizer
+    if _matches(_SPM_DECODER_NO_STRIP, decoder):
+        return partial(SPMStreamingDetokenizer, trim_space=False)
+    if isinstance(decoder, dict) and decoder.get("type") == "ByteLevel":
+        return BPEStreamingDetokenizer
+    return NaiveStreamingDetokenizer
+
+
 class Processor(TokenizerWrapper):
     """mlx-vlm's wrapper, made callable: its input prep calls the processor on the text, and
     ``__getattr__`` cannot forward a special method -- and it asks for ``.tokenizer``, which the
-    wrapper would forward to the *backend* rather than to the tokenizer itself. Two lines of seam
+    wrapper would forward to the *backend* rather than to the tokenizer itself. Three lines of seam
     over the library's own class; everything else is mlx-vlm's."""
+
+    def __init__(self, tokenizer):
+        super().__init__(tokenizer, _detokenizer_class(tokenizer))
 
     def __call__(self, *args, **kwargs):
         return self._tokenizer(*args, **kwargs)
