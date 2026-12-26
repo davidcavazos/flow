@@ -3,10 +3,16 @@ downloaded checkpoint and no per-architecture name mapping.
 
 transformers' runtime ``state_dict`` already carries the HF weight names (``experts.gate_up_proj``,
 ``shard_N``, ``model.language_model.*``), so a generated checkpoint is converter-ready with no
-tree->HF rewriting. The config is transformers' own (``AutoConfig.for_model``), shrunk to test
-scale. The tokenizer is synthetic for archs without a repo; archs with one fetch the real
-assets -- qwen4's GGUF pre-tokenizer hash detection rejects a synthetic one, and the converter
-rejects a tokenizer wider than the config's vocab_size.
+tree->HF rewriting.
+
+Every arch states its family's HF ``repo`` -- required, because the real config.json is the source
+of truth for structure (rope, softcapping, expert layout); a synthesized one hides gaps the real
+checkpoint has. Precedence: generic transformers defaults, then the real config's values over
+them, then the arch's ``structure`` overlay; the width keys shrink off the real config. An arch
+with no fetchable repo opts out with ``"repo": "skip: <reason>"`` (warned once on stderr) and
+falls back to a synthetic tokenizer. A real repo also brings the real tokenizer assets -- qwen4's
+GGUF pre-tokenizer hash detection rejects a synthetic one, and the converter rejects a tokenizer
+wider than the config's vocab_size.
 
 What stays per architecture (``ARCHES``) is only what transformers cannot derive: the model class,
 the converter's ``architectures`` name, the tiny model's structural shape (expert count, layer
@@ -15,6 +21,7 @@ types, PLE layer), the MTP attach (transformers has no MTP for these), and the P
 
 import json
 import shutil
+import sys
 import urllib.request
 from copy import deepcopy
 from pathlib import Path
@@ -65,6 +72,57 @@ def _fetch_config(arch: str, repo: str) -> dict:
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_bytes(response.read())
     return json.loads(cache.read_text())
+
+
+_WARNED = set()
+
+
+def _repo(model_type: str, spec: dict):
+    """The arch's real config source -- required: the family's own config.json is the source of
+    truth for structure. ``"skip: <reason>"`` opts out and warns, for a family with no fetchable
+    repo."""
+    repo = spec.get("repo")
+    if repo is None:
+        raise KeyError(f"{model_type}: 'repo' is required -- build from the family's real "
+                       f"config.json, or opt out with \"repo\": \"skip: <reason>\"")
+    if repo.startswith("skip:"):
+        if model_type not in _WARNED:
+            _WARNED.add(model_type)
+            print(f"warning: {model_type} skips its real config: {repo[len('skip:'):].strip()}",
+                  file=sys.stderr)
+        return None
+    return repo
+
+
+def _apply_real(cfg, section, real: dict) -> None:
+    """The real config's values win over the generic defaults -- update, replace, add. The wrapper
+    keys belong to the generic config and the ARCHES overlay: model_type, architectures, and the
+    section/vision nesting, which _apply_vision merges."""
+    real_section = real.get("text_config", real)
+    for target, source in ((cfg, real), (section, real_section)):
+        for key, value in source.items():
+            if key in ("model_type", "architectures", "text_config", "vision_config"):
+                continue
+            setattr(target, key, value)
+
+
+def _apply_vision(cfg, spec: dict, real: dict) -> None:
+    """The real vision tower's structure over the generic one, then the arch's vision spec shrinks
+    it. A family whose generic config carries no tower (gemma4) states its own."""
+    rv = real.get("vision_config") or {}
+    vision = spec.get("vision")
+    if not rv and vision is None:
+        return
+    vc = getattr(cfg, "vision_config", None)
+    if vc is None:
+        from transformers.models.gemma4 import Gemma4VisionConfig
+        vc = Gemma4VisionConfig()
+        cfg.vision_config = vc
+    for key, value in rv.items():
+        setattr(vc, key, value)
+    if vision:
+        for key, value in vision.items():
+            setattr(vc, key, value)
 
 
 def _vocab_size(arch: str) -> int:
@@ -174,7 +232,7 @@ ARCHES = {
     "qwen3_5": {
         "model": AutoModelForImageTextToText,
         # the converter's qwen vocab path hash-checks the tokenizer, so the real one is needed
-        "repo": "Qwen/Qwen3.5-0.8B",
+        "repo": "Qwen/Qwen3.5-27B",
         "architectures": ["Qwen3_5ForConditionalGeneration"],
         "structure": dict(_QWEN35),
         "vision": {"hidden_size": 32, "depth": 2, "out_hidden_size": 32,
@@ -184,7 +242,7 @@ ARCHES = {
     },
     "qwen3_5_moe": {
         "model": AutoModelForImageTextToText,
-        "repo": "Qwen/Qwen3.5-0.8B",
+        "repo": "Qwen/Qwen3.5-35B-A3B",
         "architectures": ["Qwen3_5MoeForConditionalGeneration"],
         "structure": {**_QWEN35, "num_experts": 32, "num_experts_per_tok": 8},
         "vision": {"hidden_size": 32, "depth": 2, "out_hidden_size": 32,
@@ -194,6 +252,8 @@ ARCHES = {
     },
     "gemma4": {
         "model": AutoModelForImageTextToText,
+        # the -it variant: same config as the base, plus the chat template the resume tests need
+        "repo": "google/gemma-4-26B-A4B-it",
         "architectures": ["Gemma4ForConditionalGeneration"],
         "structure": {"num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 4,
                       "head_dim": 32, "global_head_dim": 64, "num_global_key_value_heads": 2,
@@ -208,13 +268,17 @@ ARCHES = {
                                            "3": {"head_dim": 64, "num_key_value_heads": 2}},
                       "max_position_embeddings": 4096,
                       "eos_token_id": 1, "bos_token_id": 2, "pad_token_id": 0},
+        # the repo's config states vision rope "default", which the transformers builder rejects;
+        # mlx-vlm applies axial rope unconditionally, so "axial" is the same behaviour and builds
         "vision": {"hidden_size": 32, "intermediate_size": 32, "num_hidden_layers": 2,
                    "num_attention_heads": 4, "num_key_value_heads": 4, "head_dim": 32,
-                   "out_hidden_size": 32},
+                   "out_hidden_size": 32,
+                   "rope_parameters": {"rope_theta": 100.0, "rope_type": "axial"}},
         "mtp": None,
     },
     "llama": {
         "model": AutoModelForCausalLM,
+        "repo": "huggyllama/llama-7b",
         "architectures": ["LlamaForCausalLM"],
         "structure": {"num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
                       "rms_norm_eps": 1e-5, "max_position_embeddings": 4096},
@@ -225,38 +289,31 @@ ARCHES = {
 
 
 def _config(model_type: str, spec: dict):
-    """transformers' own config for the architecture, shrunk to test scale."""
+    """The family's real config shrunk to test scale, in precedence order: generic transformers
+    defaults, then the real config.json's values over them, then the ARCHES structure over that.
+    The width keys shrink off whatever the real config states."""
+    repo = _repo(model_type, spec)
     cfg = AutoConfig.for_model(model_type)
     section = getattr(cfg, "text_config", cfg)
     for target in (section, cfg):
         # gemma4 declares head_dim per layer; the tiny model is uniform, so allow the global view
         target.allow_global_per_layer_attribute_access = True
+    real = _fetch_config(model_type, repo) if repo else {}
+    _apply_real(cfg, section, real)
+    for target in (section, cfg):
         for key in WIDTHS:
             if hasattr(target, key):
                 setattr(target, key, BASE_WIDTH)
     for key, value in spec["structure"].items():
         setattr(section, key, value)
-    if spec.get("repo"):
+    if repo:
         # the GGUF converter rejects a tokenizer wider than vocab_size, so the tiny vocab must
         # cover the real tokenizer's ids
-        _fetch_tokenizer(model_type, spec["repo"])
-        real = _fetch_config(model_type, spec["repo"]).get("text_config", {})
+        _fetch_tokenizer(model_type, repo)
         section.vocab_size = _vocab_size(model_type)
-        # a key only some families state (qwen4's output gate)
-        if "output_gate_type" in real:
-            section.output_gate_type = real["output_gate_type"]
     else:
         section.vocab_size = _SYNTH_VOCAB
-    vision = spec.get("vision")
-    if vision is not None:
-        # shrink the family's vision tower to test scale; gemma4's default config carries none
-        vc = getattr(cfg, "vision_config", None)
-        if vc is None:
-            from transformers.models.gemma4 import Gemma4VisionConfig
-            vc = Gemma4VisionConfig()
-            cfg.vision_config = vc
-        for key, value in vision.items():
-            setattr(vc, key, value)
+    _apply_vision(cfg, spec, real)
     cfg.architectures = spec["architectures"]
     return cfg
 
@@ -335,11 +392,8 @@ def generate(model_type: str, out: str | Path, mtp: bool = False) -> Path:
     for target in (conf, section):
         target.pop("allow_global_per_layer_attribute_access", None)
     section.update(spec.get("patch", {}))
-    ple_shards = spec.get("ple_shards")
-    if spec.get("repo"):
-        real = _fetch_config(model_type, spec["repo"]).get("text_config", {})
-        if "split_ngram_parts" in real:
-            ple_shards = real["split_ngram_parts"]
+    # split_ngram_parts rides in from the real config merge; the spec key is the fallback
+    ple_shards = section.get("split_ngram_parts") or spec.get("ple_shards")
     (out / "config.json").write_text(json.dumps(conf, indent=2))
 
     set_seed(42)
@@ -357,8 +411,9 @@ def generate(model_type: str, out: str | Path, mtp: bool = False) -> Path:
         _expand_ple(state, ple_shards)
     save_file(state, str(out / "model.safetensors"), metadata={"format": "pt"})
 
-    if spec.get("repo"):
-        _copy_assets(_fetch_tokenizer(model_type, spec["repo"]), out)
+    repo = _repo(model_type, spec)
+    if repo:
+        _copy_assets(_fetch_tokenizer(model_type, repo), out)
     else:
         _save_tokenizer(out)
     return out

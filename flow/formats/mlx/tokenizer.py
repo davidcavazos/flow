@@ -26,9 +26,12 @@ def build_tokenizer(spec):
     for name in ("add_bos_token", "add_eos_token", "add_prefix_space"):
         if name in tc:
             config[name] = tc[name]
-    # the config names the special tokens as strings; the ids live in the backend's added tokens
+    # the config names the special tokens as strings -- or as AddedToken dicts, the form many
+    # repos' tokenizer_config.json uses; the ids live in the backend's added tokens
     for name, key in SPECIAL_TOKENS.items():
         string = tc.get(name)
+        if isinstance(string, dict):
+            string = string.get("content")
         if string is not None:
             config[name] = string
             tid = backend.token_to_id(string)
