@@ -11,6 +11,7 @@ weights make near-tied heads that quantization noise flips, so the gguf cases ch
 and not the head.
 """
 
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -106,6 +107,61 @@ def test_generated_matches_baseline(generated):
         # conversion's own noise flips
         tol = max(GGUF_TOLERANCE, 0.5 * np.abs(base).max())
         assert np.abs(base - got).max() < tol
+
+
+def _generate(path: Path, **over) -> str:
+    """Greedy generation through flow, for the run-to-run comparisons."""
+    m = flow_inspect(str(path)).plan(Settings(mtp="off", vision="off", **over)).load()
+    return m.generate("The quick brown fox", max_tokens=8, temperature=0)[0]
+
+
+def _shard(src: Path, dst: Path, parts: int = 2) -> Path:
+    """Split a single-file safetensors checkpoint into ``parts`` shard files, byte for byte: the
+    header is re-cut per shard, the data ranges copied. The index file is not carried -- flow globs
+    ``*.safetensors`` and reads byte ranges off whichever shard holds the tensor."""
+    import json
+    import struct
+
+    raw = src.read_bytes()
+    (hlen,) = struct.unpack("<Q", raw[:8])
+    header = json.loads(raw[8:8 + hlen])
+    meta = header.pop("__metadata__", None)
+    data = raw[8 + hlen:]
+    names = sorted(header)
+    dst.mkdir(parents=True, exist_ok=True)
+    for part in range(parts):
+        out_header, blob = ({"__metadata__": meta} if part == 0 and meta else {}), bytearray()
+        for name in names[part::parts]:
+            t = header[name]
+            a, b = t["data_offsets"]
+            out_header[name] = {**t, "data_offsets": [len(blob), len(blob) + b - a]}
+            blob += data[a:b]
+        text = json.dumps(out_header).encode()
+        text += b" " * (-len(text) % 8)          # the format pads the header to a multiple of 8
+        (dst / f"model-{part + 1:05d}-of-{parts:05d}.safetensors").write_bytes(
+            struct.pack("<Q", len(text)) + text + bytes(blob))
+    for f in src.parent.iterdir():
+        if f.name == "model.safetensors" or f.name.endswith(".index.json"):
+            continue
+        if f.is_dir():
+            shutil.copytree(f, dst / f.name, dirs_exist_ok=True)
+        else:
+            shutil.copy2(f, dst / f.name)
+    return dst
+
+
+@pytest.mark.models
+def test_generated_sharded_checkpoint():
+    """A quantized MoE split into two shards loads through flow's own multi-file path -- the store
+    reads byte ranges across the shard files -- and generates what the single file generates."""
+    arch = "qwen4_moe"
+    single = _ensure(arch, "mlx", "q4")
+    want = _generate(single)
+    sharded = _shard(single / "model.safetensors", MODELS_DIR / arch / "q4-mlx-sharded")
+    spec = flow_inspect(str(sharded))
+    assert not spec.gaps, spec.gaps
+    assert len(spec.files) == 2, spec.files
+    assert _generate(sharded) == want
 
 
 @pytest.mark.models

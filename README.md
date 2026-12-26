@@ -18,13 +18,10 @@ reports as a gap.
 ## Setup
 
 ```sh
-./install.sh            # creates .venv, installs, then force-upgrades mlx-vlm
+python3 -m venv .venv
 source .venv/bin/activate
+uv pip install -e ".[dev]"
 ```
-
-`install.sh` is the two-step install the pinned dependency conflict needs: mlx-kquant pins
-`mlx==0.32.3` and mlx-vlm asks for a newer one, so the resolver downgrades mlx-vlm and the script
-upgrades it again with `--no-deps`.
 
 ## Commands
 

@@ -1,15 +1,28 @@
-"""Inspect the test corpus. The GGUF here is the canary: 11 MB, one layer, llama arch."""
+"""Inspect the test corpus: tinygen's llama checkpoint (two layers), GGUF and MLX."""
 
 from pathlib import Path
 
 import pytest
 
+pytest.importorskip("torch", reason="the fixtures are generated with torch")
+
+import tinygen
 from flow.cli import main
 from flow.inspect import inspect
 from flow.spec import TensorRef
 
-GGUF = Path(__file__).parent / "models" / "Tiny-LLM-IQ4_XS.gguf"
-MLX = Path(__file__).parent / "models" / "Tiny-LLM-mlx"
+MODELS_DIR = Path(__file__).parent / "models"
+GGUF = MODELS_DIR / "llama" / "bf16.gguf"
+MLX = MODELS_DIR / "llama" / "bf16-mlx"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def corpus():
+    """Generate the llama fixtures on first use."""
+    if not (MLX / "config.json").exists() or tinygen.stale("llama"):
+        tinygen.generate("llama", MLX)
+    if not GGUF.exists():
+        tinygen.to_gguf("llama", MLX, GGUF, "bf16")
 
 
 @pytest.fixture(scope="module")
@@ -42,7 +55,9 @@ def test_tokenizer(spec):
 
 
 def test_json(spec):
-    assert spec.to_dict()["supported"] and len(spec.to_dict()["tensors"]) == 12
+    from gguf import GGUFReader
+    tensors = spec.to_dict()["tensors"]
+    assert len(tensors) == len(GGUFReader(str(GGUF)).tensors)
 
 
 def test_cli(capsys):

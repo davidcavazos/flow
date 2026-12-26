@@ -62,6 +62,7 @@ def load(spec, options: dict | None = None) -> Model:
     # swaps key on the module path -- and they run after it, on the leaves it built
     install_kquant_modules(model, {(p if p.endswith(".weight") else f"{p}.weight"): c
                                    for p, c in per_tensor.items()})
+    leaves.install_switches(model, per_tensor)
     leaves.install_reordered(model, perms)
 
     # the vision tower, per the vision setting: auto loads the mmproj beside the model, on forces

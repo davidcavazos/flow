@@ -364,6 +364,8 @@ class Store:
                 self.caches[group].free = list(range(len(spec["items"]), n))
                 for i in sorted(spec["items"]):
                     self.caches[group].hot[i] = i
+                    self.caches[group].score[i] = 1.0
+                    self.caches[group].used[i] = 0
         self.wire()
 
     def add_consumer(self, consumer) -> None:

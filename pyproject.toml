@@ -1,6 +1,3 @@
-# There's a pinned version dependency conflict to go around.
-# Install with install.sh script.
-
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"

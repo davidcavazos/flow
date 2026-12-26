@@ -58,8 +58,48 @@ BACKED = ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")
 CONFIG_CACHE = Path(__file__).parent / "models" / "_configs"
 # each architecture's tokenizer assets, cached the same way
 TOKENIZER_CACHE = Path(__file__).parent / "models" / "_tokenizers"
-# the llama.cpp converter, as the supported-models suite leaves it
+# the llama.cpp converter, downloaded on first use
 CONVERTER_DIR = Path(__file__).parent / "models" / "llama.cpp"
+_LLAMA_CPP_API = "https://api.github.com/repos/ggml-org/llama.cpp/contents/"
+_LLAMA_CPP_RAW = "https://raw.githubusercontent.com/ggml-org/llama.cpp/master/"
+
+
+def _converter_present() -> bool:
+    return ((CONVERTER_DIR / "convert_hf_to_gguf.py").exists()
+            and (CONVERTER_DIR / "conversion" / "__init__.py").exists()
+            and (CONVERTER_DIR / "gguf-py" / "gguf" / "__init__.py").exists())
+
+
+def _download_converter() -> None:
+    import urllib.request
+
+    def fetch(url: str, dest: Path) -> None:
+        with urllib.request.urlopen(url) as r:
+            dest.write_bytes(r.read())
+
+    def listing(repo_path: str) -> list:
+        with urllib.request.urlopen(_LLAMA_CPP_API + repo_path) as r:
+            return [e["name"] for e in json.load(r)
+                    if e["type"] == "file" and e["name"].endswith(".py")]
+
+    CONVERTER_DIR.mkdir(parents=True, exist_ok=True)
+    fetch(_LLAMA_CPP_RAW + "convert_hf_to_gguf.py", CONVERTER_DIR / "convert_hf_to_gguf.py")
+    for repo_path, dest in (("conversion", CONVERTER_DIR / "conversion"),
+                            ("gguf-py/gguf", CONVERTER_DIR / "gguf-py" / "gguf")):
+        dest.mkdir(parents=True, exist_ok=True)
+        for name in listing(repo_path):
+            fetch(f"{_LLAMA_CPP_RAW}{repo_path}/{name}", dest / name)
+
+
+def converter() -> Path:
+    """The llama.cpp converter script and the two flat packages it imports, downloaded on first
+    use. master's converter is split across them, and the repo's gguf-py is newer than any released
+    gguf, so all three come from the same place. Raises when the download is incomplete."""
+    if not _converter_present():
+        _download_converter()
+    if not _converter_present():
+        raise RuntimeError("GGUF converter download incomplete")
+    return CONVERTER_DIR / "convert_hf_to_gguf.py"
 
 
 def _provenance_path(arch: str) -> Path:
@@ -393,8 +433,10 @@ def _config(model_type: str, spec: dict):
 
 
 def _init(model) -> None:
-    """Random weights with the few conventions the transforms need: ``A_log`` zeroed (its
-    ``log_negate`` would NaN otherwise), config-backed buffers left at the tree's values.
+    """Random weights with the few conventions the transforms need: ``A_log`` drawn in a range
+    whose ``-exp`` stays bf16-representable (the GGUF converter stores ``-exp(A_log)``; flow
+    recovers it with ``log(-v)``, so any finite value round-trips), config-backed buffers left at
+    the tree's values.
 
     Re-seeded and ordered so the base weights are identical with and without an attached MTP head:
     the head's own construction consumes RNG, and mtp.* names sort last, so the base parameters
@@ -407,13 +449,13 @@ def _init(model) -> None:
             if any(b in name for b in BACKED):
                 continue
             if name.endswith("A_log"):
-                param.zero_()
+                param.uniform_(-4.0, 1.0)        # -exp(A_log) must stay bf16-representable
             elif name.endswith("dt_bias"):
-                param.fill_(1)
+                param.normal_(1.0, 0.3)
             elif "norm" in name and name.endswith("weight"):
-                param.fill_(1)
+                param.normal_(1.0, 0.1)
             elif name.endswith("bias"):
-                param.zero_()
+                param.normal_(0.0, 0.02)
             else:
                 torch.nn.init.normal_(param, mean=0, std=0.02)
 
@@ -537,7 +579,7 @@ def _has_mtp(src: Path) -> bool:
 def _convert(arch: str, src: Path, out: Path, outtype: str, mmproj: bool = False) -> Path:
     import subprocess
     import sys
-    cmd = [sys.executable, str(CONVERTER_DIR / "convert_hf_to_gguf.py"),
+    cmd = [sys.executable, str(converter()),
            str(src.resolve()), "--outtype", outtype, "--outfile", str(out.resolve())]
     if mmproj:
         cmd.append("--mmproj")          # the tower extraction takes no MTP flags

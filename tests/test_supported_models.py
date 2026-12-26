@@ -43,10 +43,10 @@ red); unlisted and clean -> fail (the file is stale, add the entry).
 Failures carry diagnostics -- the config diff against the HF config, the per-tensor weight diff,
 and the first layer where hidden states diverge -- so a red test says where to look.
 
-Note: expert/ngram *streaming* is not exercised beyond its plan -- the bf16 test files carry no
-quantization codec, so the store keeps the experts resident. The GGUF conversions carry the
-checkpoint's own dtype, so the GGUF and MLX files hold bit-identical weights and both formats are
-comparable against the same baseline.
+Note: the bf16 test files carry no quantization codec, so the store keeps the experts resident on
+them; ``test_streaming`` is the one that forces the streaming path. The GGUF conversions carry
+the checkpoint's own dtype, so the GGUF and MLX files hold bit-identical weights and both formats
+are comparable against the same baseline.
 """
 
 import json
@@ -77,52 +77,12 @@ MODELS = list(tinygen.ARCHES)
 
 MODELS_DIR = Path(__file__).parent / "models"
 
-# the llama.cpp converter, downloaded once into tests/models: the script and the two flat packages
-# it imports (conversion/ and gguf-py/gguf/). master's converter is split across them, and the repo's
-# gguf-py is newer than any released gguf, so all three come from the same place.
-CONVERTER_DIR = MODELS_DIR / "llama.cpp"
-CONVERTER = CONVERTER_DIR / "convert_hf_to_gguf.py"
-_LLAMA_CPP_API = "https://api.github.com/repos/ggml-org/llama.cpp/contents/"
-_LLAMA_CPP_RAW = "https://raw.githubusercontent.com/ggml-org/llama.cpp/master/"
-
-
 def _converter() -> Path:
     """The converter script, downloaded on first use. Skips the test when it cannot be fetched."""
-    if not _converter_present():
-        try:
-            _download_converter()
-        except Exception as e:
-            pytest.skip(f"GGUF converter download failed: {type(e).__name__}: {e}")
-        if not _converter_present():
-            pytest.skip("GGUF converter download incomplete")
-    return CONVERTER
-
-
-def _converter_present() -> bool:
-    return (CONVERTER.exists()
-            and (CONVERTER_DIR / "conversion" / "__init__.py").exists()
-            and (CONVERTER_DIR / "gguf-py" / "gguf" / "__init__.py").exists())
-
-
-def _download_converter() -> None:
-    import urllib.request
-
-    def fetch(url: str, dest: Path) -> None:
-        with urllib.request.urlopen(url) as r:
-            dest.write_bytes(r.read())
-
-    def listing(repo_path: str) -> list:
-        with urllib.request.urlopen(_LLAMA_CPP_API + repo_path) as r:
-            return [e["name"] for e in json.load(r)
-                    if e["type"] == "file" and e["name"].endswith(".py")]
-
-    CONVERTER_DIR.mkdir(parents=True, exist_ok=True)
-    fetch(_LLAMA_CPP_RAW + "convert_hf_to_gguf.py", CONVERTER)
-    for repo_path, dest in (("conversion", CONVERTER_DIR / "conversion"),
-                            ("gguf-py/gguf", CONVERTER_DIR / "gguf-py" / "gguf")):
-        dest.mkdir(parents=True, exist_ok=True)
-        for name in listing(repo_path):
-            fetch(f"{_LLAMA_CPP_RAW}{repo_path}/{name}", dest / name)
+    try:
+        return tinygen.converter()
+    except Exception as e:
+        pytest.skip(f"GGUF converter download failed: {type(e).__name__}: {e}")
 
 
 # a fixed prompt prefix, as token ids: short, deterministic, and valid for every vocab here
@@ -232,6 +192,18 @@ def gguf_q(hf_dir):
         _converter()
         if not out.exists():
             tinygen.to_gguf(model, hf_dir(model), out, "q8_0")
+        return out
+    return get
+
+
+@pytest.fixture(scope="module")
+def mlx_q(hf_dir):
+    """The q4-mlx checkpoint: mlx affine quantization -- codec bytes, so the store serves them.
+    Resident and streamed share one kernel here, so the two paths are bit-comparable."""
+    def get(model: str) -> Path:
+        out = MODELS_DIR / model / "q4-mlx"
+        if not (out / "config.json"):
+            tinygen.quantize(hf_dir(model), out)
         return out
     return get
 
@@ -1171,6 +1143,39 @@ def test_gguf_vision(model, hf_dir, gguf, vision_baseline):
         m.model.eval()
         verify_vision(spec, fmt, m.model, vision_baseline(model), errors)
     _verdict(spec, fmt, errors)
+
+
+@pytest.mark.models
+@pytest.mark.parametrize("model", ["qwen4_moe"])
+def test_streaming(model, mlx_q):
+    """Forced streaming: the same quantized checkpoint, the expert cache capped below the expert
+    set, must generate what full residency generates. Streaming is flow's core path and tiny
+    models fit in memory -- nothing else exercises it.
+
+    q4-mlx, not a GGUF: the affine path runs one kernel on both sides, so the comparison is
+    bit-exact. A GGUF's resident leaf (mlx-kquant's gather) and streaming leaf (flow's gather)
+    differ in the last bit, which random-weight MoE routing amplifies into a different answer;
+    and qwen3_5_moe's affine streaming is blocked by mlx-vlm's patch_model rejecting its shared
+    expert. Both are upstream of this test."""
+    spec = flow_inspect(str(mlx_q(model)))
+    assert not spec.gaps, spec.gaps
+    kinds = sorted(set(spec.stream_kinds.values()))
+    assert kinds, f"{model}: the quantized file streams nothing"
+    resident = flow_load(spec, Settings(mtp="off", vision="off"))
+    # no memory limit: with one, a limit roomy enough for the set keeps experts resident whatever
+    # the cap asks; without one, the cap alone decides. The cap sits under the expert set, so the
+    # cache lands at the routable floor and the store serves the rest.
+    streamed = flow_load(spec, Settings(mtp="off", vision="off", memory_limit_gb=None,
+                                        max_expert_cache_gb=0.0001))
+    want = resident.generate(PROMPT, max_tokens=GEN_TOKENS, temperature=0)[0]
+    got = streamed.generate(PROMPT, max_tokens=GEN_TOKENS, temperature=0)[0]
+    # the cap forces the expert store; this fixture's ngram table is under the 4 MB cache floor,
+    # so it stays resident whatever the cap
+    store = streamed.stores.get("expert")
+    assert store is not None, f"{model}: no expert store under the cap"
+    hits, misses = store.stats()["hits"], store.stats()["misses"]
+    assert hits + misses > 0, f"{model}: the expert store served nothing -- streaming never ran"
+    assert got == want, f"{model}: streamed output differs\n  resident: {want!r}\n  streamed: {got!r}"
 
 
 @pytest.mark.models
