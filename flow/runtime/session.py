@@ -32,18 +32,26 @@ class Session:
 
     # -- the boundaries ---------------------------------------------------------------
 
-    def mark(self, length: int, prompt_cache) -> None:
-        """Record the state at a boundary that a trim cannot undo -- the recurrent state.
+    def mark(self, length: int, prompt_cache, token_ids=None) -> None:
+        """Record the state at a boundary that a trim cannot undo -- the recurrent state -- and the
+        tokens it was taken from.
 
         Through the cache's own snapshot, because an untrimmable cache is more than its arrays: an
         ``ArraysCache`` also carries ``lengths`` and ``left_padding``, and a mark that keeps only
         the arrays restores a state whose lengths belong to a later position. The snapshot holds
         references, and mlx arrays are replaced, never written in place -- a mark keeps the ones
         this boundary produced alive, and nothing else.
+
+        The tokens are what makes a mark safe to reuse: a conversation re-renders its template every
+        turn, so the cache's history and a mark's history part ways where the rendering changed, and
+        a mark taken past that point holds another turn's tokens in its window. :meth:`prefix_of`
+        only offers marks whose tokens the new prompt reproduces.
         """
-        self.marks[length] = {i: entry.prefix_cache_snapshot()
-                              for i, entry in enumerate(prompt_cache)
-                              if not entry.is_trimmable()}
+        self.marks[length] = {
+            "cache": {i: entry.prefix_cache_snapshot()
+                      for i, entry in enumerate(prompt_cache)
+                      if not entry.is_trimmable()},
+            "tokens": list(token_ids) if token_ids is not None else []}
         while len(self.marks) > self.limit:
             self.marks.popitem(last=False)
 
@@ -59,7 +67,7 @@ class Session:
     def _rewind(self, length: int) -> None:
         """Put the cache back to ``length``: the marked state, every per-token buffer trimmed."""
         drop = len(self.state.token_ids or []) - length
-        marked = self.marks[length]
+        marked = self.marks[length]["cache"]
         for i, entry in enumerate(self.state.cache):
             if i in marked:
                 # restored to ``length`` by the mark: trimming it again would go past the boundary
@@ -84,13 +92,17 @@ class Session:
     # -- mlx-vlm's hooks ---------------------------------------------------------------
 
     def prefix_of(self, token_ids, **kw) -> int:
-        """How far ``token_ids`` agrees with the cache, snapped down to a mark.
+        """How far ``token_ids`` agrees with the cache, snapped down to a mark whose tokens it
+        reproduces.
 
         The mark is what the cache can be put back to; the tokens between it and the real prefix
-        are the gap the model recomputes.
+        are the gap the model recomputes. A mark whose tokens differ inside that gap is not a
+        rollback point at all -- its window state belongs to another turn's text -- so it is skipped
+        and the next one down is offered.
         """
         shared = self._shared(token_ids, **kw)
-        found = [n for n in self.marks if n <= shared]
+        ids = list(token_ids)
+        found = [n for n in self.marks if n <= shared and self.marks[n]["tokens"] == ids[:n]]
         return max(found) if found else 0
 
     def owns(self, cache) -> bool:

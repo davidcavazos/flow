@@ -55,7 +55,7 @@ class Run:
         if disk is not None:
             disk.flow_disk = self.flow_disk
         if self.session is not None:
-            self.session.mark(len(token_ids), prompt_cache)
+            self.session.mark(len(token_ids), prompt_cache, token_ids)
         return self.manager.store_exact_cache(token_ids, prompt_cache, **kw)
 
 
