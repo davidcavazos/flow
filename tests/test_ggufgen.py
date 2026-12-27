@@ -99,6 +99,23 @@ def test_compile_add_other_constant_still_errors():
     assert [e.category for e in failed] == ["UnknownTorchOp"]
 
 
+def test_compile_meta_emits_keys():
+    # a writer method built from one hparam, whose GGUF key the AST resolves -> KEYS
+    node = {"kind": "meta", "location": "conversion/qwen4exp.py:124", "context": {
+        "method": "add_hyper_connection_count", "args": [4], "kwargs": {}, "hparams": ["hc_count"]}}
+    compiled, failed = compiler.compile_ir([node], collect_errors=True)
+    assert failed == []
+    assert compiled == [{"KEYS": {"hc_count": "hyper_connection.count"}}]
+
+
+def test_compile_meta_without_a_single_hparam_still_errors():
+    # a computed value (no direct hparam) has no KEYS entry yet
+    node = {"kind": "meta", "location": "conversion/qwen4exp.py:134", "context": {
+        "method": "add_attention_compress_ratios", "args": [[0]], "kwargs": {}, "hparams": []}}
+    _, failed = compiler.compile_ir([node], collect_errors=True)
+    assert [e.category for e in failed] == ["UnknownWriterMethod"]
+
+
 def test_compile_stub_fails_fast_and_collects():
     nodes = ir.to_ir([
         {"kind": "writer", "method": "add_block_count", "args": [40], "kwargs": {}, "location": "a.py:1"},

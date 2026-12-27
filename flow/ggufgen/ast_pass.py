@@ -17,6 +17,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONVERSION = REPO_ROOT / "tests" / "models" / "llama.cpp" / "conversion"
+GGUF_WRITER = REPO_ROOT / "tests" / "models" / "llama.cpp" / "gguf-py" / "gguf" / "gguf_writer.py"
+GGUF_CONSTANTS = REPO_ROOT / "tests" / "models" / "llama.cpp" / "gguf-py" / "gguf" / "constants.py"
 
 # local names the converter binds to self.hparams before reading keys off them
 _HPARAM_NAMES = frozenset({"hp", "hparams"})
@@ -26,28 +28,48 @@ def _relpath(path: Path) -> str:
     return f"conversion/{path.name}"
 
 
-def _hparam_keys(node: ast.AST) -> list:
-    """The HF config keys read inside an expression: ``hp["y"]``, ``hp.get("y")``,
-    ``self.hparams[...]``, ``self.find_hparam([...])``."""
-    keys = []
-    for n in ast.walk(node):
-        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) \
-                and n.value.id in _HPARAM_NAMES and isinstance(n.slice, ast.Constant) \
-                and isinstance(n.slice.value, str):
-            keys.append(n.slice.value)
-        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
-                and n.func.attr in ("get", "pop") and n.args \
-                and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str):
-            obj = n.func.value
-            is_hparams = (isinstance(obj, ast.Name) and obj.id in _HPARAM_NAMES) or \
-                (isinstance(obj, ast.Attribute) and obj.attr == "hparams")
-            if is_hparams:
-                keys.append(n.args[0].value)
-        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
-                and n.func.attr == "find_hparam" and n.args \
-                and isinstance(n.args[0], (ast.List, ast.Tuple)):
-            keys.extend(e.value for e in n.args[0].elts if isinstance(e, ast.Constant))
-    return keys
+def _direct_key(arg, var_keys: dict | None = None):
+    """The one HF config key an ``add_X`` value reads *directly* -- a bare ``hp["y"]`` /
+    ``hp.get("y")`` / single-candidate ``find_hparam(["y"])``, or a local bound to exactly one of
+    those. Anything wrapped in arithmetic (``rope_dim * partial_rotary_factor``) or with several
+    candidate keys is not a direct lookup and yields None: it is a DERIVED key (§6.2), not KEYS."""
+    var_keys = var_keys or {}
+    if isinstance(arg, ast.Name):
+        keys = var_keys.get(arg.id)
+        return keys[0] if keys and len(keys) == 1 else None
+    if isinstance(arg, ast.Subscript) and isinstance(arg.value, ast.Name) \
+            and arg.value.id in _HPARAM_NAMES and isinstance(arg.slice, ast.Constant) \
+            and isinstance(arg.slice.value, str):
+        return arg.slice.value
+    if isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute):
+        obj = arg.func.value
+        if arg.func.attr in ("get", "pop") and arg.args \
+                and isinstance(arg.args[0], ast.Constant) and isinstance(arg.args[0].value, str) \
+                and ((isinstance(obj, ast.Name) and obj.id in _HPARAM_NAMES)
+                     or (isinstance(obj, ast.Attribute) and obj.attr == "hparams")):
+            return arg.args[0].value
+        if arg.func.attr == "find_hparam" and arg.args \
+                and isinstance(arg.args[0], (ast.List, ast.Tuple)) \
+                and len(arg.args[0].elts) == 1 and isinstance(arg.args[0].elts[0], ast.Constant):
+            return arg.args[0].elts[0].value
+    return None
+
+
+def _var_keys(func: ast.AST) -> dict:
+    """Within a function, the locals bound to exactly one hparam key (``var = hp["x"]``,
+    ``var := self.find_hparam(["x"])`` -- Assign and walrus)."""
+    out = {}
+    for n in ast.walk(func):
+        target = value = None
+        if isinstance(n, ast.Assign) and len(n.targets) == 1:
+            target, value = n.targets[0], n.value
+        elif isinstance(n, ast.NamedExpr):
+            target, value = n.target, n.value
+        if target is not None and isinstance(target, ast.Name):
+            key = _direct_key(value)
+            if key:
+                out[target.id] = [key]
+    return out
 
 
 def _is_writer_add(node: ast.AST) -> bool:
@@ -81,10 +103,16 @@ def index_add_x() -> dict:
     """{(file, line): {"method", "hparams"}} for every gguf_writer.add_X call in conversion/."""
     out = {}
     for path in sorted(CONVERSION.glob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text())):
-            if _is_writer_add(node):
-                out[(_relpath(path), node.lineno)] = {
-                    "method": node.func.attr, "hparams": _hparam_keys(node)}
+        tree = ast.parse(path.read_text())
+        for func in ast.walk(tree):
+            if not isinstance(func, ast.FunctionDef):
+                continue
+            var_keys = _var_keys(func)
+            for node in ast.walk(func):
+                if _is_writer_add(node):
+                    key = _direct_key(node.args[0], var_keys) if node.args else None
+                    out[(_relpath(path), node.lineno)] = {
+                        "method": node.func.attr, "hparams": [key] if key else []}
     return out
 
 
@@ -97,6 +125,40 @@ def index_match_arms() -> dict:
                 patterns = _patterns(node)
                 if patterns:
                     out.setdefault((_relpath(path), node.lineno), []).extend(patterns)
+    return out
+
+
+def _keys_constants() -> dict:
+    """{"Class.CONST": "{arch}.suffix"} for the two-level keys in constants.py's Keys class."""
+    out = {}
+    for node in ast.walk(ast.parse(GGUF_CONSTANTS.read_text())):
+        if isinstance(node, ast.ClassDef) and node.name == "Keys":
+            for sub in node.body:
+                if isinstance(sub, ast.ClassDef):
+                    for assign in sub.body:
+                        if (isinstance(assign, ast.Assign) and len(assign.targets) == 1
+                                and isinstance(assign.targets[0], ast.Name)
+                                and isinstance(assign.value, ast.Constant)
+                                and isinstance(assign.value.value, str)):
+                            out[f"{sub.name}.{assign.targets[0].id}"] = assign.value.value
+    return out
+
+
+def index_writer_keys() -> dict:
+    """{writer method: GGUF key suffix} -- each ``add_X`` writes ``Keys.A.B`` = ``{arch}.suffix``,
+    and flow's KEYS values are that suffix. The link a meta node needs to become a KEYS entry."""
+    constants = _keys_constants()
+    out = {}
+    for node in ast.walk(ast.parse(GGUF_WRITER.read_text())):
+        if not isinstance(node, ast.FunctionDef) or not node.name.startswith("add_"):
+            continue
+        for ref in ast.walk(node):
+            if (isinstance(ref, ast.Attribute) and isinstance(ref.value, ast.Attribute)
+                    and isinstance(ref.value.value, ast.Name) and ref.value.value.id == "Keys"):
+                key = constants.get(f"{ref.value.attr}.{ref.attr}")
+                if key:
+                    out[node.name] = key.removeprefix("{arch}.")
+                    break
     return out
 
 

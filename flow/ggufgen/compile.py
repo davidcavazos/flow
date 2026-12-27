@@ -7,9 +7,19 @@ Fail-fast by default; ``collect_errors`` continues past the first failure and re
 """
 
 try:  # package context (tests, later phases); the worker imports these as top-level modules
-    from . import errors
+    from . import ast_pass, errors
 except ImportError:
-    import errors
+    import ast_pass, errors
+
+_KEYS_INDEX = None
+
+
+def _writer_keys() -> dict:
+    """The §5.5 writer-method -> GGUF-key-suffix index, built once."""
+    global _KEYS_INDEX
+    if _KEYS_INDEX is None:
+        _KEYS_INDEX = ast_pass.index_writer_keys()
+    return _KEYS_INDEX
 
 
 def suffix(name: str) -> str:
@@ -45,7 +55,21 @@ def _emit(node: dict):
         rule = _emit_op(node)
         if rule is not None:
             return rule
+    if node["kind"] == "meta":
+        rule = _emit_meta(node)
+        if rule is not None:
+            return rule
     raise errors.error_for_node(node)
+
+
+def _emit_meta(node: dict):
+    """meta -> KEYS: a writer method built from exactly one hparam key reads that key directly."""
+    ctx = node["context"]
+    hparams = ctx.get("hparams") or []
+    suffix = _writer_keys().get(ctx["method"])
+    if suffix and len(hparams) == 1:
+        return {"KEYS": {hparams[0]: suffix}}
+    return None
 
 
 def _emit_op(node: dict):
