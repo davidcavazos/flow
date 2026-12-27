@@ -3,10 +3,12 @@
 import argparse
 
 from flow import __version__
+from . import generate_gguf_arch as gen_command
 from . import inspect as inspect_command
 from . import run as run_command, serve as serve_command
 
-COMMANDS = {"inspect": inspect_command, "run": run_command, "serve": serve_command}
+COMMANDS = {"generate-gguf-arch": gen_command, "inspect": inspect_command,
+            "run": run_command, "serve": serve_command}
 
 
 def parser() -> argparse.ArgumentParser:

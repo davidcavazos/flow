@@ -1,0 +1,56 @@
+"""Phase-0 worker: resolve -> synthetic checkpoint -> instrumented converter run -> trace JSON.
+
+Run as a script file (``python flow/ggufgen/_worker.py ...``), not as ``-m flow.ggufgen._worker``:
+importing the flow package pulls in the installed gguf, which would shadow the vendored gguf-py
+the converter needs. The sibling modules import each other as top-level modules from this
+directory and never import flow.
+"""
+
+import argparse
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import resolve  # noqa: E402
+import synth  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("model", help="local directory, HF repo id, or HF URL")
+    ap.add_argument("--arch", default=None)
+    ap.add_argument("--outtype", choices=["f32", "f16", "bf16"], default="bf16")
+    ap.add_argument("--shrink", type=int, default=8, help="width-shrink divisor")
+    ap.add_argument("--trace", help="write the raw trace IR (JSON) here")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+
+    model_dir = resolve.resolve(args.model)
+    print(f"resolved: {model_dir}", file=sys.stderr)
+
+    synth_dir = resolve.CACHE / "_synth" / f"{model_dir.name}-s{args.shrink}"
+    inventory = synth.build(model_dir, args.shrink, synth_dir)
+    print(f"synthetic checkpoint: {synth_dir} ({len(inventory['tensors'])} tensors, "
+          f"auto={inventory['auto']})", file=sys.stderr)
+
+    import instrument
+    rec = instrument.Recorder()
+    arch = instrument.run(synth_dir, args.outtype, args.arch, rec)
+    print(f"arch: {arch}", file=sys.stderr)
+
+    counts = Counter(e["kind"] for e in rec.events)
+    print("events: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())), file=sys.stderr)
+
+    if args.trace:
+        trace = {"model": args.model, "arch": arch, "synth_dir": str(synth_dir),
+                 "shrink": args.shrink, "outtype": args.outtype, "events": rec.events}
+        Path(args.trace).write_text(json.dumps(trace, indent=1, default=str))
+        print(f"trace: {args.trace}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
