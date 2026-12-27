@@ -20,6 +20,8 @@ def add(sub, name):
     p.add_argument("--outtype", choices=["f32", "f16", "bf16"], default="bf16")
     p.add_argument("--shrink", type=int, default=8, help="width-shrink divisor for the synthetic config")
     p.add_argument("--trace", help="dump the raw trace IR (JSON) for debugging")
+    p.add_argument("--collect-errors", action="store_true",
+                   help="report every unsupported node, not just the first")
     p.add_argument("--verbose", action="store_true")
     return p
 
@@ -34,6 +36,8 @@ def run(args) -> int:
         cmd += ["--arch", args.arch]
     if args.trace:
         cmd += ["--trace", args.trace]
+    if args.collect_errors:
+        cmd.append("--collect-errors")
     if args.verbose:
         cmd.append("--verbose")
     # the worker runs in its own interpreter: the vendored gguf-py must win over the installed one

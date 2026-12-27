@@ -14,6 +14,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import compile as compiler  # noqa: E402  (the stub compiler; shadows nothing the worker uses)
+import errors  # noqa: E402
+import ir  # noqa: E402
+import report  # noqa: E402
 import resolve  # noqa: E402
 import synth  # noqa: E402
 
@@ -25,6 +29,8 @@ def main() -> int:
     ap.add_argument("--outtype", choices=["f32", "f16", "bf16"], default="bf16")
     ap.add_argument("--shrink", type=int, default=8, help="width-shrink divisor")
     ap.add_argument("--trace", help="write the raw trace IR (JSON) here")
+    ap.add_argument("--collect-errors", action="store_true",
+                    help="report every unsupported node, not just the first")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -49,7 +55,16 @@ def main() -> int:
                  "shrink": args.shrink, "outtype": args.outtype, "events": rec.events}
         Path(args.trace).write_text(json.dumps(trace, indent=1, default=str))
         print(f"trace: {args.trace}", file=sys.stderr)
-    return 0
+
+    # phase 1: the stub compiler errors on every node -- the errors enumerate the vocabulary
+    compiled, failed = [], []
+    try:
+        compiled, failed = compiler.compile_ir(ir.to_ir(rec.events),
+                                               collect_errors=args.collect_errors)
+    except errors.GenError as e:
+        failed = [e]
+    print(report.report(compiled, failed))
+    return 0 if not failed else 1
 
 
 if __name__ == "__main__":

@@ -1,0 +1,68 @@
+"""Phase 1: the error taxonomy, reporting, IR normalization, and the stub compiler."""
+
+import pytest
+
+from flow.ggufgen import compile as compiler
+from flow.ggufgen import errors, ir, report
+
+
+def test_every_category_formats():
+    for cls in (errors.UnknownTorchOp, errors.UnknownWriterMethod, errors.UnresolvableBranch,
+                errors.QuantOpaque, errors.HparamsMutation, errors.CrossModelTarget,
+                errors.StreamedProducer, errors.MissingShape, errors.MissingFile,
+                errors.DerivationAmbiguous, errors.ResidualRequired, errors.UnknownRuleError):
+        e = cls("conversion/x.py:1", {"tensor": "blk.0.w"}, "do X")
+        assert e.category != "GenError"
+        assert "conversion/x.py:1" in str(e)
+        assert e.to_dict()["category"] == e.category
+
+
+def test_error_for_node_categorizes_and_catches_all():
+    op = errors.error_for_node({"kind": "op", "location": "a.py:1", "context": {"op": "aten.cat"}})
+    assert isinstance(op, errors.UnknownTorchOp)
+    meta = errors.error_for_node({"kind": "meta", "location": "a.py:2", "context": {"method": "add_x"}})
+    assert isinstance(meta, errors.UnknownWriterMethod)
+    streamed = errors.error_for_node({"kind": "streamed", "location": "a.py:3", "context": {}})
+    assert isinstance(streamed, errors.StreamedProducer)
+    # the catch-all: an unknown IR kind still errors, never passes silently
+    unknown = errors.error_for_node({"kind": "nonsense", "location": "a.py:4", "context": {}})
+    assert isinstance(unknown, errors.UnknownRuleError)
+
+
+def test_format_error_hides_the_node_and_shows_action():
+    e = errors.UnknownRuleError("a.py:9", {"hf": "x", "node": {"kind": "rename"}}, "add an entry")
+    text = report.format_error(e)
+    assert "[UnknownRuleError] a.py:9" in text
+    assert "hf: 'x'" in text
+    assert "action: add an entry" in text
+    assert "node" not in text
+
+
+def test_to_ir_classifies_events():
+    events = [
+        {"kind": "writer", "method": "add_block_count", "args": [40], "kwargs": {}, "location": "a.py:1"},
+        {"kind": "filter", "name": "model.embed.weight", "mapped": "token_embd.weight", "kept": True, "location": "a.py:2"},
+        {"kind": "filter", "name": "model.embed.unchanged", "mapped": "model.embed.unchanged", "kept": True, "location": "a.py:3"},
+        {"kind": "filter", "name": "model.visual.w", "mapped": None, "kept": False, "location": "a.py:4"},
+        {"kind": "op", "op": "aten.arange.default", "inputs": [], "out": {}, "location": "a.py:5"},
+        {"kind": "op", "op": "aten.cat.default", "inputs": [{"shape": [2, 2]}], "out": {"shape": [4, 2]}, "location": "a.py:6"},
+        {"kind": "op", "op": "aten.slice.Tensor", "inputs": [{"shape": [4, 2]}, 0, 2], "out": {"shape": [2, 2]}, "location": "a.py:7"},
+        {"kind": "op", "op": "aten.exp.default", "inputs": [], "out": {}, "location": "a.py:8"},
+    ]
+    kinds = [n["kind"] for n in ir.to_ir(events)]
+    assert kinds == ["meta", "rename", "skip", "fuse", "split", "op"]  # arange dropped, unchanged filter not a rename
+
+
+def test_compile_stub_fails_fast_and_collects():
+    nodes = ir.to_ir([
+        {"kind": "writer", "method": "add_block_count", "args": [40], "kwargs": {}, "location": "a.py:1"},
+        {"kind": "filter", "name": "model.visual.w", "mapped": None, "kept": False, "location": "a.py:2"},
+        {"kind": "op", "op": "aten.cat.default", "inputs": [], "out": {}, "location": "a.py:3"},
+    ])
+    # fail-fast: the first non-skip node raises
+    with pytest.raises(errors.UnknownWriterMethod):
+        compiler.compile_ir(nodes)
+    # collect: skip never errors, the rest do
+    compiled, failed = compiler.compile_ir(nodes, collect_errors=True)
+    assert compiled == []
+    assert [e.category for e in failed] == ["UnknownWriterMethod", "UnknownTorchOp"]
