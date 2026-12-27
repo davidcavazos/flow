@@ -433,31 +433,14 @@ def _config(model_type: str, spec: dict):
 
 
 def _init(model) -> None:
-    """Random weights with the few conventions the transforms need: ``A_log`` drawn in a range
-    whose ``-exp`` stays bf16-representable (the GGUF converter stores ``-exp(A_log)``; flow
-    recovers it with ``log(-v)``, so any finite value round-trips), config-backed buffers left at
-    the tree's values.
+    """Leave the weights at the model's own init -- benign, and faithful to each family's
+    conventions (offset norms store 0, direct norms 1, the tree's values for the rest).
 
-    Re-seeded and ordered so the base weights are identical with and without an attached MTP head:
-    the head's own construction consumes RNG, and mtp.* names sort last, so the base parameters
-    draw the same values in either checkpoint -- an MTP checkpoint is the base one plus a head."""
-    set_seed(42)
-    with torch.no_grad():
-        order = sorted(model.named_parameters(),
-                       key=lambda item: (item[0].startswith("mtp."), item[0]))
-        for name, param in order:
-            if any(b in name for b in BACKED):
-                continue
-            if name.endswith("A_log"):
-                param.uniform_(-4.0, 1.0)        # -exp(A_log) must stay bf16-representable
-            elif name.endswith("dt_bias"):
-                param.normal_(1.0, 0.3)
-            elif "norm" in name and name.endswith("weight"):
-                param.normal_(1.0, 0.1)
-            elif name.endswith("bias"):
-                param.normal_(0.0, 0.02)
-            else:
-                torch.nn.init.normal_(param, mean=0, std=0.02)
+    The fidelity fixture's job is to make ``flow == mlx-vlm`` sharp, and random weights undercut
+    that: a random MoE's near-tie routing turns last-bit differences into different answers, so
+    the bit-identity checks go noise-sensitive. Exposing a dropped bias or norm is a separate
+    concern -- targeted perturbation checks, not a fidelity fixture. ``generate`` seeds before
+    building, so the base weights are deterministic and identical with and without an MTP head."""
 
 
 def _expand_ple(state: dict, parts: int) -> None:

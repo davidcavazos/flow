@@ -38,9 +38,11 @@ class Session:
 
         Through the cache's own snapshot, because an untrimmable cache is more than its arrays: an
         ``ArraysCache`` also carries ``lengths`` and ``left_padding``, and a mark that keeps only
-        the arrays restores a state whose lengths belong to a later position. The snapshot holds
-        references, and mlx arrays are replaced, never written in place -- a mark keeps the ones
-        this boundary produced alive, and nothing else.
+        the arrays restores a state whose lengths belong to a later position. The snapshot hands
+        back references, and the state it points at is a *list* the cache writes in place on every
+        later turn -- the arrays themselves are replaced, never mutated, so :meth:`_detach` copies
+        the list (cheap) and keeps the array references; without it a later turn overwrites the
+        boundary's state and the rewind restores the wrong one.
 
         The tokens are what makes a mark safe to reuse: a conversation re-renders its template every
         turn, so the cache's history and a mark's history part ways where the rendering changed, and
@@ -48,7 +50,7 @@ class Session:
         only offers marks whose tokens the new prompt reproduces.
         """
         self.marks[length] = {
-            "cache": {i: entry.prefix_cache_snapshot()
+            "cache": {i: self._detach(entry.prefix_cache_snapshot())
                       for i, entry in enumerate(prompt_cache)
                       if not entry.is_trimmable()},
             "tokens": list(token_ids) if token_ids is not None else []}
@@ -70,11 +72,22 @@ class Session:
         marked = self.marks[length]["cache"]
         for i, entry in enumerate(self.state.cache):
             if i in marked:
-                # restored to ``length`` by the mark: trimming it again would go past the boundary
-                entry.prefix_cache_restore(marked[i])
+                # restored to ``length`` by the mark: trimming it again would go past the boundary.
+                # Detached again so the cache writes into its own list, not the mark's.
+                entry.prefix_cache_restore(self._detach(marked[i]))
             elif drop:
                 self._trim(entry, drop)
         self.state.token_ids = self.state.token_ids[:length]
+
+    @staticmethod
+    def _detach(snapshot):
+        """Copy the snapshot's mutable containers so neither a later turn nor the restore can
+        write through the mark. Only the state list is mutable; mlx arrays are replaced, never
+        written in place, so their references are safe to keep."""
+        out = dict(snapshot)
+        if isinstance(out.get("state"), list):
+            out["state"] = list(out["state"])
+        return out
 
     @staticmethod
     def _trim(entry, drop: int) -> None:
