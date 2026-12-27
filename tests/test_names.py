@@ -10,6 +10,7 @@ from flow.runtime import ops
 from flow.formats.gguf import config as gguf_config
 from flow.formats.gguf import names
 from flow.formats.gguf.models import qwen4exp
+from flow.formats.gguf import models as models_pkg
 
 # a gated-delta block small enough to do arithmetic on: 2*128*2 + 64*4 = 768 qkv rows, 256 gate
 CONFIG = {"linear_key_head_dim": 128, "linear_num_key_heads": 2, "linear_value_head_dim": 64,
@@ -78,6 +79,37 @@ def test_slices_must_cover_the_tensor():
     with pytest.raises(ValueError, match="slices take"):
         ops.unstack({"blk.0.attn_qkv_gate.weight": ("", ())},
                     {"blk.0.attn_qkv_gate.weight": mx.zeros((1024, 4), mx.uint8)}, {}, sliced)
+
+def test_json_rules_load_into_a_namespace(tmp_path):
+    # a generated <arch>.json presents its rules as attributes, like a module would
+    (tmp_path / "fakearch.json").write_text(
+        '{"arch": "fakearch", "rules": {"NAME_MAP": {".a.weight": ".x.weight"}, '
+        '"OPS": {".b.weight": ["minus_one"]}}}')
+    ns = models_pkg._load("fakearch", tmp_path)
+    assert ns.NAME_MAP == {".a.weight": ".x.weight"}
+    assert ns.OPS == {".b.weight": ["minus_one"]}
+    assert getattr(ns, "PREFIX", "") == ""          # absent attributes fall back at use sites
+
+
+def test_json_custom_module_overrides_and_supplies(tmp_path, monkeypatch):
+    # the declared custom module wins on shared attributes and supplies the callables JSON cannot hold
+    (tmp_path / "fakearch.json").write_text(
+        '{"arch": "fakearch", "custom": "fakearch_custom.py", "rules": {"NAME_MAP": {".a.weight": ".x.weight"}}}')
+    custom = SimpleNamespace(NAME_MAP={".a.weight": ".custom.weight"},
+                             split_rows=lambda _s, _c: 7, _private=1)
+    monkeypatch.setattr(models_pkg.importlib, "import_module", lambda _name: custom)
+    ns = models_pkg._load("fakearch", tmp_path)
+    assert ns.NAME_MAP == {".a.weight": ".custom.weight"}   # custom overrides JSON
+    assert ns.split_rows(".a.weight", {}) == 7               # callable carried by custom
+    assert not hasattr(ns, "_private")                       # dunders/private skipped
+
+
+def test_py_fallback_and_absent(tmp_path):
+    # no JSON -> the hand-written .py; neither -> None
+    assert models_pkg._load("qwen4exp", tmp_path) is None      # tmp_path has no qwen4exp.py
+    assert models_pkg._load("qwen4exp") is qwen4exp            # the package dir does
+    assert models_pkg._load("no_such_arch_xyz") is None
+
 
 def test_the_rope_scaling_is_read_out_of_the_files_own_factors(tmp_path):
     """llama.cpp keeps a llama3 rope scaling only as a per-band factor tensor. The factor and the

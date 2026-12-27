@@ -27,20 +27,45 @@ optional:
     the drafter wants split.
 
 Everything here is data or a small function; :func:`get` reads the directory.
+
+An architecture may instead carry a generated ``<arch>.json`` (from
+``flow generate-gguf-arch``): :func:`get` builds a namespace from its ``rules`` and merges the
+``custom`` module it declares (callables -- ``split_rows``, ``shard_table``, ``fix_config``,
+``DERIVED`` lambdas -- and any fact the generator cannot derive; the custom module's attributes
+win). The hand-written ``<arch>.py`` remains the fallback for architectures without a JSON.
 """
 
 import importlib
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 
 _loaded: dict = {}
 
 
 def get(arch: str):
-    """The module for an architecture, or None when the directory has no file for it. Imported on
-    first use, one architecture at a time: a file that fails to import breaks its own architecture,
-    not the ones that work."""
+    """The module (or namespace) for an architecture, or None when the directory has nothing for
+    it. Loaded on first use, one architecture at a time: a file that fails to import breaks its own
+    architecture, not the ones that work."""
     if arch not in _loaded:
-        path = Path(__path__[0]) / f"{arch}.py"
-        _loaded[arch] = importlib.import_module(f"{__name__}.{arch}") if path.exists() else None
+        _loaded[arch] = _load(arch)
     return _loaded[arch]
+
+
+def _load(arch: str, directory: Path | None = None):
+    """JSON rules + declared custom module when a ``<arch>.json`` exists, else the ``<arch>.py``
+    module, else None. ``directory`` is injectable for tests; it defaults to this package."""
+    directory = Path(directory) if directory is not None else Path(__path__[0])
+    json_path = directory / f"{arch}.json"
+    if json_path.exists():
+        data = json.loads(json_path.read_text())
+        namespace = SimpleNamespace(**data.get("rules", {}))
+        if data.get("custom"):
+            custom = importlib.import_module(f"{__name__}.{data['custom'][:-3]}")
+            for name in dir(custom):
+                if not name.startswith("_"):
+                    setattr(namespace, name, getattr(custom, name))
+        return namespace
+    path = directory / f"{arch}.py"
+    return importlib.import_module(f"{__name__}.{arch}") if path.exists() else None
