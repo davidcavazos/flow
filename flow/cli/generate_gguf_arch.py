@@ -5,8 +5,10 @@ Phase 0: no compiler yet. The run produces a raw trace (``--trace``); the JSON r
 ``--check`` / ``--sweep`` verification land in later phases.
 """
 
+import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 WORKER = Path(__file__).resolve().parents[2] / "flow" / "ggufgen" / "_worker.py"
@@ -22,6 +24,8 @@ def add(sub, name):
     p.add_argument("--trace", help="dump the raw trace IR (JSON) for debugging")
     p.add_argument("--collect-errors", action="store_true",
                    help="report every unsupported node, not just the first")
+    p.add_argument("--check", action="store_true",
+                   help="diff the generated rules against the hand-written models/<arch>.py")
     p.add_argument("--verbose", action="store_true")
     return p
 
@@ -41,4 +45,14 @@ def run(args) -> int:
     if args.verbose:
         cmd.append("--verbose")
     # the worker runs in its own interpreter: the vendored gguf-py must win over the installed one
+    if args.check:
+        # the diff imports flow (the hand-written module), so it runs here, not in the worker
+        from flow.ggufgen import check
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+            rules_path = tmp.name
+        cmd += ["--rules", rules_path, "--collect-errors"]
+        rc = subprocess.run(cmd).returncode
+        data = json.loads(Path(rules_path).read_text())
+        print(check.format_report(data["arch"], check.diff(data["arch"], data["rules"])))
+        return rc
     return subprocess.run(cmd).returncode

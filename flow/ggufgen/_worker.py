@@ -29,6 +29,7 @@ def main() -> int:
     ap.add_argument("--outtype", choices=["f32", "f16", "bf16"], default="bf16")
     ap.add_argument("--shrink", type=int, default=8, help="width-shrink divisor")
     ap.add_argument("--trace", help="write the raw trace IR (JSON) here")
+    ap.add_argument("--rules", help="write the compiled rules (JSON) here, for --check to diff")
     ap.add_argument("--collect-errors", action="store_true",
                     help="report every unsupported node, not just the first")
     ap.add_argument("--verbose", action="store_true")
@@ -69,6 +70,9 @@ def main() -> int:
             rules.setdefault(key, {}).update(value)
     if rules:
         print("rules: " + json.dumps(rules, sort_keys=True), file=sys.stderr)
+    if args.rules:
+        Path(args.rules).write_text(json.dumps({"arch": arch, "rules": rules}, indent=1))
+        print(f"rules: {args.rules}", file=sys.stderr)
     print(report.report(compiled, failed))
     return 0 if not failed else 1
 

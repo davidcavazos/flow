@@ -2,7 +2,7 @@
 
 import pytest
 
-from flow.ggufgen import ast_pass, compile as compiler
+from flow.ggufgen import ast_pass, check, compile as compiler
 from flow.ggufgen import errors, ir, report
 
 
@@ -114,6 +114,16 @@ def test_compile_rename_emits_name_and_root_maps():
         {"NAME_MAP": {".hc_attn_norm.weight": ".attn_hyper_connection.hc_norm.weight"}},
         {"ROOT_MAP": {"output_hc_norm.weight": "model.hyper_connection_mixer.hc_norm.weight"}},
     ]
+
+
+def test_check_norm_and_diff_against_ground_truth():
+    # JSON turns tuples into lists; the diff compares sequences by content
+    assert check._norm(["minus_one"]) == check._norm(("minus_one",))
+    # a NAME_MAP row that is in qwen4exp.py matches; an absent category reports nothing
+    result = check.diff("qwen4exp", {"NAME_MAP": {".ple_key.weight": ".ple.key_proj.weight"}})
+    assert result["NAME_MAP"]["match"] == 1
+    assert result["NAME_MAP"]["mismatch"] == {}
+    assert "ROOT_MAP" not in result or result["ROOT_MAP"]["gen_total"] == 0
 
 
 def test_compile_meta_emits_keys():
