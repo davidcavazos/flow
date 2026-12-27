@@ -201,7 +201,8 @@ class DispatchTrace(_DispatchMode):
             entry = _tensor_entry(arg, is_index_op)
             inputs.append(entry if entry is not None else _jsonable(arg))
         out = func(*args, **(kwargs or {}))
-        payload = {"op": op, "inputs": inputs, "location": _loc()}
+        payload = {"op": op, "inputs": inputs, "location": _loc(),
+                   "producer": self.rec.current}
         entry = _tensor_entry(out, False)
         if entry is not None:
             payload["out"] = entry
@@ -213,12 +214,11 @@ def install_index(inventory: dict, rec: Recorder) -> None:
     """Serve the converter's tensor index from the inventory: one arange tensor per name,
     materialized on demand, through filter_tensors like the real path."""
     from conversion import ModelBase
-    from conversion.base import LazyTorchTensor
 
     def index_tensors(self, remote_hf_model_id=None):
         tensors = {}
         for name, spec in inventory["tensors"].items():
-            tensors[name] = _make_gen(spec, LazyTorchTensor)
+            tensors[name] = _make_gen(spec, rec)
         for name in list(tensors):
             titem = self.filter_tensors((name, tensors[name]))
             self._source_tensor_names[name] = titem[0] if titem else None
@@ -233,14 +233,23 @@ def install_index(inventory: dict, rec: Recorder) -> None:
     ModelBase.index_tensors = index_tensors
 
 
-def _make_gen(spec: dict, lazy_type):
+def _make_gen(spec: dict, rec: Recorder):
+    """An eager arange tensor, not a LazyTorchTensor: lazy evaluation defers each op to
+    materialization, which records it at gguf-py/lazy.py instead of the modify_tensors arm that
+    produced it. Eager ops fire in place, so every op's file:line is the arm. The converter only
+    uses these tensors through LazyTorchTensor.to_eager (which passes eager tensors through) and
+    the self.lazy flag (only read on the bypassed index path and the quant dequant paths).
+
+    gen() marks itself as the producer, so the arange/reshape/to it fires are attributable as
+    harness materialization (producer "gen") rather than converter behavior -- they fire from
+    get_tensors and the FP8-check load(), not only from one place."""
     def gen():
+        rec.current = {"producer": "gen"}
         numel = 1
         for dim in spec["shape"]:
             numel *= dim
         dtype = getattr(torch, spec["dtype"].removeprefix("torch."))
-        tensor = torch.arange(numel, dtype=torch.float32).reshape(spec["shape"]).to(dtype)
-        return lazy_type.from_eager(tensor)
+        return torch.arange(numel, dtype=torch.float32).reshape(spec["shape"]).to(dtype)
     return gen
 
 

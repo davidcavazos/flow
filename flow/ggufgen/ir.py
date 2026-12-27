@@ -12,9 +12,11 @@ resolvers) are not converter behavior and are dropped; everything else becomes a
 inputs to derivations, not rules. ``Skip`` is recorded, never compiled (design §6).
 """
 
-# ops the synthetic arange generator and lazy plumbing produce, not the converter
-_GEN_OPS = frozenset({
+# op kinds that are never a converter rule: the arange generator's materialization and the
+# generic dtype/contiguity plumbing prepare_tensors adds around every tensor
+_PLUMBING_OPS = frozenset({
     "aten.arange.default", "aten.empty.memory_format", "aten.to.dtype",
+    "aten.to.dtype_layout", "aten.detach.default",
     "aten.resolve_conj.default", "aten.resolve_neg.default",
 })
 _FUSE_OPS = frozenset({"aten.cat.default", "aten.stack.default"})
@@ -46,9 +48,13 @@ def to_ir(events: list) -> list:
 
 def _op_node(e: dict) -> dict | None:
     op = e["op"]
-    if op in _GEN_OPS:
+    if op in _PLUMBING_OPS:
         return None
-    context = {"op": op, "out": e.get("out"), "inputs": e["inputs"]}
+    # the arange generator marks itself; its reshape/to are materialization, not a rule
+    if (e.get("producer") or {}).get("producer") == "gen":
+        return None
+    context = {"op": op, "out": e.get("out"), "inputs": e["inputs"],
+               "producer": e.get("producer")}
     if op in _FUSE_OPS:
         kind = "fuse"
     elif op in _SPLIT_OPS:
