@@ -43,5 +43,7 @@ def _summary(compiled: list, failed: list) -> str:
     if ops:
         lines.append("  op kinds: " + ", ".join(f"{k}={v}" for k, v in ops.most_common()))
     if compiled:
-        lines.append("  compiled cleanly: " + ", ".join(str(n.get("kind")) for n in compiled))
+        # compiled entries are rule fragments ({"OPS": ...}, {"KEYS": ...}, ...)
+        rules = Counter(key for fragment in compiled for key in fragment)
+        lines.append("  compiled rules: " + ", ".join(f"{k}={v}" for k, v in rules.most_common()))
     return "\n".join(lines)
