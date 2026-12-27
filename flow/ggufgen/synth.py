@@ -16,6 +16,7 @@ import torch
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "tests"))
 import tinygen  # noqa: E402  (the width/structure key lists and config helpers)
+import mtp  # noqa: E402  (the hand-rolled MTP head, shared with tinygen; top-level, no flow)
 
 WIDTHS = tinygen.WIDTHS
 FLOOR = tinygen.BASE_WIDTH
@@ -88,6 +89,8 @@ def _inventory(cfg: dict) -> dict:
     if model is None:
         raise RuntimeError(f"no transformers auto class builds {cfg.get('architectures')} on meta")
 
+    # transformers builds no MTP head, but the checkpoint carries one and the converter exports it
+    mtp.attach(model, cfg["model_type"])
     state = model.state_dict()
     section = cfg.get("text_config", cfg)
     if section.get("tie_word_embeddings", False):

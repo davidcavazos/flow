@@ -23,7 +23,6 @@ import json
 import shutil
 import sys
 import urllib.request
-from copy import deepcopy
 from pathlib import Path
 
 import mlx.nn as nn
@@ -273,37 +272,10 @@ def _copy_assets(src: Path, dst: Path) -> None:
             shutil.copy(item, dst / item.name)
 
 
-def _qwen4_mtp(model, config) -> None:
-    """Attach the MTP head transformers lacks: two projections, two pre-fusion norms, one QSA
-    decoder layer and the shared hyper-connection mixer (the source checkpoint's own structure)."""
-    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextRMSNorm
-    backbone = model.model.language_model
-    tc = backbone.config
-    width = tc.hidden_size
-    model.mtp = torch.nn.ModuleDict({
-        "fc_embedding": torch.nn.Linear(width, width, bias=False, dtype=torch.bfloat16),
-        "fc_hidden": torch.nn.Linear(width, width, bias=False, dtype=torch.bfloat16),
-        "pre_fc_norm_embedding": Qwen4MoeTextRMSNorm(width, eps=tc.rms_norm_eps).to(torch.bfloat16),
-        "pre_fc_norm_hidden": Qwen4MoeTextRMSNorm(width * tc.hc_count, eps=tc.rms_norm_eps).to(torch.bfloat16),
-        "layers": torch.nn.ModuleList([deepcopy(backbone.layers[-1])]),
-        "hyper_connection_mixer": deepcopy(backbone.hyper_connection_mixer),
-    })
-
-
-def _qwen35_mtp(model, config) -> None:
-    """Attach the MTP head transformers lacks: an fc, two pre-fusion norms, a final norm and one
-    full-attention decoder layer (the source checkpoint's own structure)."""
-    backbone = model.model.language_model
-    tc = backbone.config
-    width = tc.hidden_size
-    norm = type(backbone.layers[-1].input_layernorm)
-    model.mtp = torch.nn.ModuleDict({
-        "fc": torch.nn.Linear(width * 2, width, bias=False, dtype=torch.bfloat16),
-        "pre_fc_norm_embedding": norm(width, eps=tc.rms_norm_eps).to(torch.bfloat16),
-        "pre_fc_norm_hidden": norm(width, eps=tc.rms_norm_eps).to(torch.bfloat16),
-        "norm": norm(width, eps=tc.rms_norm_eps).to(torch.bfloat16),
-        "layers": torch.nn.ModuleList([deepcopy(backbone.layers[-1])]),
-    })
+# The MTP head transformers lacks lives in flow/ggufgen/mtp.py (shared with the arch generator);
+# ARCHES[arch]["mtp"] names the model_type to attach, imported lazily in generate() so this module
+# stays free of flow (the generator's worker keeps flow out -- the installed gguf would shadow the
+# vendored gguf-py).
 
 
 # the qwen3.5 pair share their text structure; the moe one adds the expert counts
@@ -335,7 +307,7 @@ ARCHES = {
                       "layer_types": (["linear_attention"] * 3 + ["indexed_attention"]) * 2},
         "vision": {"hidden_size": 32, "depth": 2, "out_hidden_size": 32,
                    "intermediate_size": 32, "num_attention_heads": 4},
-        "mtp": _qwen4_mtp,
+        "mtp": "qwen4_moe",
         # the rope block (mrope section, partial rotary) the MTP drafter validates strictly; it must
         # scale with head_dim, so it stays here. output_gate_type and the PLE shard count come from
         # the fetched config instead
@@ -351,7 +323,7 @@ ARCHES = {
         "structure": dict(_QWEN35),
         "vision": {"hidden_size": 32, "depth": 2, "out_hidden_size": 32,
                    "intermediate_size": 32, "num_attention_heads": 4},
-        "mtp": _qwen35_mtp,
+        "mtp": "qwen3_5",
         "patch": dict(_QWEN35_ROPE),
     },
     "qwen3_5_moe": {
@@ -361,7 +333,7 @@ ARCHES = {
         "structure": {**_QWEN35, "num_experts": 32, "num_experts_per_tok": 8},
         "vision": {"hidden_size": 32, "depth": 2, "out_hidden_size": 32,
                    "intermediate_size": 32, "num_attention_heads": 4},
-        "mtp": _qwen35_mtp,
+        "mtp": "qwen3_5_moe",
         "patch": dict(_QWEN35_ROPE),
     },
     "gemma4": {
@@ -498,7 +470,8 @@ def generate(model_type: str, out: str | Path, mtp: bool = False) -> Path:
     set_seed(42)
     model = spec["model"].from_config(cfg, dtype=torch.bfloat16)
     if mtp and spec["mtp"]:
-        spec["mtp"](model, cfg)
+        from flow.ggufgen import mtp as mtp_mod
+        mtp_mod.attach(model, model_type)
     _init(model)
 
     state = {n: v.detach().cpu().contiguous() for n, v in model.state_dict().items()}
