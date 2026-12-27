@@ -218,6 +218,25 @@ def test_compile_fuse_split_emits_split_and_landing_rows():
                      ".attn_gate.weight": ".linear_attn.in_proj_z.weight"}}]
 
 
+def test_compile_fuse_emits_fused_and_consumes_slices():
+    # one HF source feeding two GGUF outputs: the converter split it, flow's FUSED stacks it back.
+    # the renames still emit NAME_MAP rows; the slices are fuse mechanics, consumed without error.
+    src = "model.layers.0.self_attn.indexer.index_qk_proj.weight"
+    nodes = [
+        {"kind": "rename", "location": "a.py:1", "context": {"hf": src, "gguf": "blk.0.indexer.q_proj.weight"}},
+        {"kind": "rename", "location": "a.py:2", "context": {"hf": src, "gguf": "blk.0.indexer.k_proj.weight"}},
+        {"kind": "split", "location": "a.py:3", "context": {
+            "op": "aten.slice.Tensor", "inputs": [], "slice": [0, 512], "producer": {"name": src}}},
+        {"kind": "split", "location": "a.py:4", "context": {
+            "op": "aten.slice.Tensor", "inputs": [], "slice": [512, 99], "producer": {"name": src}}},
+    ]
+    compiled, failed = compiler.compile_ir(nodes, collect_errors=True)
+    assert failed == []
+    assert {"FUSED": {".self_attn.indexer.index_qk_proj.weight":
+                      [".indexer.q_proj.weight", ".indexer.k_proj.weight"]}} in compiled
+    assert {"NAME_MAP": {".indexer.q_proj.weight": ".self_attn.indexer.index_qk_proj.weight"}} in compiled
+
+
 def test_compile_non_merge_fuse_still_errors():
     # a reorder cat (no merge match) has no vocabulary entry yet
     fuse = {"kind": "fuse", "location": "a.py:1", "context": {

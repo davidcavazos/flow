@@ -50,6 +50,7 @@ def compile_ir(nodes: list, collect_errors: bool = False,
     """
     halves = _merge_halves(nodes)
     neg_exp = _neg_exp_sites(nodes)
+    fused, fuse_sources = _fuse_map(nodes)
     compiled, failed = [], []
     for node in nodes:
         kind = node["kind"]
@@ -57,6 +58,8 @@ def compile_ir(nodes: list, collect_errors: bool = False,
             continue  # recorded, not a rule (drops, PREFIX repairs, merge mechanics)
         if kind == "rename" and _match_merge(node["context"].get("gguf"), merges, tensor_names):
             continue  # the merged tensor: SPLIT's landing rows supersede its rename
+        if kind == "split" and (node["context"].get("producer") or {}).get("name") in fuse_sources:
+            continue  # the slice that performs a fuse; FUSED carries the rule
         try:
             compiled.append(_emit(node, halves, merges, tensor_names, neg_exp))
         except errors.GenError as e:
@@ -64,7 +67,28 @@ def compile_ir(nodes: list, collect_errors: bool = False,
             if not collect_errors:
                 raise
             failed.append(e)
+    if fused:
+        compiled.append(fused)
     return compiled, failed
+
+
+def _fuse_map(nodes: list) -> tuple:
+    """(FUSED fragment or None, the fused HF sources). Group the renames by HF source: a source
+    feeding several GGUF outputs is what the converter split, which flow's FUSED stacks back into
+    one module (the inverse). The rename-derived NAME_MAP rows stay valid; only the slice nodes are
+    fuse mechanics. A source flow does not fuse (qwen4exp's experts) is still emitted -- a candidate
+    the ground-truth diff settles."""
+    by_hf: dict = {}
+    for node in nodes:
+        if node["kind"] == "rename":
+            by_hf.setdefault(node["context"]["hf"], []).append(node["context"]["gguf"])
+    fused, sources = {}, set()
+    for hf, ggufs in by_hf.items():
+        outs = list(dict.fromkeys(ggufs))  # unique, in trace order (the stack order)
+        if len(outs) > 1:
+            sources.add(hf)
+            fused[hf_suffix(hf)] = [suffix(g) for g in outs]
+    return ({"FUSED": fused} if fused else None), sources
 
 
 def _emit(node: dict, halves: dict, merges: list | None, tensor_names: dict | None, neg_exp: set):
