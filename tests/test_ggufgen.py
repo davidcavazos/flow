@@ -77,6 +77,28 @@ def test_to_ir_classifies_events():
     assert kinds == ["meta", "rename", "skip", "fuse", "split", "op"]  # arange dropped, unchanged filter not a rename
 
 
+def test_suffix_split_matches_names_build():
+    assert compiler.suffix("blk.3.hc_attn_norm.weight") == ".hc_attn_norm.weight"
+    assert compiler.suffix("output_hc_norm.weight") == "output_hc_norm.weight"
+
+
+def test_compile_add_one_emits_minus_one():
+    # the converter writes a zero-centred norm as 1 + w; flow undoes it with OPS minus_one
+    node = {"kind": "op", "location": "a.py:1", "context": {
+        "op": "aten.add.Tensor", "inputs": [{"shape": [1024]}, 1], "output": "blk.0.hc_attn_norm.weight"}}
+    compiled, failed = compiler.compile_ir([node], collect_errors=True)
+    assert failed == []
+    assert compiled == [{"OPS": {".hc_attn_norm.weight": ("minus_one",)}}]
+
+
+def test_compile_add_other_constant_still_errors():
+    # only +1 is a known norm offset; any other constant has no vocabulary entry yet
+    node = {"kind": "op", "location": "a.py:1", "context": {
+        "op": "aten.add.Tensor", "inputs": [{"shape": [1024]}, 2], "output": "blk.0.w"}}
+    _, failed = compiler.compile_ir([node], collect_errors=True)
+    assert [e.category for e in failed] == ["UnknownTorchOp"]
+
+
 def test_compile_stub_fails_fast_and_collects():
     nodes = ir.to_ir([
         {"kind": "writer", "method": "add_block_count", "args": [40], "kwargs": {}, "location": "a.py:1"},

@@ -49,6 +49,17 @@ _SPLIT_OPS = frozenset({"aten.slice.Tensor"})
 
 def to_ir(events: list) -> list:
     """The IR nodes for a trace, in trace order."""
+    # producer source -> the one GGUF output it produced, so an op can name its landing. A source
+    # feeding several outputs (a fused projection split in two) is ambiguous and gets no output.
+    counts, sole = {}, {}
+    for e in events:
+        if e["kind"] == "tensor":
+            src = (e.get("producer") or {}).get("name")
+            if src is not None:
+                counts[src] = counts.get(src, 0) + 1
+                sole[src] = e["name"]
+    outputs = {src: name for src, name in sole.items() if counts[src] == 1}
+
     nodes = []
     for e in events:
         kind = e["kind"]
@@ -67,21 +78,22 @@ def to_ir(events: list) -> list:
                 nodes.append({"kind": "rename", "location": e["location"],
                               "context": {"hf": e["name"], "gguf": e["mapped"]}})
         elif kind == "op":
-            node = _op_node(e)
+            node = _op_node(e, outputs)
             if node is not None:
                 nodes.append(node)
     return nodes
 
 
-def _op_node(e: dict) -> dict | None:
+def _op_node(e: dict, outputs: dict) -> dict | None:
     op = e["op"]
     if op in _PLUMBING_OPS:
         return None
     # the arange generator marks itself; its reshape/to are materialization, not a rule
-    if (e.get("producer") or {}).get("producer") == "gen":
+    producer = e.get("producer") or {}
+    if producer.get("producer") == "gen":
         return None
-    context = {"op": op, "out": e.get("out"), "inputs": e["inputs"],
-               "producer": e.get("producer")}
+    context = {"op": op, "out": e.get("out"), "inputs": e["inputs"], "producer": producer,
+               "output": outputs.get(producer.get("name"))}
     if op in _FUSE_OPS:
         kind = "fuse"
     elif op in _SPLIT_OPS:

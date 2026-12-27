@@ -56,13 +56,19 @@ def main() -> int:
         Path(args.trace).write_text(json.dumps(trace, indent=1, default=str))
         print(f"trace: {args.trace}", file=sys.stderr)
 
-    # phase 1: the stub compiler errors on every node -- the errors enumerate the vocabulary
+    # the compiler emits the rules it has vocabulary for; the rest error (the enumeration)
     compiled, failed = [], []
     try:
         compiled, failed = compiler.compile_ir(ir.to_ir(rec.events),
                                                collect_errors=args.collect_errors)
     except errors.GenError as e:
         failed = [e]
+    rules: dict = {}
+    for fragment in compiled:
+        for key, value in fragment.items():
+            rules.setdefault(key, {}).update(value)
+    if rules:
+        print("rules: " + json.dumps(rules, sort_keys=True), file=sys.stderr)
     print(report.report(compiled, failed))
     return 0 if not failed else 1
 

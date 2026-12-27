@@ -1,6 +1,6 @@
-"""Stage ⑤: the compiler. Phase 1 is a stub -- the vocabulary is empty, so every IR node raises a
-categorized error (design §7). The errors are the guide: they enumerate the vocabulary entries
-qwen4exp needs, which Phase 2 adds one at a time.
+"""Stage ⑤: the compiler. Phase 2 grows the vocabulary one entry at a time, error-driven (§13):
+each entry maps an IR node to a flow rule fragment and has a unit test. A node no entry covers
+raises a categorized error (design §7) -- the errors are the guide.
 
 Fail-fast by default; ``collect_errors`` continues past the first failure and reports all of them
 (the sweep's mode). ``Skip`` nodes are recorded, never compiled, and never error.
@@ -12,28 +12,50 @@ except ImportError:
     import errors
 
 
-def compile_ir(nodes: list, collect_errors: bool = False) -> tuple:
-    """Compile IR nodes to flow rules. Returns ``(compiled, failed)``.
+def suffix(name: str) -> str:
+    """flow's rule key for a GGUF tensor name: the suffix after ``blk.N``, or the whole name for a
+    root tensor -- the same split :func:`flow.formats.gguf.names.build` resolves on."""
+    return "." + name.split(".", 2)[2] if name.startswith("blk.") else name
 
-    Phase 1: ``compiled`` is always empty (no vocabulary); ``failed`` holds one error per node that
-    needs a rule, or stops at the first when ``collect_errors`` is false.
+
+def compile_ir(nodes: list, collect_errors: bool = False) -> tuple:
+    """Compile IR nodes to flow rule fragments. Returns ``(compiled, failed)``.
+
+    ``compiled`` is a list of rule fragments (``{"OPS": {...}}``, ``{"SPLIT": {...}}``, ...); a later
+    phase merges them into the arch JSON. ``failed`` holds one error per node no vocabulary entry
+    covers, or stops at the first when ``collect_errors`` is false.
     """
     compiled, failed = [], []
     for node in nodes:
         if node["kind"] == "skip":
             continue  # recorded, not a rule
         try:
-            rule = _emit(node)
+            compiled.append(_emit(node))
         except errors.GenError as e:
             e.context["node"] = node
             if not collect_errors:
                 raise
             failed.append(e)
-            continue
-        compiled.append(rule)
     return compiled, failed
 
 
 def _emit(node: dict):
-    """One IR node -> a flow rule. Phase 1: no vocabulary, so nothing is expressible."""
+    """One IR node -> a flow rule fragment. Entries are added as the vocabulary grows."""
+    if node["kind"] == "op":
+        rule = _emit_op(node)
+        if rule is not None:
+            return rule
     raise errors.error_for_node(node)
+
+
+def _emit_op(node: dict):
+    """Op nodes. First entry: a norm written as ``1 + w`` comes back down by one (OPS minus_one)."""
+    ctx = node["context"]
+    if ctx["op"] == "aten.add.Tensor" and _adds_one(ctx) and ctx.get("output"):
+        return {"OPS": {suffix(ctx["output"]): ("minus_one",)}}
+    return None
+
+
+def _adds_one(ctx: dict) -> bool:
+    """``tensor + 1``: a scalar operand equal to 1 (the converter's zero-centred norm offset)."""
+    return any(a == 1 and not isinstance(a, dict) for a in ctx["inputs"])
