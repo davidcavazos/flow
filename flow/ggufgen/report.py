@@ -28,6 +28,16 @@ def report(compiled: list, failed: list) -> str:
     return "\n".join(out)
 
 
+def summary_dict(failed: list) -> dict:
+    """The error breakdown as data (for the --emit-custom stub): category counts and the op kinds
+    behind them."""
+    by_category = Counter(e.category for e in failed)
+    ops = Counter(n.get("context", {}).get("op")
+                  for n in (e.context.get("node") for e in failed)
+                  if n and n.get("context", {}).get("op"))
+    return {"categories": dict(by_category), "ops": dict(ops)}
+
+
 def _summary(compiled: list, failed: list) -> str:
     lines = [f"summary: {len(compiled)} compiled, {len(failed)} errors"]
     by_category = Counter(e.category for e in failed)

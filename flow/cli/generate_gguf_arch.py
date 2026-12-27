@@ -26,13 +26,15 @@ def add(sub, name):
                    help="report every unsupported node, not just the first")
     p.add_argument("--check", action="store_true",
                    help="diff the generated rules against the hand-written models/<arch>.py")
+    p.add_argument("--emit-custom", action="store_true",
+                   help="also write a models/<arch>_custom.py stub for what errored (needs OUTPUT_FILE)")
     p.add_argument("--verbose", action="store_true")
     return p
 
 
 def run(args) -> int:
-    if args.output:
-        print("error: the compiler is not implemented yet (phase 0); use --trace", file=sys.stderr)
+    if args.emit_custom and not args.output:
+        print("error: --emit-custom needs OUTPUT_FILE (the JSON)", file=sys.stderr)
         return 2
     cmd = [sys.executable, str(WORKER), args.model, "--outtype", args.outtype,
            "--shrink", str(args.shrink)]
@@ -45,6 +47,21 @@ def run(args) -> int:
     if args.verbose:
         cmd.append("--verbose")
     # the worker runs in its own interpreter: the vendored gguf-py must win over the installed one
+    if args.emit_custom:
+        from flow.formats.gguf import models
+        from flow.ggufgen import emit
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+            rules_path = tmp.name
+        cmd += ["--rules", rules_path, "--collect-errors"]
+        rc = subprocess.run(cmd).returncode
+        data = json.loads(Path(rules_path).read_text())
+        arch = data["arch"]
+        data["custom"] = f"{arch}_custom.py"  # the loader merges the stub we are about to write
+        Path(args.output).write_text(json.dumps(data, indent=1))
+        custom = Path(models.__file__).parent / f"{arch}_custom.py"
+        custom.write_text(emit.custom_stub(arch, data.get("error_summary", {})))
+        print(f"wrote {args.output} and {custom}", file=sys.stderr)
+        return rc
     if args.check:
         # the diff imports flow (the hand-written module), so it runs here, not in the worker
         from flow.ggufgen import check

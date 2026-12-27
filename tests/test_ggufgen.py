@@ -2,7 +2,7 @@
 
 import pytest
 
-from flow.ggufgen import ast_pass, check, compile as compiler
+from flow.ggufgen import ast_pass, check, compile as compiler, emit
 from flow.ggufgen import errors, ir, report
 
 
@@ -155,6 +155,28 @@ def test_compile_rename_emits_name_and_root_maps():
         {"NAME_MAP": {".hc_attn_norm.weight": ".attn_hyper_connection.hc_norm.weight"}},
         {"ROOT_MAP": {"output_hc_norm.weight": "model.hyper_connection_mixer.hc_norm.weight"}},
     ]
+
+
+def test_custom_stub_is_a_safe_all_comment_module():
+    # the stub lists the flow-side symbols as comments and the error breakdown in the docstring;
+    # nothing is defined, so loading it falls back at every use site (no silent override)
+    text = emit.custom_stub("qwen4exp", {"categories": {"UnknownTorchOp": 1477},
+                                         "ops": {"aten.reshape.default": 480}})
+    assert "UnknownTorchOp: 1477" in text
+    assert "aten.reshape.default=480" in text
+    assert "# REORDER = {...}" in text
+    assert "# def split_rows(suffix, config): ..." in text
+    ns = {}
+    exec(compile(text, "<stub>", "exec"), ns)
+    assert not [k for k in ns if not k.startswith("__")]   # only the docstring: safe to load
+
+
+def test_report_summary_dict_groups_errors():
+    e = errors.UnknownTorchOp("a.py:1", {"op": "aten.cat.default", "node": {
+        "kind": "op", "context": {"op": "aten.cat.default"}}}, "x")
+    summary = report.summary_dict([e])
+    assert summary["categories"] == {"UnknownTorchOp": 1}
+    assert summary["ops"] == {"aten.cat.default": 1}
 
 
 def test_to_ir_buffer_event():

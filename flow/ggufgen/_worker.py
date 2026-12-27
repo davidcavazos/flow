@@ -77,7 +77,8 @@ def main() -> int:
     if rules:
         print("rules: " + json.dumps(rules, sort_keys=True), file=sys.stderr)
     if args.rules:
-        Path(args.rules).write_text(json.dumps({"arch": arch, "rules": rules}, indent=1))
+        Path(args.rules).write_text(json.dumps(
+            {"arch": arch, "rules": rules, "error_summary": report.summary_dict(failed)}, indent=1))
         print(f"rules: {args.rules}", file=sys.stderr)
     print(report.report(compiled, failed))
     return 0 if not failed else 1
