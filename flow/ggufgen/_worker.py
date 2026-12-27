@@ -57,10 +57,13 @@ def main() -> int:
         Path(args.trace).write_text(json.dumps(trace, indent=1, default=str))
         print(f"trace: {args.trace}", file=sys.stderr)
 
-    # the compiler emits the rules it has vocabulary for; the rest error (the enumeration)
+    # the compiler emits the rules it has vocabulary for; the rest error (the enumeration). The
+    # config's keys let a find_hparam resolve to the candidate the config actually has.
+    cfg = json.loads((synth_dir / "config.json").read_text())
+    hparam_keys = set(cfg) | set(cfg.get("text_config", cfg))
     compiled, failed = [], []
     try:
-        compiled, failed = compiler.compile_ir(ir.to_ir(rec.events),
+        compiled, failed = compiler.compile_ir(ir.to_ir(rec.events, hparam_keys),
                                                collect_errors=args.collect_errors)
     except errors.GenError as e:
         failed = [e]

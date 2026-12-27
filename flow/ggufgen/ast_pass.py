@@ -34,12 +34,13 @@ def _is_hparams(node) -> bool:
         (isinstance(node, ast.Attribute) and node.attr == "hparams")
 
 
-def _direct_key(arg, var_keys: dict | None = None):
+def _direct_key(arg, var_keys: dict | None = None, hparam_keys=None):
     """The one HF config key an ``add_X`` value reads *directly* -- a bare ``hp["y"]`` /
-    ``hp.get("y")`` / ``find_hparam([...])`` (the first candidate: the converter reads the first
-    key that exists, and the primary name leads the fallback list), or a local bound to one of
-    those. Anything wrapped in arithmetic (``rope_dim * partial_rotary_factor``) is not a direct
-    lookup and yields None: it is a DERIVED key (§6.2), not KEYS."""
+    ``hp.get("y")`` / ``find_hparam([...])``, or a local bound to one of those. ``find_hparam``
+    reads the first candidate the config actually has, so with ``hparam_keys`` (the config's keys)
+    we take the first candidate present; without it, the first candidate (the primary name leads).
+    Anything wrapped in arithmetic (``rope_dim * partial_rotary_factor``) is not a direct lookup and
+    yields None: it is a DERIVED key (§6.2), not KEYS."""
     var_keys = var_keys or {}
     if isinstance(arg, ast.Name):
         keys = var_keys.get(arg.id)
@@ -56,11 +57,14 @@ def _direct_key(arg, var_keys: dict | None = None):
         if arg.func.attr == "find_hparam" and arg.args \
                 and isinstance(arg.args[0], (ast.List, ast.Tuple)) and arg.args[0].elts \
                 and isinstance(arg.args[0].elts[0], ast.Constant):
-            return arg.args[0].elts[0].value
+            candidates = [e.value for e in arg.args[0].elts if isinstance(e, ast.Constant)]
+            if hparam_keys is not None:
+                return next((c for c in candidates if c in hparam_keys), None)
+            return candidates[0]
     return None
 
 
-def _var_keys(func: ast.AST) -> dict:
+def _var_keys(func: ast.AST, hparam_keys=None) -> dict:
     """Within a function, the locals bound to exactly one hparam key (``var = hp["x"]``,
     ``var := self.find_hparam(["x"])`` -- Assign and walrus)."""
     out = {}
@@ -71,7 +75,7 @@ def _var_keys(func: ast.AST) -> dict:
         elif isinstance(n, ast.NamedExpr):
             target, value = n.target, n.value
         if target is not None and isinstance(target, ast.Name):
-            key = _direct_key(value)
+            key = _direct_key(value, hparam_keys=hparam_keys)
             if key:
                 out[target.id] = [key]
     return out
@@ -104,18 +108,20 @@ def _patterns(node: ast.AST) -> list:
     return out
 
 
-def index_add_x() -> dict:
-    """{(file, line): {"method", "hparams"}} for every gguf_writer.add_X call in conversion/."""
+def index_add_x(hparam_keys=None) -> dict:
+    """{(file, line): {"method", "hparams"}} for every gguf_writer.add_X call in conversion/. With
+    ``hparam_keys`` (the config's keys), a ``find_hparam`` resolves to the candidate the config
+    actually has rather than blindly the first."""
     out = {}
     for path in sorted(CONVERSION.glob("*.py")):
         tree = ast.parse(path.read_text())
         for func in ast.walk(tree):
             if not isinstance(func, ast.FunctionDef):
                 continue
-            var_keys = _var_keys(func)
+            var_keys = _var_keys(func, hparam_keys)
             for node in ast.walk(func):
                 if _is_writer_add(node):
-                    key = _direct_key(node.args[0], var_keys) if node.args else None
+                    key = _direct_key(node.args[0], var_keys, hparam_keys) if node.args else None
                     out[(_relpath(path), node.lineno)] = {
                         "method": node.func.attr, "hparams": [key] if key else []}
     return out

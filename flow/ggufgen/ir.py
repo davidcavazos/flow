@@ -26,15 +26,16 @@ _WRITER_PRIMITIVES = frozenset({
     "add_int8", "add_int16", "add_int32", "add_int64", "add_float32", "add_float64",
 })
 
-_ADD_X_INDEX = None
+_ADD_X_INDEXES: dict = {}
 
 
-def _add_x_index() -> dict:
-    """The §5.5 add_X index, built once (it parses the whole conversion/ tree)."""
-    global _ADD_X_INDEX
-    if _ADD_X_INDEX is None:
-        _ADD_X_INDEX = ast_pass.index_add_x()
-    return _ADD_X_INDEX
+def _add_x_index(hparam_keys=None) -> dict:
+    """The §5.5 add_X index (it parses the whole conversion/ tree), cached per config-key set: a
+    ``find_hparam`` resolves to the candidate the config has, so the index depends on the keys."""
+    key = frozenset(hparam_keys) if hparam_keys is not None else None
+    if key not in _ADD_X_INDEXES:
+        _ADD_X_INDEXES[key] = ast_pass.index_add_x(hparam_keys)
+    return _ADD_X_INDEXES[key]
 
 # op kinds that are never a converter rule: the arange generator's materialization and the
 # generic dtype/contiguity plumbing prepare_tensors adds around every tensor
@@ -47,8 +48,9 @@ _FUSE_OPS = frozenset({"aten.cat.default", "aten.stack.default"})
 _SPLIT_OPS = frozenset({"aten.slice.Tensor"})
 
 
-def to_ir(events: list) -> list:
-    """The IR nodes for a trace, in trace order."""
+def to_ir(events: list, hparam_keys=None) -> list:
+    """The IR nodes for a trace, in trace order. ``hparam_keys`` (the config's keys) lets a
+    ``find_hparam`` resolve to the key the config actually has."""
     # producer source -> the one GGUF output it produced, so an op can name its landing. A source
     # feeding several outputs (a fused projection split in two) is ambiguous and gets no output.
     counts, sole = {}, {}
@@ -66,7 +68,7 @@ def to_ir(events: list) -> list:
         if kind == "writer":
             if e["method"] in _WRITER_PRIMITIVES:
                 continue  # internal delegation; the high-level add_X is the semantic write
-            hparams = (ast_pass.lookup(_add_x_index(), e["location"]) or {}).get("hparams", [])
+            hparams = (ast_pass.lookup(_add_x_index(hparam_keys), e["location"]) or {}).get("hparams", [])
             nodes.append({"kind": "meta", "location": e["location"],
                           "context": {"method": e["method"], "args": e["args"],
                                       "kwargs": e["kwargs"], "hparams": hparams}})
