@@ -9,6 +9,7 @@ resolvers) are not converter behavior and are dropped; everything else becomes a
                              the HF config keys it was built from)
 ``filter``  -> ``rename`` / ``skip``   (an HF name mapped to a GGUF name, or dropped)
 ``op``      -> ``fuse`` / ``split`` / ``op``   (cat/stack, slice, everything else)
+``buffer``  -> ``buffer``   (a merge half modify_tensors buffered; the SPLIT entry's input)
 
 ``tensor`` events are the compiler's *output*, not input, and carry no rule; ``hparam`` reads are
 inputs to derivations, not rules. ``Skip`` is recorded, never compiled (design §6).
@@ -87,6 +88,11 @@ def to_ir(events: list, hparam_keys=None) -> list:
                 # the HF -> GGUF rename; flow's NAME_MAP is its inverse (the tree is HF-named, §6.1)
                 nodes.append({"kind": "rename", "location": e["location"],
                               "context": {"hf": src, "gguf": e["name"]}})
+        elif kind == "buffer":
+            # a merge half that modify_tensors buffered (no yield); the SPLIT entry reads these
+            nodes.append({"kind": "buffer", "location": e["location"],
+                          "context": {"name": e["name"], "bid": e["bid"],
+                                      "merged": e["merged"], "idx": e["idx"]}})
         elif kind == "op":
             node = _op_node(e, outputs)
             if node is not None:

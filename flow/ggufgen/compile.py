@@ -36,19 +36,28 @@ def hf_suffix(name: str) -> str:
         and parts[2].isdigit() else name
 
 
-def compile_ir(nodes: list, collect_errors: bool = False) -> tuple:
+def compile_ir(nodes: list, collect_errors: bool = False,
+               merges: list | None = None, tensor_names: dict | None = None) -> tuple:
     """Compile IR nodes to flow rule fragments. Returns ``(compiled, failed)``.
 
     ``compiled`` is a list of rule fragments (``{"OPS": {...}}``, ``{"SPLIT": {...}}``, ...); a later
     phase merges them into the arch JSON. ``failed`` holds one error per node no vocabulary entry
     covers, or stops at the first when ``collect_errors`` is false.
+
+    ``merges`` (``[(merged, [part_a, part_b], linear_only)]``, enum names) and ``tensor_names``
+    (enum -> name template, gguf-py's ``TENSOR_NAMES``) feed the SPLIT entry: they say which fuse
+    is a shared-input merge and what the two landings are called.
     """
+    halves = _merge_halves(nodes)
     compiled, failed = [], []
     for node in nodes:
-        if node["kind"] in ("skip", "repair"):
-            continue  # recorded, not a rule (drops and flow-side PREFIX/suffix repairs)
+        kind = node["kind"]
+        if kind in ("skip", "repair", "buffer"):
+            continue  # recorded, not a rule (drops, PREFIX repairs, merge mechanics)
+        if kind == "rename" and _match_merge(node["context"].get("gguf"), merges, tensor_names):
+            continue  # the merged tensor: SPLIT's landing rows supersede its rename
         try:
-            compiled.append(_emit(node))
+            compiled.append(_emit(node, halves, merges, tensor_names))
         except errors.GenError as e:
             e.context["node"] = node
             if not collect_errors:
@@ -57,7 +66,7 @@ def compile_ir(nodes: list, collect_errors: bool = False) -> tuple:
     return compiled, failed
 
 
-def _emit(node: dict):
+def _emit(node: dict, halves: dict, merges: list | None, tensor_names: dict | None):
     """One IR node -> a flow rule fragment. Entries are added as the vocabulary grows."""
     if node["kind"] == "op":
         rule = _emit_op(node)
@@ -65,6 +74,10 @@ def _emit(node: dict):
             return rule
     if node["kind"] == "meta":
         rule = _emit_meta(node)
+        if rule is not None:
+            return rule
+    if node["kind"] == "fuse":
+        rule = _emit_fuse(node, halves, merges, tensor_names)
         if rule is not None:
             return rule
     if node["kind"] == "rename":
@@ -99,6 +112,58 @@ def _emit_op(node: dict):
     if ctx["op"] == "aten.add.Tensor" and _adds_one(ctx) and ctx.get("output"):
         return {"OPS": {suffix(ctx["output"]): ("minus_one",)}}
     return None
+
+
+def _merge_halves(nodes: list) -> dict:
+    """(bid, merged) -> {idx: HF name}, from the buffered-tensor events."""
+    halves: dict = {}
+    for node in nodes:
+        if node["kind"] == "buffer":
+            c = node["context"]
+            halves.setdefault((c["bid"], c["merged"]), {})[c["idx"]] = c["name"]
+    return halves
+
+
+def _merge_name(gguf: str, merges: list | None, tensor_names: dict | None) -> tuple | None:
+    """The merge whose formatted name is ``gguf``, or None. A reorder cat (in_proj_qkv's q/k/v
+    rejoin, the conv1d rejoin) matches no merge and stays an error for the REORDER entry."""
+    if gguf is None or not merges or not tensor_names:
+        return None
+    bid = int(gguf.split(".")[1]) if gguf.startswith("blk.") else None
+    for merged, parts, _ in merges:
+        template = (tensor_names or {}).get(merged)
+        if template is None:
+            continue
+        if "{bid}" in template:
+            if bid is not None and template.format(bid=bid) + ".weight" == gguf:
+                return merged, parts
+        elif template + ".weight" == gguf:
+            return merged, parts
+    return None
+
+
+def _match_merge(gguf: str, merges: list | None, tensor_names: dict | None) -> bool:
+    return _merge_name(gguf, merges, tensor_names) is not None
+
+
+def _emit_fuse(node: dict, halves: dict, merges: list | None, tensor_names: dict | None):
+    """fuse -> SPLIT + the landings' NAME_MAP rows: a shared-input merge writes one GGUF tensor
+    from two HF halves (``[a | b]`` along the rows); flow runs the inverse -- split the file tensor
+    and land each slice under its own name, taking that name's ops. The order is the merge's own
+    (``_SHARED_INPUT_MERGES`` parts order); the HF sources come from the buffered halves."""
+    out = node["context"].get("output")
+    match = _merge_name(out, merges, tensor_names)
+    if match is None:
+        return None
+    merged, parts = match
+    bid = int(out.split(".")[1])
+    landings = [tensor_names[p].format(bid=bid) + ".weight" for p in parts]
+    got = halves.get((bid, merged))
+    if got is None or len(got) != len(parts):
+        raise errors.GenError(node["location"], {"output": out, "merged": merged},
+                              "a merge half went unrecorded; check install_merge_tracking")
+    return {"SPLIT": {suffix(out): [suffix(l) for l in landings]},
+            "NAME_MAP": {suffix(l): hf_suffix(got[i]) for i, l in enumerate(landings)}}
 
 
 def _adds_one(ctx: dict) -> bool:

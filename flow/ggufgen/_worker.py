@@ -45,7 +45,8 @@ def main() -> int:
 
     import instrument
     rec = instrument.Recorder()
-    arch = instrument.run(synth_dir, args.outtype, args.arch, rec)
+    meta = instrument.run(synth_dir, args.outtype, args.arch, rec)
+    arch = meta["arch"]
     print(f"arch: {arch}", file=sys.stderr)
 
     counts = Counter(e["kind"] for e in rec.events)
@@ -64,7 +65,9 @@ def main() -> int:
     compiled, failed = [], []
     try:
         compiled, failed = compiler.compile_ir(ir.to_ir(rec.events, hparam_keys),
-                                               collect_errors=args.collect_errors)
+                                               collect_errors=args.collect_errors,
+                                               merges=meta["merges"],
+                                               tensor_names=meta["tensor_names"])
     except errors.GenError as e:
         failed = [e]
     rules: dict = {}

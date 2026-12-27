@@ -116,6 +116,60 @@ def test_compile_rename_emits_name_and_root_maps():
     ]
 
 
+def test_to_ir_buffer_event():
+    # a merge half modify_tensors buffered becomes a buffer node (the SPLIT entry's input)
+    events = [{"kind": "buffer", "name": "model.layers.0.linear_attn.in_proj_qkv.weight",
+               "bid": 0, "merged": "ATTN_QKV_GATE", "idx": 0, "location": "a.py:1"}]
+    nodes = ir.to_ir(events)
+    assert [n["kind"] for n in nodes] == ["buffer"]
+    assert nodes[0]["context"]["idx"] == 0
+
+
+_SPLITS = {"merges": [("ATTN_QKV_GATE", ["ATTN_QKV", "ATTN_GATE"], True)],
+           "tensor_names": {"ATTN_QKV_GATE": "blk.{bid}.attn_qkv_gate",
+                            "ATTN_QKV": "blk.{bid}.attn_qkv",
+                            "ATTN_GATE": "blk.{bid}.attn_gate"}}
+
+
+def _split_nodes():
+    """One merge: both halves buffered, the merged rename, and the merge cat."""
+    buffers = [{"kind": "buffer", "location": "a.py:1", "context": {
+        "name": hf, "bid": 0, "merged": "ATTN_QKV_GATE", "idx": i}}
+        for i, hf in enumerate(["model.layers.0.linear_attn.in_proj_qkv.weight",
+                                "model.layers.0.linear_attn.in_proj_z.weight"])]
+    rename = {"kind": "rename", "location": "a.py:2", "context": {
+        "hf": "model.layers.0.linear_attn.in_proj_z.weight", "gguf": "blk.0.attn_qkv_gate.weight"}}
+    fuse = {"kind": "fuse", "location": "a.py:3", "context": {
+        "op": "aten.cat.default", "inputs": [], "output": "blk.0.attn_qkv_gate.weight"}}
+    return buffers + [rename, fuse]
+
+
+def test_compile_fuse_split_emits_split_and_landing_rows():
+    # the merge cat -> SPLIT (parts order) + the landings' NAME_MAP rows (buffered HF sources);
+    # the merged tensor's own rename is superseded
+    compiled, failed = compiler.compile_ir(_split_nodes(), collect_errors=True, **_SPLITS)
+    assert failed == []
+    assert compiled == [{
+        "SPLIT": {".attn_qkv_gate.weight": [".attn_qkv.weight", ".attn_gate.weight"]},
+        "NAME_MAP": {".attn_qkv.weight": ".linear_attn.in_proj_qkv.weight",
+                     ".attn_gate.weight": ".linear_attn.in_proj_z.weight"}}]
+
+
+def test_compile_non_merge_fuse_still_errors():
+    # a reorder cat (no merge match) has no vocabulary entry yet
+    fuse = {"kind": "fuse", "location": "a.py:1", "context": {
+        "op": "aten.cat.default", "inputs": [], "output": "blk.0.ssm_conv1d.weight"}}
+    _, failed = compiler.compile_ir([fuse], collect_errors=True, **_SPLITS)
+    assert [e.category for e in failed] == ["UnknownTorchOp"]
+
+
+def test_compile_merge_missing_a_half_errors():
+    # only one buffered half: the trace lost a source, not a rule
+    nodes = [_split_nodes()[0], _split_nodes()[3]]
+    _, failed = compiler.compile_ir(nodes, collect_errors=True, **_SPLITS)
+    assert [e.category for e in failed] == ["GenError"]
+
+
 def test_check_norm_and_diff_against_ground_truth():
     # JSON turns tuples into lists; the diff compares sequences by content
     assert check._norm(["minus_one"]) == check._norm(("minus_one",))

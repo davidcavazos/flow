@@ -273,8 +273,37 @@ def tag_producers(model, rec: Recorder) -> None:
     model.generate_extra_tensors = generate_extra_tensors
 
 
-def run(dir_model: Path, outtype: str, arch_override: str | None, rec: Recorder) -> str:
-    """The instrumented converter run. Returns the GGUF arch string."""
+def install_merge_tracking(model, rec: Recorder) -> None:
+    """Record the buffered halves of a shared-input merge. ``_merge_shared_input`` yields nothing
+    until both halves arrive, so the trace would otherwise carry only the merged output -- the
+    landings' HF sources stay invisible. The idx comes from diffing ``_merge_parts`` across the
+    call (the completing call deletes the key; its half is the missing index)."""
+    if not getattr(model, "_SHARED_INPUT_MERGES", ()):
+        return
+    original = model._merge_shared_input
+    n_parts = {merged: len(parts) for merged, parts, _ in model._SHARED_INPUT_MERGES}
+
+    def _merge_shared_input(new_name, data, bid):
+        # new_name is already the mapped GGUF name; the HF source is what tag_producers recorded
+        hf = (rec.current or {}).get("name")
+        before = {k: set(v) for k, v in model._merge_parts.items()}
+        for item in original(new_name, data, bid):
+            yield item
+        for key in sorted(set(before) | set(model._merge_parts), key=str):
+            b = before.get(key, set())
+            a = set(model._merge_parts.get(key, ()))
+            added = (a - b) if key in model._merge_parts else (set(range(n_parts[key[1]])) - b)
+            for idx in sorted(added):
+                rec.add("buffer", name=hf, bid=bid, merged=key[1].name, idx=idx,
+                        location=_loc())
+
+    model._merge_shared_input = _merge_shared_input
+
+
+def run(dir_model: Path, outtype: str, arch_override: str | None, rec: Recorder) -> dict:
+    """The instrumented converter run. Returns ``{"arch", "merges", "tensor_names"}``: the GGUF
+    arch string, the class's ``_SHARED_INPUT_MERGES`` (enum names, for the compiler's SPLIT
+    entry), and gguf-py's MODEL_TENSOR -> name templates."""
     setup_paths()
     import gguf
     from conversion import ModelBase, ModelType, get_model_architecture, get_model_class
@@ -299,6 +328,10 @@ def run(dir_model: Path, outtype: str, arch_override: str | None, rec: Recorder)
         model = model_class(dir_model, ftype, dir_model / "ggufgen-trace.gguf")
         model.hparams = TrackedDict(model.hparams, rec)
         tag_producers(model, rec)
+        install_merge_tracking(model, rec)
         with DispatchTrace(rec):
             model.write()
-    return gguf_arch
+    merges = [(m.name, [p.name for p in parts], bool(linear_only))
+              for m, parts, linear_only in getattr(model_class, "_SHARED_INPUT_MERGES", ())]
+    return {"arch": gguf_arch, "merges": merges,
+            "tensor_names": {k.name: v for k, v in gguf.TENSOR_NAMES.items()}}
