@@ -49,6 +49,7 @@ def compile_ir(nodes: list, collect_errors: bool = False,
     is a shared-input merge and what the two landings are called.
     """
     halves = _merge_halves(nodes)
+    neg_exp = _neg_exp_sites(nodes)
     compiled, failed = [], []
     for node in nodes:
         kind = node["kind"]
@@ -57,7 +58,7 @@ def compile_ir(nodes: list, collect_errors: bool = False,
         if kind == "rename" and _match_merge(node["context"].get("gguf"), merges, tensor_names):
             continue  # the merged tensor: SPLIT's landing rows supersede its rename
         try:
-            compiled.append(_emit(node, halves, merges, tensor_names))
+            compiled.append(_emit(node, halves, merges, tensor_names, neg_exp))
         except errors.GenError as e:
             e.context["node"] = node
             if not collect_errors:
@@ -66,10 +67,10 @@ def compile_ir(nodes: list, collect_errors: bool = False,
     return compiled, failed
 
 
-def _emit(node: dict, halves: dict, merges: list | None, tensor_names: dict | None):
+def _emit(node: dict, halves: dict, merges: list | None, tensor_names: dict | None, neg_exp: set):
     """One IR node -> a flow rule fragment. Entries are added as the vocabulary grows."""
     if node["kind"] == "op":
-        rule = _emit_op(node)
+        rule = _emit_op(node, neg_exp)
         if rule is not None:
             return rule
     if node["kind"] == "meta":
@@ -106,11 +107,37 @@ def _emit_meta(node: dict):
     return None
 
 
-def _emit_op(node: dict):
-    """Op nodes. First entry: a norm written as ``1 + w`` comes back down by one (OPS minus_one)."""
+_EXP_NEG = ("aten.exp.default", "aten.neg.default")
+
+
+def _neg_exp_sites(nodes: list) -> set:
+    """The (producer, location) sites where the converter ran ``-exp(x)`` (an exp and a neg at one
+    site) -- the closed-form value-op the log_negate entry inverts."""
+    seen: dict = {}
+    for node in nodes:
+        if node["kind"] != "op":
+            continue
+        ctx = node["context"]
+        if ctx["op"] in _EXP_NEG:
+            key = ((ctx.get("producer") or {}).get("name"), node["location"])
+            seen.setdefault(key, set()).add(ctx["op"])
+    return {k for k, v in seen.items() if v == set(_EXP_NEG)}
+
+
+def _emit_op(node: dict, neg_exp: set):
+    """Op nodes. The closed-form value-ops: ``1 + w`` -> minus_one, ``-exp(x)`` -> log_negate,
+    a 2D squeeze (a conv kernel) -> reshape_last."""
     ctx = node["context"]
     if ctx["op"] == "aten.add.Tensor" and _adds_one(ctx) and ctx.get("output"):
         return {"OPS": {suffix(ctx["output"]): ("minus_one",)}}
+    if ctx["op"] in _EXP_NEG and ctx.get("output"):
+        # both ops of the -exp chain emit; the OPS dict dedupes to one row
+        site = ((ctx.get("producer") or {}).get("name"), node["location"])
+        if site in neg_exp:
+            return {"OPS": {suffix(ctx["output"]): ("log_negate",)}}
+    if ctx["op"] in ("aten.squeeze.default", "aten.squeeze.dim") and ctx.get("output"):
+        if len((ctx.get("out") or {}).get("shape") or []) == 2:
+            return {"OPS": {suffix(ctx["output"]): ("reshape_last",)}}
     return None
 
 

@@ -103,6 +103,47 @@ def test_compile_add_other_constant_still_errors():
     assert [e.category for e in failed] == ["UnknownTorchOp"]
 
 
+def test_compile_neg_exp_emits_log_negate():
+    # -exp(x) -- an exp and a neg at one site -- is the gate stored as -exp(A_log); flow
+    # recovers it with log(-v). Both ops of the chain emit; the OPS dict dedupes.
+    nodes = [{"kind": "op", "location": "conversion/qwen.py:478", "context": {
+        "op": op, "inputs": [], "out": {"shape": [32]},
+        "producer": {"name": "model.layers.0.linear_attn.A_log"}, "output": "blk.0.ssm_a"}}
+        for op in ("aten.exp.default", "aten.neg.default")]
+    compiled, failed = compiler.compile_ir(nodes, collect_errors=True)
+    assert failed == []
+    assert compiled == [{"OPS": {".ssm_a": ("log_negate",)}}] * 2
+
+
+def test_compile_lone_exp_has_no_entry():
+    # an exp without a paired neg at its site is not the -exp chain
+    node = {"kind": "op", "location": "a.py:1", "context": {
+        "op": "aten.exp.default", "inputs": [], "out": {"shape": [32]},
+        "producer": {"name": "model.layers.0.linear_attn.A_log"}, "output": "blk.0.ssm_a"}}
+    _, failed = compiler.compile_ir([node], collect_errors=True)
+    assert [e.category for e in failed] == ["UnknownTorchOp"]
+
+
+def test_compile_squeeze_2d_emits_reshape_last():
+    # a 2D squeeze is a conv kernel; mlx wants the trailing dim back (a view)
+    node = {"kind": "op", "location": "conversion/qwen.py:482", "context": {
+        "op": "aten.squeeze.default", "inputs": [], "out": {"shape": [2048, 4]},
+        "producer": {"name": "model.layers.0.linear_attn.conv1d.weight"},
+        "output": "blk.0.ssm_conv1d.weight"}}
+    compiled, failed = compiler.compile_ir([node], collect_errors=True)
+    assert failed == []
+    assert compiled == [{"OPS": {".ssm_conv1d.weight": ("reshape_last",)}}]
+
+
+def test_compile_squeeze_1d_has_no_entry():
+    # a 1D squeeze (a bias) is not a conv kernel
+    node = {"kind": "op", "location": "a.py:1", "context": {
+        "op": "aten.squeeze.default", "inputs": [], "out": {"shape": [32]},
+        "producer": {"name": "model.layers.0.linear_attn.dt_bias"}, "output": "blk.0.ssm_dt.bias"}}
+    _, failed = compiler.compile_ir([node], collect_errors=True)
+    assert [e.category for e in failed] == ["UnknownTorchOp"]
+
+
 def test_compile_rename_emits_name_and_root_maps():
     layer = {"kind": "rename", "location": "a.py:1", "context": {
         "hf": "model.layers.0.attn_hyper_connection.hc_norm.weight", "gguf": "blk.0.hc_attn_norm.weight"}}
