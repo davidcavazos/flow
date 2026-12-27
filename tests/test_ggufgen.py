@@ -65,16 +65,20 @@ def test_to_ir_meta_carries_hparams_and_skips_primitives():
 def test_to_ir_classifies_events():
     events = [
         {"kind": "writer", "method": "add_block_count", "args": [40], "kwargs": {}, "location": "a.py:1"},
-        {"kind": "filter", "name": "model.embed.weight", "mapped": "token_embd.weight", "kept": True, "location": "a.py:2"},
+        # a filter rename is a wrapper/suffix repair (flow-side PREFIX), not a NAME_MAP rename
+        {"kind": "filter", "name": "model.language_model.embed.weight", "mapped": "model.embed.weight", "kept": True, "location": "a.py:2"},
         {"kind": "filter", "name": "model.embed.unchanged", "mapped": "model.embed.unchanged", "kept": True, "location": "a.py:3"},
         {"kind": "filter", "name": "model.visual.w", "mapped": None, "kept": False, "location": "a.py:4"},
-        {"kind": "op", "op": "aten.arange.default", "inputs": [], "out": {}, "location": "a.py:5"},
-        {"kind": "op", "op": "aten.cat.default", "inputs": [{"shape": [2, 2]}], "out": {"shape": [4, 2]}, "location": "a.py:6"},
-        {"kind": "op", "op": "aten.slice.Tensor", "inputs": [{"shape": [4, 2]}, 0, 2], "out": {"shape": [2, 2]}, "location": "a.py:7"},
-        {"kind": "op", "op": "aten.exp.default", "inputs": [], "out": {}, "location": "a.py:8"},
+        # the HF -> GGUF rename comes from the tensor event's producer source -> output
+        {"kind": "tensor", "name": "blk.0.hc_attn_norm.weight", "producer": {"producer": "modify_tensors", "name": "model.layers.0.attn_hyper_connection.hc_norm.weight"}, "location": "a.py:5"},
+        {"kind": "op", "op": "aten.arange.default", "inputs": [], "out": {}, "location": "a.py:6"},
+        {"kind": "op", "op": "aten.cat.default", "inputs": [{"shape": [2, 2]}], "out": {"shape": [4, 2]}, "location": "a.py:7"},
+        {"kind": "op", "op": "aten.slice.Tensor", "inputs": [{"shape": [4, 2]}, 0, 2], "out": {"shape": [2, 2]}, "location": "a.py:8"},
+        {"kind": "op", "op": "aten.exp.default", "inputs": [], "out": {}, "location": "a.py:9"},
     ]
     kinds = [n["kind"] for n in ir.to_ir(events)]
-    assert kinds == ["meta", "rename", "skip", "fuse", "split", "op"]  # arange dropped, unchanged filter not a rename
+    # arange dropped, unchanged filter emits nothing; filter rename -> repair, tensor -> rename
+    assert kinds == ["meta", "repair", "skip", "rename", "fuse", "split", "op"]
 
 
 def test_suffix_split_matches_names_build():
@@ -97,6 +101,19 @@ def test_compile_add_other_constant_still_errors():
         "op": "aten.add.Tensor", "inputs": [{"shape": [1024]}, 2], "output": "blk.0.w"}}
     _, failed = compiler.compile_ir([node], collect_errors=True)
     assert [e.category for e in failed] == ["UnknownTorchOp"]
+
+
+def test_compile_rename_emits_name_and_root_maps():
+    layer = {"kind": "rename", "location": "a.py:1", "context": {
+        "hf": "model.layers.0.attn_hyper_connection.hc_norm.weight", "gguf": "blk.0.hc_attn_norm.weight"}}
+    root = {"kind": "rename", "location": "a.py:2", "context": {
+        "hf": "model.hyper_connection_mixer.hc_norm.weight", "gguf": "output_hc_norm.weight"}}
+    compiled, failed = compiler.compile_ir([layer, root], collect_errors=True)
+    assert failed == []
+    assert compiled == [
+        {"NAME_MAP": {".hc_attn_norm.weight": ".attn_hyper_connection.hc_norm.weight"}},
+        {"ROOT_MAP": {"output_hc_norm.weight": "model.hyper_connection_mixer.hc_norm.weight"}},
+    ]
 
 
 def test_compile_meta_emits_keys():

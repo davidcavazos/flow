@@ -75,8 +75,16 @@ def to_ir(events: list) -> list:
                 nodes.append({"kind": "skip", "location": e["location"],
                               "context": {"name": e["name"]}})
             elif e["mapped"] != e["name"]:
-                nodes.append({"kind": "rename", "location": e["location"],
+                # a filter_tensors wrapper/suffix repair (e.g. stripping "language_model.") --
+                # flow-side PREFIX, recorded but not a NAME_MAP rule
+                nodes.append({"kind": "repair", "location": e["location"],
                               "context": {"hf": e["name"], "gguf": e["mapped"]}})
+        elif kind == "tensor":
+            src = (e.get("producer") or {}).get("name")
+            if src is not None and src != e["name"]:
+                # the HF -> GGUF rename; flow's NAME_MAP is its inverse (the tree is HF-named, §6.1)
+                nodes.append({"kind": "rename", "location": e["location"],
+                              "context": {"hf": src, "gguf": e["name"]}})
         elif kind == "op":
             node = _op_node(e, outputs)
             if node is not None:

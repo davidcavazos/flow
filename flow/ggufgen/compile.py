@@ -28,6 +28,14 @@ def suffix(name: str) -> str:
     return "." + name.split(".", 2)[2] if name.startswith("blk.") else name
 
 
+def hf_suffix(name: str) -> str:
+    """The tree-path suffix of an HF name: what is left after ``model.layers.N.`` (the layer index
+    is supplied by the map's consumer), or the whole name for a root tensor."""
+    parts = name.split(".", 3)
+    return "." + parts[3] if len(parts) == 4 and parts[0] == "model" and parts[1] == "layers" \
+        and parts[2].isdigit() else name
+
+
 def compile_ir(nodes: list, collect_errors: bool = False) -> tuple:
     """Compile IR nodes to flow rule fragments. Returns ``(compiled, failed)``.
 
@@ -37,8 +45,8 @@ def compile_ir(nodes: list, collect_errors: bool = False) -> tuple:
     """
     compiled, failed = [], []
     for node in nodes:
-        if node["kind"] == "skip":
-            continue  # recorded, not a rule
+        if node["kind"] in ("skip", "repair"):
+            continue  # recorded, not a rule (drops and flow-side PREFIX/suffix repairs)
         try:
             compiled.append(_emit(node))
         except errors.GenError as e:
@@ -59,7 +67,20 @@ def _emit(node: dict):
         rule = _emit_meta(node)
         if rule is not None:
             return rule
+    if node["kind"] == "rename":
+        return _emit_rename(node)
     raise errors.error_for_node(node)
+
+
+def _emit_rename(node: dict):
+    """rename -> NAME_MAP (a layer tensor's suffix -> its tree suffix) or ROOT_MAP (a root tensor).
+    The tree is HF-named, so the inverted converter rename is the tree target (§6.1); the PREFIX and
+    wrapper differences are flow-side and merged from the custom module."""
+    ctx = node["context"]
+    gguf, hf = ctx["gguf"], ctx["hf"]
+    if gguf.startswith("blk."):
+        return {"NAME_MAP": {suffix(gguf): hf_suffix(hf)}}
+    return {"ROOT_MAP": {gguf: hf}}
 
 
 def _emit_meta(node: dict):
