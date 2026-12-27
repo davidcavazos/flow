@@ -2,7 +2,7 @@
 
 import pytest
 
-from flow.ggufgen import compile as compiler
+from flow.ggufgen import ast_pass, compile as compiler
 from flow.ggufgen import errors, ir, report
 
 
@@ -36,6 +36,30 @@ def test_format_error_hides_the_node_and_shows_action():
     assert "hf: 'x'" in text
     assert "action: add an entry" in text
     assert "node" not in text
+
+
+def test_ast_pass_links_qwen4exp_writers_to_hparams():
+    index = ast_pass.index_add_x()
+    # qwen4exp's set_gguf_parameters: add_hyper_connection_count(hp["hc_count"]) and friends
+    hit = ast_pass.lookup(index, "conversion/qwen4exp.py:124")
+    assert hit and hit["method"] == "add_hyper_connection_count"
+    assert hit["hparams"] == ["hc_count"]
+    arms = ast_pass.index_match_arms()
+    # name-rule string literals are indexed (qwen.py:122 tests "mlp.experts.down_proj.weight")
+    assert any("mlp.experts.down_proj.weight" in pats for pats in arms.values())
+
+
+def test_to_ir_meta_carries_hparams_and_skips_primitives():
+    events = [
+        # a primitive write is internal delegation -> no node
+        {"kind": "writer", "method": "add_key_value", "args": ["k", 1], "kwargs": {}, "location": "a.py:1"},
+        # a high-level write whose location the AST cannot resolve -> meta with empty hparams
+        {"kind": "writer", "method": "add_block_count", "args": [40], "kwargs": {}, "location": "a.py:1"},
+    ]
+    nodes = [n for n in ir.to_ir(events) if n["kind"] == "meta"]
+    assert len(nodes) == 1
+    assert nodes[0]["context"]["method"] == "add_block_count"
+    assert nodes[0]["context"]["hparams"] == []
 
 
 def test_to_ir_classifies_events():

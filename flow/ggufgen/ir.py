@@ -4,13 +4,37 @@ Minimal for Phase 1 -- one node per behavior the compiler will eventually need a
 for. Harness artifacts (the arange generator's arange/empty/to/reshape-to-device and the conj/neg
 resolvers) are not converter behavior and are dropped; everything else becomes an IR node:
 
-``writer``  -> ``meta``        (a metadata key write)
+``writer``  -> ``meta``        (a metadata key write; the primitive add_key_value/add_string/... it
+                             delegates to are internal and skipped, and the §5.5 AST pass attaches
+                             the HF config keys it was built from)
 ``filter``  -> ``rename`` / ``skip``   (an HF name mapped to a GGUF name, or dropped)
 ``op``      -> ``fuse`` / ``split`` / ``op``   (cat/stack, slice, everything else)
 
 ``tensor`` events are the compiler's *output*, not input, and carry no rule; ``hparam`` reads are
 inputs to derivations, not rules. ``Skip`` is recorded, never compiled (design §6).
 """
+
+try:  # package context (tests, later phases); the worker imports these as top-level modules
+    from . import ast_pass
+except ImportError:
+    import ast_pass
+
+# the writer primitives every add_X delegates to -- internal, not semantic writes
+_WRITER_PRIMITIVES = frozenset({
+    "add_key_value", "add_string", "add_array", "add_bool", "add_tensor_info",
+    "add_uint8", "add_uint16", "add_uint32", "add_uint64",
+    "add_int8", "add_int16", "add_int32", "add_int64", "add_float32", "add_float64",
+})
+
+_ADD_X_INDEX = None
+
+
+def _add_x_index() -> dict:
+    """The §5.5 add_X index, built once (it parses the whole conversion/ tree)."""
+    global _ADD_X_INDEX
+    if _ADD_X_INDEX is None:
+        _ADD_X_INDEX = ast_pass.index_add_x()
+    return _ADD_X_INDEX
 
 # op kinds that are never a converter rule: the arange generator's materialization and the
 # generic dtype/contiguity plumbing prepare_tensors adds around every tensor
@@ -29,9 +53,12 @@ def to_ir(events: list) -> list:
     for e in events:
         kind = e["kind"]
         if kind == "writer":
+            if e["method"] in _WRITER_PRIMITIVES:
+                continue  # internal delegation; the high-level add_X is the semantic write
+            hparams = (ast_pass.lookup(_add_x_index(), e["location"]) or {}).get("hparams", [])
             nodes.append({"kind": "meta", "location": e["location"],
                           "context": {"method": e["method"], "args": e["args"],
-                                      "kwargs": e["kwargs"]}})
+                                      "kwargs": e["kwargs"], "hparams": hparams}})
         elif kind == "filter":
             if not e["kept"]:
                 nodes.append({"kind": "skip", "location": e["location"],
