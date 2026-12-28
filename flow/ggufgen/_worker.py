@@ -67,7 +67,8 @@ def main() -> int:
         compiled, failed = compiler.compile_ir(ir.to_ir(rec.events, hparam_keys),
                                                collect_errors=args.collect_errors,
                                                merges=meta["merges"],
-                                               tensor_names=meta["tensor_names"])
+                                               tensor_names=meta["tensor_names"],
+                                               config={**cfg, **cfg.get("text_config", {})})
     except errors.GenError as e:
         failed = [e]
     rules: dict = {}

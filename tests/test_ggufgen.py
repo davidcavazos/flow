@@ -237,6 +237,54 @@ def test_compile_fuse_emits_fused_and_consumes_slices():
     assert {"NAME_MAP": {".indexer.q_proj.weight": ".self_attn.indexer.index_qk_proj.weight"}} in compiled
 
 
+_REORDER_CFG = {"linear_value_head_dim": 32, "linear_key_head_dim": 32}
+_REORDER_NAMES = {"ATTN_QKV_GATE": "blk.{bid}.attn_qkv_gate", "ATTN_QKV": "blk.{bid}.attn_qkv",
+                  "ATTN_GATE": "blk.{bid}.attn_gate"}
+_REORDER_MERGES = [("ATTN_QKV_GATE", ["ATTN_QKV", "ATTN_GATE"], True)]
+
+
+def _reorder_ops(src, shape, perm):
+    """the _reorder_v_heads mechanism: reshape to [k, r, hd, ..], swap, contiguous, reshape back."""
+    return [
+        {"kind": "op", "location": "qwen.py:584", "context": {
+            "op": "aten.reshape.default", "inputs": [], "out": {"shape": shape}, "producer": {"name": src}}},
+        {"kind": "op", "location": "qwen.py:587", "context": {
+            "op": "aten.permute.default", "inputs": [{"shape": shape}, perm],
+            "out": {"shape": perm and [perm[0]] + shape[1:] or []}, "producer": {"name": src}}},
+        {"kind": "op", "location": "qwen.py:587", "context": {
+            "op": "aten.contiguous.default", "inputs": [], "out": {"shape": shape}, "producer": {"name": src}}},
+        {"kind": "op", "location": "qwen.py:587", "context": {
+            "op": "aten.reshape.default", "inputs": [], "out": {"shape": [1024, 256]}, "producer": {"name": src}}},
+    ]
+
+
+def test_compile_reorder_merge_landing_emits_spec():
+    # a merge half's reorder keys on its part's landing; hd takes the config's "vhd" form
+    src = "model.layers.0.linear_attn.in_proj_z.weight"
+    nodes = ([{"kind": "buffer", "location": "a.py:1", "context": {
+        "name": src, "bid": 0, "merged": "ATTN_QKV_GATE", "idx": 1}}]
+        + _reorder_ops(src, [16, 2, 32, 256], [1, 0, 2, 3]))
+    compiled, failed = compiler.compile_ir(nodes, collect_errors=True, merges=_REORDER_MERGES,
+                                           tensor_names=_REORDER_NAMES, config=_REORDER_CFG)
+    assert failed == []
+    assert {"REORDER": {".attn_gate.weight": (0, "vhd", 0)}} in compiled
+
+
+def test_compile_reorder_front_takes_2kd_form():
+    # the reordered region is a tail slice: front = its row offset == 2 * key_head_dim * k -> "2kd"
+    src = "model.layers.0.linear_attn.in_proj_qkv.weight"
+    slices = [{"kind": "split", "location": "qwen.py:70%d" % i, "context": {
+        "op": "aten.slice.Tensor", "slice": sc, "producer": {"name": src}}}
+        for i, sc in enumerate([[0, 0, 512], [0, 512, 1024], [0, 1024, 9223372036854775807]])]
+    nodes = ([{"kind": "buffer", "location": "a.py:1", "context": {
+        "name": src, "bid": 0, "merged": "ATTN_QKV_GATE", "idx": 0}}]
+        + slices + _reorder_ops(src, [16, 2, 32, 256], [1, 0, 2, 3]))
+    compiled, failed = compiler.compile_ir(nodes, collect_errors=True, merges=_REORDER_MERGES,
+                                           tensor_names=_REORDER_NAMES, config=_REORDER_CFG)
+    assert failed == []
+    assert {"REORDER": {".attn_qkv.weight": (0, "vhd", "2kd")}} in compiled
+
+
 def test_compile_non_merge_fuse_still_errors():
     # a reorder cat (no merge match) has no vocabulary entry yet
     fuse = {"kind": "fuse", "location": "a.py:1", "context": {

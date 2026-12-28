@@ -37,7 +37,8 @@ def hf_suffix(name: str) -> str:
 
 
 def compile_ir(nodes: list, collect_errors: bool = False,
-               merges: list | None = None, tensor_names: dict | None = None) -> tuple:
+               merges: list | None = None, tensor_names: dict | None = None,
+               config: dict | None = None) -> tuple:
     """Compile IR nodes to flow rule fragments. Returns ``(compiled, failed)``.
 
     ``compiled`` is a list of rule fragments (``{"OPS": {...}}``, ``{"SPLIT": {...}}``, ...); a later
@@ -46,11 +47,13 @@ def compile_ir(nodes: list, collect_errors: bool = False,
 
     ``merges`` (``[(merged, [part_a, part_b], linear_only)]``, enum names) and ``tensor_names``
     (enum -> name template, gguf-py's ``TENSOR_NAMES``) feed the SPLIT entry: they say which fuse
-    is a shared-input merge and what the two landings are called.
+    is a shared-input merge and what the two landings are called. ``config`` (the model's hparams)
+    feeds the REORDER entry's symbolic head-dim / front forms.
     """
     halves = _merge_halves(nodes)
     neg_exp = _neg_exp_sites(nodes)
     fused, fuse_sources = _fuse_map(nodes)
+    reorder, reorder_producers = _reorder_map(nodes, merges, tensor_names, config)
     compiled, failed = [], []
     for node in nodes:
         kind = node["kind"]
@@ -58,8 +61,11 @@ def compile_ir(nodes: list, collect_errors: bool = False,
             continue  # recorded, not a rule (drops, PREFIX repairs, merge mechanics)
         if kind == "rename" and _match_merge(node["context"].get("gguf"), merges, tensor_names):
             continue  # the merged tensor: SPLIT's landing rows supersede its rename
-        if kind == "split" and (node["context"].get("producer") or {}).get("name") in fuse_sources:
+        producer = (node["context"].get("producer") or {}).get("name")
+        if kind == "split" and producer in fuse_sources:
             continue  # the slice that performs a fuse; FUSED carries the rule
+        if producer in reorder_producers and _is_reorder_op(node):
+            continue  # the converter's v-head reorder; REORDER carries the rule
         try:
             compiled.append(_emit(node, halves, merges, tensor_names, neg_exp))
         except errors.GenError as e:
@@ -69,7 +75,82 @@ def compile_ir(nodes: list, collect_errors: bool = False,
             failed.append(e)
     if fused:
         compiled.append(fused)
+    if reorder:
+        compiled.append(reorder)
     return compiled, failed
+
+
+# the ops _reorder_v_heads runs (reshape to [k, r, hd], swap, reshape back) and the 1D-param
+# wrapping around them; a plain squeeze is left alone (it may carry reshape_last)
+_REORDER_OPS = frozenset({"aten.reshape.default", "aten.permute.default", "aten.contiguous.default",
+                          "aten.unsqueeze.default", "aten.squeeze.dim"})
+
+
+def _is_reorder_op(node: dict) -> bool:
+    return node["kind"] == "split" or node["context"].get("op") in _REORDER_OPS
+
+
+def _adjacent_swap(inputs: list) -> int | None:
+    """axis if a permute operand swaps two adjacent dims, else None."""
+    for v in inputs:
+        if isinstance(v, list) and len(v) >= 2 and all(isinstance(x, int) for x in v):
+            diff = [i for i, x in enumerate(v) if x != i]
+            if len(diff) == 2 and diff[1] == diff[0] + 1:
+                return diff[0]
+    return None
+
+
+def _reorder_map(nodes: list, merges: list | None, tensor_names: dict | None,
+                 config: dict | None) -> tuple:
+    """(REORDER fragment or None, the producers whose ops are reorder mechanics).
+
+    The converter's ``_reorder_v_heads`` reshapes the axis into ``[k, r, hd]`` and swaps k and r;
+    flow undoes it with a reorder keyed on the tensor's landing. ``axis`` comes from the permute,
+    ``hd``/``k``/``r`` from the reshape, ``front`` from the tail slice (the reordered region's row
+    offset); ``hd``/``front`` take the config's symbolic forms (``vhd``/``2kd``). A merge half lands
+    under its part's name; a direct output under its rename."""
+    if not config:
+        return None, set()
+    vhd, khd = config.get("linear_value_head_dim"), config.get("linear_key_head_dim")
+    merge_parts = {m: parts for m, parts, _ in (merges or ())}
+    landings: dict = {}
+    for node in nodes:
+        if node["kind"] == "buffer":
+            c = node["context"]
+            parts = merge_parts.get(c["merged"]) or ()
+            tmpl = (tensor_names or {}).get(parts[c["idx"]]) if c["idx"] < len(parts) else None
+            if tmpl:
+                landings[c["name"]] = suffix(tmpl.format(bid=c["bid"]) + ".weight")
+    for node in nodes:
+        if node["kind"] == "rename":
+            landings.setdefault(node["context"]["hf"], suffix(node["context"]["gguf"]))
+    ops: dict = {}
+    for node in nodes:
+        if node["kind"] in ("op", "split"):
+            p = (node["context"].get("producer") or {}).get("name")
+            if p:
+                ops.setdefault(p, []).append(node)
+    reorder, consume = {}, set()
+    for producer, ons in ops.items():
+        perm = next((n for n in ons if n["context"].get("op") == "aten.permute.default"), None)
+        reshapes = [n for n in ons if n["context"].get("op") == "aten.reshape.default"]
+        if perm is None or not reshapes:
+            continue
+        axis = _adjacent_swap(perm["context"].get("inputs") or [])
+        landing = landings.get(producer)
+        if axis is None or landing is None:
+            continue
+        shape = reshapes[0]["context"].get("out", {}).get("shape") or []
+        if len(shape) <= axis + 2:
+            continue
+        hd, k = shape[axis + 2], shape[axis]
+        front = max((s[1] for n in ons if n["context"].get("op") == "aten.slice.Tensor"
+                     for s in [n["context"].get("slice") or []] if len(s) >= 2), default=0)
+        hd_spec = "vhd" if vhd is not None and hd == vhd else hd
+        front_spec = "2kd" if khd is not None and front == 2 * khd * k else front
+        reorder[landing] = (axis, hd_spec, front_spec)
+        consume.add(producer)
+    return ({"REORDER": reorder} if reorder else None), consume
 
 
 def _fuse_map(nodes: list) -> tuple:
