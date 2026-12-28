@@ -15,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 import compile as compiler  # noqa: E402  (the stub compiler; shadows nothing the worker uses)
+import derive  # noqa: E402
 import errors  # noqa: E402
 import ir  # noqa: E402
 import report  # noqa: E402
@@ -75,6 +76,10 @@ def main() -> int:
     for fragment in compiled:
         for key, value in fragment.items():
             rules.setdefault(key, {}).update(value)
+    # §6.2: the computed metadata writes that invert cleanly become DERIVED expressions
+    derived = derive.derive(rec.events)
+    if derived:
+        rules.setdefault("DERIVED", {}).update(derived)
     if rules:
         print("rules: " + json.dumps(rules, sort_keys=True), file=sys.stderr)
     if args.rules:

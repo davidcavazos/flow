@@ -81,6 +81,43 @@ def _var_keys(func: ast.AST, hparam_keys=None) -> dict:
     return out
 
 
+def _expr_of(node, env: dict):
+    """An AST value node -> an expression IR: ``("var", hparam)`` / ``("const", v)`` /
+    ``("bin", opname, l, r)`` / ``("opaque",)``. A local resolves through ``env`` (built by
+    :func:`_expr_env`); anything not a plain hparam read / constant / binary op is opaque -- the
+    symbolic inverter (§6.2) only works on the clean arithmetic, and opaque is its stop signal."""
+    if isinstance(node, ast.Constant):
+        return ("const", node.value)
+    if isinstance(node, ast.Name):
+        return env.get(node.id, ("opaque",))
+    if isinstance(node, ast.Subscript) and _is_hparams(node.value) \
+            and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+        return ("var", node.slice.value)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+            and node.func.attr in ("get", "pop") and node.args \
+            and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) \
+            and _is_hparams(node.func.value):
+        return ("var", node.args[0].value)
+    if isinstance(node, ast.BinOp):
+        left, right = _expr_of(node.left, env), _expr_of(node.right, env)
+        if left[0] != "opaque" and right[0] != "opaque":
+            return ("bin", type(node.op).__name__, left, right)
+    return ("opaque",)
+
+
+def _expr_env(func: ast.AST) -> dict:
+    """Locals bound to an expression IR, in source order (a local may reference an earlier one)."""
+    env: dict = {}
+    assigns = [n for n in ast.walk(func)
+               if (isinstance(n, ast.Assign) and len(n.targets) == 1
+                   and isinstance(n.targets[0], ast.Name))
+               or (isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name))]
+    for n in sorted(assigns, key=lambda n: n.lineno):
+        target = n.targets[0] if isinstance(n, ast.Assign) else n.target
+        env[target.id] = _expr_of(n.value, env)
+    return env
+
+
 def _is_writer_add(node: ast.AST) -> bool:
     """``<obj>.gguf_writer.add_X(...)`` -- the semantic metadata writes, not the primitives."""
     return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -119,11 +156,13 @@ def index_add_x(hparam_keys=None) -> dict:
             if not isinstance(func, ast.FunctionDef):
                 continue
             var_keys = _var_keys(func, hparam_keys)
+            env = _expr_env(func)
             for node in ast.walk(func):
                 if _is_writer_add(node):
                     key = _direct_key(node.args[0], var_keys, hparam_keys) if node.args else None
+                    expr = _expr_of(node.args[0], env) if node.args else ("opaque",)
                     out[(_relpath(path), node.lineno)] = {
-                        "method": node.func.attr, "hparams": [key] if key else []}
+                        "method": node.func.attr, "hparams": [key] if key else [], "expr": expr}
     return out
 
 

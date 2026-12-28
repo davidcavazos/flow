@@ -44,6 +44,16 @@ from types import SimpleNamespace
 _loaded: dict = {}
 
 
+def _derived_lambda(expr: str):
+    """A generated DERIVED expression string -> ``lambda m, p: ...``, evaluated in a restricted
+    namespace (no builtins; only ``m``/``p`` and arithmetic/subscripts are reachable)."""
+    code = compile(expr, "<derived>", "eval")
+
+    def fn(m, p):
+        return eval(code, {"__builtins__": {}}, {"m": m, "p": p})
+    return fn
+
+
 def get(arch: str):
     """The module (or namespace) for an architecture, or None when the directory has nothing for
     it. Loaded on first use, one architecture at a time: a file that fails to import breaks its own
@@ -60,7 +70,13 @@ def _load(arch: str, directory: Path | None = None):
     json_path = directory / f"{arch}.json"
     if json_path.exists():
         data = json.loads(json_path.read_text())
-        namespace = SimpleNamespace(**data.get("rules", {}))
+        rules = data.get("rules", {})
+        namespace = SimpleNamespace(**rules)
+        # a generated DERIVED is an expression string; make it callable before the custom merge
+        derived = rules.get("DERIVED")
+        if isinstance(derived, dict):
+            setattr(namespace, "DERIVED",
+                    {k: _derived_lambda(v) if isinstance(v, str) else v for k, v in derived.items()})
         if data.get("custom"):
             custom = importlib.import_module(f"{__name__}.{data['custom'][:-3]}")
             for name in dir(custom):

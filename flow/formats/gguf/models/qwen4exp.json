@@ -219,6 +219,9 @@
     "hyper_connection_mixer.input_mix_weight_up.weight",
     null
    ]
+  },
+  "DERIVED": {
+   "linear_value_head_dim": "(m[f\"{p}.ssm.inner_size\"] // m[f\"{p}.ssm.time_step_rank\"])"
   }
  },
  "custom": "qwen4exp_custom.py"

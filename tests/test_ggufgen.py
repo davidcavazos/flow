@@ -2,7 +2,7 @@
 
 import pytest
 
-from flow.ggufgen import ast_pass, check, compile as compiler, emit
+from flow.ggufgen import ast_pass, check, compile as compiler, derive, emit
 from flow.ggufgen import errors, ir, report
 
 
@@ -36,6 +36,32 @@ def test_format_error_hides_the_node_and_shows_action():
     assert "hf: 'x'" in text
     assert "action: add an entry" in text
     assert "node" not in text
+
+
+def test_derive_inverts_computed_write_to_derived_expression():
+    # §6.2: the converter writes ssm.inner_size = linear_value_head_dim * linear_num_value_heads;
+    # inverting (with linear_num_value_heads a KEYS lookup) gives linear_value_head_dim as
+    # ssm.inner_size // ssm.time_step_rank. A direct-var write is not DERIVED (it is KEYS).
+    events = [
+        {"kind": "writer", "method": "add_ssm_time_step_rank", "args": [32], "kwargs": {},
+         "location": "conversion/qwen.py:462"},
+        {"kind": "writer", "method": "add_ssm_inner_size", "args": [1024], "kwargs": {},
+         "location": "conversion/qwen.py:463"},
+    ]
+    assert derive.derive(events) == {
+        "linear_value_head_dim": '(m[f"{p}.ssm.inner_size"] // m[f"{p}.ssm.time_step_rank"])'}
+
+
+def test_derive_leaves_ambiguous_and_opaque_writes_alone():
+    # a computed write whose other operand is not a known metadata key does not invert (ambiguous),
+    # and an opaque expression (a list comprehension) is skipped entirely
+    events = [
+        {"kind": "writer", "method": "add_ssm_inner_size", "args": [1024], "kwargs": {},
+         "location": "conversion/qwen.py:463"},   # no KEYS write fired: other operand unknown
+        {"kind": "writer", "method": "add_ple_layers", "args": [[1]], "kwargs": {},
+         "location": "conversion/qwen4exp.py:145"},  # opaque (ListComp)
+    ]
+    assert derive.derive(events) == {}
 
 
 def test_ast_pass_links_qwen4exp_writers_to_hparams():

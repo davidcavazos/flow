@@ -52,12 +52,11 @@ def _decoder_layers(m: dict, p: str) -> int:
 
 # keys that need arithmetic, not a lookup. num_hidden_layers and linear_num_value_heads are not
 # here: the generic builder already derives them (block_count minus nextn; ssm.time_step_rank is a
-# KEYS lookup), and a DERIVED row would only shadow them with a formula that happens to agree on
-# this arch (vhd == khd) but is not general.
+# KEYS lookup). linear_value_head_dim is not here either: the generator derives it (§6.2, the
+# symbolic inversion of ssm.inner_size = vhd * nvh) into the JSON's DERIVED.
 DERIVED = {
     # the only size an all-MoE checkpoint has for the dense FFN
     "intermediate_size": lambda m, p: m[f"{p}.expert_shared_feed_forward_length"],
-    "linear_value_head_dim": lambda m, p: m[f"{p}.ssm.inner_size"] // m[f"{p}.ssm.time_step_rank"],
     # llama.cpp numbers the PLE layers from zero, mlx-vlm from one
     "ple_layer_ids": lambda m, p: [int(x) + 1 for x in m[f"{p}.ple.layers"]],
     "ngram_vocab_size_base": lambda m, p: min(m[f"{p}.ple.head_vocab_sizes"]) - 1,
