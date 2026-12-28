@@ -46,6 +46,7 @@ def test_mtp_block_is_not_a_decoder_layer():
     metadata = {"qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1,
                 "qwen4exp.expert_shared_feed_forward_length": 512,
                 "qwen4exp.ssm.inner_size": 512, "qwen4exp.ssm.state_size": 128,
+                "qwen4exp.ssm.time_step_rank": 4,
                 "qwen4exp.ple.layers": [2], "qwen4exp.ple.head_vocab_sizes": [10000000],
                 "qwen4exp.attention.recurrent_layers": [True] * 41,
                 "qwen4exp.embedding_length_per_layer_input": 128,
