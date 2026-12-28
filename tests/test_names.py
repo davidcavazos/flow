@@ -9,7 +9,7 @@ import pytest
 from flow.runtime import ops
 from flow.formats.gguf import config as gguf_config
 from flow.formats.gguf import names
-from flow.formats.gguf.models import qwen4exp
+from flow.formats.gguf.models import qwen35moe, qwen4exp
 from flow.formats.gguf import models as models_pkg
 
 # a gated-delta block small enough to do arithmetic on: 2*128*2 + 64*4 = 768 qkv rows, 256 gate
@@ -105,9 +105,10 @@ def test_json_custom_module_overrides_and_supplies(tmp_path, monkeypatch):
 
 
 def test_py_fallback_and_absent(tmp_path):
-    # no JSON -> the hand-written .py; neither -> None
+    # no JSON -> the hand-written .py; neither -> None. qwen4exp now carries a generated JSON (the
+    # cutover), so the .py fallback is checked on qwen35moe, which has a .py and no JSON.
     assert models_pkg._load("qwen4exp", tmp_path) is None      # tmp_path has no qwen4exp.py
-    assert models_pkg._load("qwen4exp") is qwen4exp            # the package dir does
+    assert models_pkg._load("qwen35moe") is qwen35moe          # the package dir's .py
     assert models_pkg._load("no_such_arch_xyz") is None
 
 

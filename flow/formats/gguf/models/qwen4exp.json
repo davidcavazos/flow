@@ -1,0 +1,225 @@
+{
+ "arch": "qwen4exp",
+ "rules": {
+  "ROOT_MAP": {
+   "token_embd.weight": "model.embed_tokens.weight",
+   "output_hc_norm.weight": "model.hyper_connection_mixer.hc_norm.weight",
+   "output_hc_down.weight": "model.hyper_connection_mixer.input_mix_weight_down.weight",
+   "output_hc_up.weight": "model.hyper_connection_mixer.input_mix_weight_up.weight",
+   "output.weight": "lm_head.weight"
+  },
+  "NAME_MAP": {
+   ".ssm_dt.bias": ".linear_attn.dt_bias",
+   ".ssm_a": ".linear_attn.A_log",
+   ".ssm_conv1d.weight": ".linear_attn.conv1d.weight",
+   ".ssm_norm.weight": ".linear_attn.norm.weight",
+   ".ssm_out.weight": ".linear_attn.out_proj.weight",
+   ".attn_qkv.weight": ".linear_attn.in_proj_qkv.weight",
+   ".attn_gate.weight": ".linear_attn.in_proj_z.weight",
+   ".ssm_beta.weight": ".linear_attn.in_proj_b.weight",
+   ".ssm_alpha.weight": ".linear_attn.in_proj_a.weight",
+   ".ffn_gate_inp.weight": ".mlp.gate.weight",
+   ".ffn_gate_exps.weight": ".mlp.switch_mlp.gate_proj.weight",
+   ".ffn_up_exps.weight": ".mlp.switch_mlp.up_proj.weight",
+   ".ffn_down_exps.weight": ".mlp.switch_mlp.down_proj.weight",
+   ".ffn_gate_shexp.weight": ".mlp.shared_expert.gate_proj.weight",
+   ".ffn_up_shexp.weight": ".mlp.shared_expert.up_proj.weight",
+   ".ffn_down_shexp.weight": ".mlp.shared_expert.down_proj.weight",
+   ".ffn_gate_inp_shexp.weight": ".mlp.shared_expert_gate.weight",
+   ".hc_attn_norm.weight": ".attn_hyper_connection.hc_norm.weight",
+   ".hc_attn_up.weight": ".attn_hyper_connection.input_mix_weight_up.weight",
+   ".hc_attn_down.weight": ".attn_hyper_connection.input_mix_weight_down.weight",
+   ".hc_attn_inject.weight": ".attn_hyper_connection.block_inject_weight.weight",
+   ".hc_ffn_norm.weight": ".mlp_hyper_connection.hc_norm.weight",
+   ".hc_ffn_up.weight": ".mlp_hyper_connection.input_mix_weight_up.weight",
+   ".hc_ffn_down.weight": ".mlp_hyper_connection.input_mix_weight_down.weight",
+   ".hc_ffn_inject.weight": ".mlp_hyper_connection.block_inject_weight.weight",
+   ".ple_key.weight": ".ple.key_proj.weight",
+   ".ple_value.weight": ".ple.value_proj.weight",
+   ".ple_norm_key.weight": ".ple.norm_key.weight",
+   ".ple_norm_query.weight": ".ple.norm_query.weight",
+   ".ple_norm_conv.weight": ".ple.norm_conv.weight",
+   ".ple_conv1d.weight": ".ple.conv1d.weight",
+   ".attn_q.weight": ".self_attn.q_proj.weight",
+   ".attn_k.weight": ".self_attn.k_proj.weight",
+   ".attn_v.weight": ".self_attn.v_proj.weight",
+   ".attn_output.weight": ".self_attn.o_proj.weight",
+   ".attn_q_norm.weight": ".self_attn.q_norm.weight",
+   ".attn_k_norm.weight": ".self_attn.k_norm.weight",
+   ".indexer.q_proj.weight": ".self_attn.indexer.index_qk_proj.weight",
+   ".indexer.k_proj.weight": ".self_attn.indexer.index_qk_proj.weight",
+   ".indexer.q_norm.weight": ".self_attn.indexer.q_layernorm.weight",
+   ".indexer.k_norm.weight": ".self_attn.indexer.k_layernorm.weight"
+  },
+  "OPS": {
+   ".ssm_a": [
+    "log_negate"
+   ],
+   ".ssm_conv1d.weight": [
+    "reshape_last"
+   ],
+   ".hc_attn_norm.weight": [
+    "minus_one"
+   ],
+   ".hc_ffn_norm.weight": [
+    "minus_one"
+   ],
+   ".ple_norm_key.weight": [
+    "minus_one"
+   ],
+   ".ple_norm_query.weight": [
+    "minus_one"
+   ],
+   ".ple_norm_conv.weight": [
+    "minus_one"
+   ],
+   ".ple_conv1d.weight": [
+    "reshape_last"
+   ],
+   ".attn_q_norm.weight": [
+    "minus_one"
+   ],
+   ".attn_k_norm.weight": [
+    "minus_one"
+   ],
+   ".indexer.q_norm.weight": [
+    "minus_one"
+   ],
+   ".indexer.k_norm.weight": [
+    "minus_one"
+   ],
+   "output_hc_norm.weight": [
+    "minus_one"
+   ],
+   ".nextn.enorm.weight": [
+    "minus_one"
+   ],
+   ".nextn.hnorm.weight": [
+    "minus_one"
+   ],
+   ".nextn.hc_head_norm.weight": [
+    "minus_one"
+   ]
+  },
+  "SPLIT": {
+   ".attn_qkv_gate.weight": [
+    ".attn_qkv.weight",
+    ".attn_gate.weight"
+   ],
+   ".ssm_beta_alpha.weight": [
+    ".ssm_beta.weight",
+    ".ssm_alpha.weight"
+   ],
+   ".hc_attn_down_inject.weight": [
+    ".hc_attn_down.weight",
+    ".hc_attn_inject.weight"
+   ],
+   ".hc_ffn_down_inject.weight": [
+    ".hc_ffn_down.weight",
+    ".hc_ffn_inject.weight"
+   ]
+  },
+  "KEYS": {
+   "max_position_embeddings": "context_length",
+   "hidden_size": "embedding_length",
+   "num_attention_heads": "attention.head_count",
+   "num_key_value_heads": "attention.head_count_kv",
+   "rms_norm_eps": "attention.layer_norm_rms_epsilon",
+   "num_experts": "expert_count",
+   "num_experts_per_tok": "expert_used_count",
+   "head_dim": "attention.value_length",
+   "moe_intermediate_size": "expert_feed_forward_length",
+   "shared_expert_intermediate_size": "expert_shared_feed_forward_length",
+   "linear_conv_kernel_dim": "ssm.conv_kernel",
+   "linear_key_head_dim": "ssm.state_size",
+   "linear_num_key_heads": "ssm.group_count",
+   "linear_num_value_heads": "ssm.time_step_rank",
+   "full_attention_interval": "full_attention_interval",
+   "hc_count": "hyper_connection.count",
+   "hc_lowrank": "hyper_connection.low_rank",
+   "indexer_n_heads": "attention.indexer.head_count",
+   "indexer_head_dim": "attention.indexer.key_length",
+   "indexer_budget": "attention.indexer.top_k",
+   "ngram_size": "ple.ngram_size",
+   "heads_per_ngram": "ple.heads_per_ngram",
+   "ple_conv_kernel_size": "ple.conv_kernel"
+  },
+  "FUSED": {
+   ".self_attn.indexer.index_qk_proj.weight": [
+    ".indexer.q_proj.weight",
+    ".indexer.k_proj.weight"
+   ]
+  },
+  "REORDER": {
+   ".ssm_dt.bias": [
+    0,
+    1,
+    0
+   ],
+   ".ssm_a": [
+    0,
+    1,
+    0
+   ],
+   ".ssm_conv1d.weight": [
+    0,
+    "vhd",
+    "2kd"
+   ],
+   ".ssm_out.weight": [
+    1,
+    "vhd",
+    0
+   ],
+   ".attn_qkv.weight": [
+    0,
+    "vhd",
+    "2kd"
+   ],
+   ".attn_gate.weight": [
+    0,
+    "vhd",
+    0
+   ],
+   ".ssm_beta.weight": [
+    0,
+    1,
+    0
+   ],
+   ".ssm_alpha.weight": [
+    0,
+    1,
+    0
+   ]
+  },
+  "MTP_SPECIAL": {
+   "nextn.enorm.weight": [
+    "pre_fc_norm_embedding.weight",
+    [
+     "minus_one"
+    ]
+   ],
+   "nextn.hnorm.weight": [
+    "pre_fc_norm_hidden.weight",
+    [
+     "minus_one"
+    ]
+   ],
+   "nextn.hc_head_norm.weight": [
+    "hyper_connection_mixer.hc_norm.weight",
+    [
+     "minus_one"
+    ]
+   ],
+   "nextn.hc_head_down.weight": [
+    "hyper_connection_mixer.input_mix_weight_down.weight",
+    null
+   ],
+   "nextn.hc_head_up.weight": [
+    "hyper_connection_mixer.input_mix_weight_up.weight",
+    null
+   ]
+  }
+ },
+ "custom": "qwen4exp_custom.py"
+}

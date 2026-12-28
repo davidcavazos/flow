@@ -64,8 +64,17 @@ def _load(arch: str, directory: Path | None = None):
         if data.get("custom"):
             custom = importlib.import_module(f"{__name__}.{data['custom'][:-3]}")
             for name in dir(custom):
-                if not name.startswith("_"):
-                    setattr(namespace, name, getattr(custom, name))
+                if name.startswith("_"):
+                    continue
+                value = getattr(custom, name)
+                existing = getattr(namespace, name, None)
+                # a rule table the custom module curates (OPS, NAME_MAP, ...): merge row-wise, so a
+                # curated row extends the generated table instead of replacing it wholesale -- the
+                # custom row wins on a key the two share, the generated rows otherwise stand
+                if isinstance(existing, dict) and isinstance(value, dict):
+                    setattr(namespace, name, {**existing, **value})
+                else:
+                    setattr(namespace, name, value)
         return namespace
     path = directory / f"{arch}.py"
     return importlib.import_module(f"{__name__}.{arch}") if path.exists() else None

@@ -240,6 +240,69 @@ def test_compile_fuse_emits_fused_and_consumes_slices():
     assert {"NAME_MAP": {".indexer.q_proj.weight": ".self_attn.indexer.index_qk_proj.weight"}} in compiled
 
 
+def test_compile_routed_expert_lands_on_switch_mlp_not_fused():
+    # the one source flow does not fuse: the converter's expert split (gate_up_proj -> gate/up) lands
+    # on the tree's switch_mlp projections with .weight -- not HF's fused experts name, which groups
+    # as "fused" (no projection) and is unstreamable. The source stays a fuse source (its slice and
+    # contiguous are mechanics, consumed), but leaves the FUSED table.
+    gate_up = "model.layers.0.mlp.experts.gate_up_proj"
+    down = "model.layers.0.mlp.experts.down_proj"
+    nodes = [
+        {"kind": "rename", "location": "a.py:1", "context": {"hf": gate_up, "gguf": "blk.0.ffn_gate_exps.weight"}},
+        {"kind": "rename", "location": "a.py:2", "context": {"hf": gate_up, "gguf": "blk.0.ffn_up_exps.weight"}},
+        {"kind": "rename", "location": "a.py:3", "context": {"hf": down, "gguf": "blk.0.ffn_down_exps.weight"}},
+        {"kind": "split", "location": "a.py:4", "context": {
+            "op": "aten.slice.Tensor", "inputs": [], "slice": [0, 512], "producer": {"name": gate_up}}},
+        {"kind": "op", "location": "a.py:5", "context": {
+            "op": "aten.contiguous.default", "inputs": [], "producer": {"name": gate_up}}},
+    ]
+    compiled, failed = compiler.compile_ir(nodes, collect_errors=True)
+    assert failed == []
+    assert not any("FUSED" in c for c in compiled)   # the expert is not a fused landing
+    assert {"NAME_MAP": {".ffn_gate_exps.weight": ".mlp.switch_mlp.gate_proj.weight"}} in compiled
+    assert {"NAME_MAP": {".ffn_up_exps.weight": ".mlp.switch_mlp.up_proj.weight"}} in compiled
+    assert {"NAME_MAP": {".ffn_down_exps.weight": ".mlp.switch_mlp.down_proj.weight"}} in compiled
+
+
+def test_compile_shared_expert_keeps_hf_name():
+    # a shared expert is not routed: it keeps the HF name (with .weight), no switch_mlp rewrite
+    node = {"kind": "rename", "location": "a.py:1", "context": {
+        "hf": "model.layers.0.mlp.shared_expert.gate_proj.weight", "gguf": "blk.0.ffn_gate_shexp.weight"}}
+    compiled, failed = compiler.compile_ir([node], collect_errors=True)
+    assert failed == []
+    assert compiled == [{"NAME_MAP": {".ffn_gate_shexp.weight": ".mlp.shared_expert.gate_proj.weight"}}]
+
+
+def test_compile_mtp_special_derives_from_filter_and_rename_chain():
+    # a nextn tensor becomes MTP_SPECIAL (drafter path = the head name minus "mtp."), not NAME_MAP:
+    # the repair node (filter: head -> intermediate) and the rename node (intermediate -> GGUF) chain
+    # recovers the head name, and the converter's +1 rides as minus_one. The nextn renames emit no
+    # NAME_MAP row (mtp.fill looks MTP_SPECIAL up by the blk.{n}-stripped base).
+    nodes = [
+        {"kind": "repair", "location": "a.py:1", "context": {
+            "hf": "mtp.pre_fc_norm_embedding.weight", "gguf": "model.layers.40.enorm.weight"}},
+        {"kind": "op", "location": "a.py:2", "context": {
+            "op": "aten.add.Tensor", "inputs": [{"shape": [256]}, 1],
+            "producer": {"name": "model.layers.40.enorm.weight"},
+            "output": "blk.40.nextn.enorm.weight"}},
+        {"kind": "rename", "location": "a.py:3", "context": {
+            "hf": "model.layers.40.enorm.weight", "gguf": "blk.40.nextn.enorm.weight"}},
+        {"kind": "repair", "location": "a.py:4", "context": {
+            "hf": "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+            "gguf": "model.layers.40.nextn_hc_head.input_mix_weight_down.weight"}},
+        {"kind": "rename", "location": "a.py:5", "context": {
+            "hf": "model.layers.40.nextn_hc_head.input_mix_weight_down.weight",
+            "gguf": "blk.40.nextn.hc_head_down.weight"}},
+    ]
+    compiled, failed = compiler.compile_ir(nodes, collect_errors=True)
+    assert failed == []
+    assert {"MTP_SPECIAL": {
+        "nextn.enorm.weight": ("pre_fc_norm_embedding.weight", ("minus_one",)),
+        "nextn.hc_head_down.weight": ("hyper_connection_mixer.input_mix_weight_down.weight", None),
+    }} in compiled
+    assert not any("NAME_MAP" in c for c in compiled)   # the nextn renames are superseded
+
+
 _REORDER_CFG = {"linear_value_head_dim": 32, "linear_key_head_dim": 32}
 _REORDER_NAMES = {"ATTN_QKV_GATE": "blk.{bid}.attn_qkv_gate", "ATTN_QKV": "blk.{bid}.attn_qkv",
                   "ATTN_GATE": "blk.{bid}.attn_gate"}

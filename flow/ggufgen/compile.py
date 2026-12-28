@@ -36,6 +36,34 @@ def hf_suffix(name: str) -> str:
         and parts[2].isdigit() else name
 
 
+# The tree does not always spell a routed expert the way HF does. mlx-vlm stacks them under
+# ``switch_mlp.{proj}_proj.weight`` (its ``SwitchGLU``), not HF's fused ``experts.gate_up_proj``,
+# and the store's expert regexes (PEREXPERT_RE/STACKED_RE) key on that spelling -- an ``experts.*``
+# target groups as ``fused`` (no projection) and is flagged unstreamable. The converter's expert
+# split (conversion/qwen.py) already produces the separate projections; the tree's name is a
+# flow-side fact the trace cannot state, so the rule completes it here. Verified: the hand-written
+# qwen35/qwen4exp tables map ``ffn_*_exps`` to ``switch_mlp.*_proj.weight``, and ``flow inspect`` on
+# the swift canary is "supported yes" only with that spelling.
+_EXPERT_PROJECTIONS = ("gate", "up", "down")
+
+
+def _is_routed_expert(suffix: str) -> bool:
+    """A routed expert's tree suffix (``.mlp.experts.*``), as opposed to a shared expert's
+    (``.mlp.shared_expert.*``) -- the former the tree stacks under ``switch_mlp``."""
+    return suffix.startswith(".mlp.experts.")
+
+
+def _expert_target(gguf_suffix: str) -> str | None:
+    """The tree target for a routed expert tensor: ``.ffn_gate_exps.weight`` ->
+    ``.mlp.switch_mlp.gate_proj.weight``. The projection is the one the converter's split names
+    (gate/up/down); anything else is left to the caller (None)."""
+    if gguf_suffix.startswith(".ffn_") and gguf_suffix.endswith("_exps.weight"):
+        proj = gguf_suffix[len(".ffn_"):-len("_exps.weight")]
+        if proj in _EXPERT_PROJECTIONS:
+            return f".mlp.switch_mlp.{proj}_proj.weight"
+    return None
+
+
 def compile_ir(nodes: list, collect_errors: bool = False,
                merges: list | None = None, tensor_names: dict | None = None,
                config: dict | None = None) -> tuple:
@@ -54,6 +82,7 @@ def compile_ir(nodes: list, collect_errors: bool = False,
     neg_exp = _neg_exp_sites(nodes)
     fused, fuse_sources = _fuse_map(nodes)
     reorder, reorder_producers = _reorder_map(nodes, merges, tensor_names, config)
+    mtp_special, mtp_suppress = _mtp_special_map(nodes)
     compiled, failed = [], []
     for node in nodes:
         kind = node["kind"]
@@ -61,6 +90,8 @@ def compile_ir(nodes: list, collect_errors: bool = False,
             continue  # recorded, not a rule (drops, PREFIX repairs, merge mechanics)
         if kind == "rename" and _match_merge(node["context"].get("gguf"), merges, tensor_names):
             continue  # the merged tensor: SPLIT's landing rows supersede its rename
+        if kind == "rename" and node["context"]["gguf"] in mtp_suppress:
+            continue  # a nextn tensor: MTP_SPECIAL/MTP_SPLIT carry it, not NAME_MAP
         producer = (node["context"].get("producer") or {}).get("name")
         if producer in fuse_sources and (kind == "split"
                                          or node["context"].get("op") == "aten.contiguous.default"):
@@ -81,7 +112,43 @@ def compile_ir(nodes: list, collect_errors: bool = False,
         compiled.append(fused)
     if reorder:
         compiled.append(reorder)
+    if mtp_special:
+        compiled.append(mtp_special)
     return compiled, failed
+
+
+def _mtp_special_map(nodes: list) -> tuple:
+    """(MTP_SPECIAL fragment or None, the nextn GGUF names whose NAME_MAP row is superseded).
+
+    The MTP head's fusion tensors are the one place the tree is neither HF-named nor spelled by the
+    main table: the drafter is filled by ``mtp.fill`` from ``MTP_SPECIAL`` (drafter paths), and the
+    hand-written file keeps them out of NAME_MAP. The values are the canonical HF head names -- the
+    hand-rolled head's ``state_dict`` keys minus ``mtp.`` -- and the trace carries the whole chain:
+    the filter event (head -> the converter's intermediate name, a ``repair`` node) and the rename
+    event (intermediate -> GGUF). Inverting both recovers the head name per nextn tensor; the op
+    rides from the same ``+1`` detection the OPS vocabulary uses. The fused ``eh_proj`` (a cat whose
+    operands the trace records without names) is left to ``MTP_SPLIT`` (flow-side)."""
+    repairs = {n["context"]["gguf"]: n["context"]["hf"] for n in nodes if n["kind"] == "repair"}
+    plus_one = {(n["context"].get("producer") or {}).get("name") for n in nodes
+                if n["context"].get("op") == "aten.add.Tensor" and _adds_one(n["context"])}
+    fuse_outs = {n["context"].get("output") for n in nodes if n["kind"] == "fuse"}
+    special, suppress = {}, set()
+    for node in nodes:
+        if node["kind"] != "rename":
+            continue
+        gguf = node["context"]["gguf"]
+        if ".nextn." not in gguf:
+            continue
+        suppress.add(gguf)
+        if gguf in fuse_outs:
+            continue                      # the fused eh_proj: MTP_SPLIT owns it
+        head = repairs.get(node["context"]["hf"])
+        if not head or not head.startswith("mtp.") or head.startswith("mtp.layers."):
+            continue                      # the decoder-layer tensors ride the main NAME_MAP
+        base = gguf.split(".", 2)[2]      # drop "blk.{n}.": the key mtp.fill looks up
+        op = ("minus_one",) if node["context"]["hf"] in plus_one else None
+        special[base] = (head[len("mtp."):], op)
+    return ({"MTP_SPECIAL": special} if special else None), suppress
 
 
 # the ops _reorder_v_heads runs (reshape to [k, r, hd], swap, reshape back) and the 1D-param
@@ -161,8 +228,9 @@ def _fuse_map(nodes: list) -> tuple:
     """(FUSED fragment or None, the fused HF sources). Group the renames by HF source: a source
     feeding several GGUF outputs is what the converter split, which flow's FUSED stacks back into
     one module (the inverse). The rename-derived NAME_MAP rows stay valid; only the slice nodes are
-    fuse mechanics. A source flow does not fuse (qwen4exp's experts) is still emitted -- a candidate
-    the ground-truth diff settles."""
+    fuse mechanics. A routed expert is the one source flow does not fuse: its halves are separate
+    ``switch_mlp`` projections (NAME_MAP carries them), so it stays a fuse *source* -- its slice and
+    contiguous are still mechanics -- but leaves the FUSED table."""
     by_hf: dict = {}
     for node in nodes:
         if node["kind"] == "rename":
@@ -172,7 +240,8 @@ def _fuse_map(nodes: list) -> tuple:
         outs = list(dict.fromkeys(ggufs))  # unique, in trace order (the stack order)
         if len(outs) > 1:
             sources.add(hf)
-            fused[hf_suffix(hf)] = [suffix(g) for g in outs]
+            if not _is_routed_expert(hf_suffix(hf)):
+                fused[hf_suffix(hf)] = [suffix(g) for g in outs]
     return ({"FUSED": fused} if fused else None), sources
 
 
@@ -198,11 +267,16 @@ def _emit(node: dict, halves: dict, merges: list | None, tensor_names: dict | No
 def _emit_rename(node: dict):
     """rename -> NAME_MAP (a layer tensor's suffix -> its tree suffix) or ROOT_MAP (a root tensor).
     The tree is HF-named, so the inverted converter rename is the tree target (§6.1); the PREFIX and
-    wrapper differences are flow-side and merged from the custom module."""
+    wrapper differences are flow-side and merged from the custom module. A routed expert is the one
+    layer tensor the tree does not spell HF's way: it lands under ``switch_mlp`` (see the note above
+    ``_is_routed_expert``), so its target is completed from the GGUF projection, not the HF name."""
     ctx = node["context"]
     gguf, hf = ctx["gguf"], ctx["hf"]
     if gguf.startswith("blk."):
-        return {"NAME_MAP": {suffix(gguf): hf_suffix(hf)}}
+        target = hf_suffix(hf)
+        if _is_routed_expert(target):
+            target = _expert_target(suffix(gguf)) or target
+        return {"NAME_MAP": {suffix(gguf): target}}
     return {"ROOT_MAP": {gguf: hf}}
 
 
