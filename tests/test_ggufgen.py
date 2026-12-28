@@ -285,6 +285,22 @@ def test_compile_reorder_front_takes_2kd_form():
     assert {"REORDER": {".attn_qkv.weight": (0, "vhd", "2kd")}} in compiled
 
 
+def test_compile_reorder_rejoin_cat_is_mechanics():
+    # the cat that rejoins the reordered regions is reorder mechanics (REORDER carries the rule),
+    # consumed without error -- unless it is a merge cat, which SPLIT handles
+    src = "model.layers.0.linear_attn.in_proj_qkv.weight"
+    nodes = ([{"kind": "buffer", "location": "a.py:1", "context": {
+        "name": src, "bid": 0, "merged": "ATTN_QKV_GATE", "idx": 0}}]
+        + _reorder_ops(src, [16, 2, 32, 256], [1, 0, 2, 3])
+        + [{"kind": "fuse", "location": "qwen.py:705", "context": {
+            "op": "aten.cat.default", "inputs": [], "output": None, "producer": {"name": src}}}])
+    compiled, failed = compiler.compile_ir(nodes, collect_errors=True, merges=_REORDER_MERGES,
+                                           tensor_names=_REORDER_NAMES, config=_REORDER_CFG)
+    assert failed == []
+    # no slices here, so front is 0; the point is the rejoin cat is consumed, not that it errors
+    assert {"REORDER": {".attn_qkv.weight": (0, "vhd", 0)}} in compiled
+
+
 def test_compile_non_merge_fuse_still_errors():
     # a reorder cat (no merge match) has no vocabulary entry yet
     fuse = {"kind": "fuse", "location": "a.py:1", "context": {

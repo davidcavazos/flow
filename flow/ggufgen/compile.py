@@ -66,6 +66,9 @@ def compile_ir(nodes: list, collect_errors: bool = False,
             continue  # the slice that performs a fuse; FUSED carries the rule
         if producer in reorder_producers and _is_reorder_op(node):
             continue  # the converter's v-head reorder; REORDER carries the rule
+        if (kind == "fuse" and producer in reorder_producers
+                and not _match_merge(node["context"].get("output"), merges, tensor_names)):
+            continue  # the rejoin after a v-head reorder (a merge cat is SPLIT's, not this)
         try:
             compiled.append(_emit(node, halves, merges, tensor_names, neg_exp))
         except errors.GenError as e:
