@@ -62,8 +62,9 @@ def compile_ir(nodes: list, collect_errors: bool = False,
         if kind == "rename" and _match_merge(node["context"].get("gguf"), merges, tensor_names):
             continue  # the merged tensor: SPLIT's landing rows supersede its rename
         producer = (node["context"].get("producer") or {}).get("name")
-        if kind == "split" and producer in fuse_sources:
-            continue  # the slice that performs a fuse; FUSED carries the rule
+        if producer in fuse_sources and (kind == "split"
+                                         or node["context"].get("op") == "aten.contiguous.default"):
+            continue  # the slice/contiguous that performs a fuse; FUSED carries the rule
         if producer in reorder_producers and _is_reorder_op(node):
             continue  # the converter's v-head reorder; REORDER carries the rule
         if (kind == "fuse" and producer in reorder_producers

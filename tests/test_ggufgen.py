@@ -220,7 +220,8 @@ def test_compile_fuse_split_emits_split_and_landing_rows():
 
 def test_compile_fuse_emits_fused_and_consumes_slices():
     # one HF source feeding two GGUF outputs: the converter split it, flow's FUSED stacks it back.
-    # the renames still emit NAME_MAP rows; the slices are fuse mechanics, consumed without error.
+    # the renames still emit NAME_MAP rows; the slices and the contiguous halves are fuse mechanics,
+    # consumed without error.
     src = "model.layers.0.self_attn.indexer.index_qk_proj.weight"
     nodes = [
         {"kind": "rename", "location": "a.py:1", "context": {"hf": src, "gguf": "blk.0.indexer.q_proj.weight"}},
@@ -229,6 +230,8 @@ def test_compile_fuse_emits_fused_and_consumes_slices():
             "op": "aten.slice.Tensor", "inputs": [], "slice": [0, 512], "producer": {"name": src}}},
         {"kind": "split", "location": "a.py:4", "context": {
             "op": "aten.slice.Tensor", "inputs": [], "slice": [512, 99], "producer": {"name": src}}},
+        {"kind": "op", "location": "a.py:5", "context": {
+            "op": "aten.contiguous.default", "inputs": [], "producer": {"name": src}}},
     ]
     compiled, failed = compiler.compile_ir(nodes, collect_errors=True)
     assert failed == []
