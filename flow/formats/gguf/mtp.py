@@ -54,6 +54,7 @@ def fill(drafter, spec, arrays, codecs) -> tuple:
 
     weights, per_tensor, perms = ops.weights_of(mapping, arrays, codecs, fused, (), stacked)
     assert not perms, "the MTP block carries no packed-axis reorder"
+    ops.normalize_rows(drafter, weights, per_tensor)
 
     # the fused input projection (llama.cpp: mm(eh_proj, [enorm(e); hnorm(h)])) -- small, so
     # densify and cut along the input into the drafter's Linear(s). Structured rules carry the

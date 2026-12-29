@@ -76,10 +76,9 @@ DERIVED = {
 # mlx-vlm's tree wants every name under the text model's prefix
 PREFIX = "language_model."
 
-# layout ops the loader runs: the conv layout as a view, the gate stored as -exp(A_log), and the
-# router of a 1-output Linear, stored flat
-OPS = {".ssm_conv1d.weight": ("reshape_last",), ".ssm_a": ("log_negate",),
-       ".ffn_gate_inp_shexp.weight": ("reshape_row",)}
+# layout ops the loader runs: the conv layout as a view and the gate stored as -exp(A_log).
+# Flat one-output routers are normalized from the target shape by flow.runtime.ops.
+OPS = {".ssm_conv1d.weight": ("reshape_last",), ".ssm_a": ("log_negate",)}
 
 # The v-side reorder: the converter stores the gated-delta projections with the v-side rows tiled
 # per head group and the tree wants them grouped, the [q | k] prefix rows left where they are. It

@@ -2,7 +2,8 @@
 vendored llama.cpp converter on a synthetic, weightless checkpoint.
 
 The worker runs in a separate interpreter so the vendored gguf-py wins over an installed gguf.
-With OUTPUT_FILE, the complete generated JSON is written from the worker's rules.
+With OUTPUT_FILE, the complete generated JSON is written from the worker's rules. Verification uses
+canonical HF/model round trips, not a diff against handwritten architecture files.
 """
 
 import json
@@ -24,8 +25,6 @@ def add(sub, name):
     p.add_argument("--trace", help="dump the raw trace IR (JSON) for debugging")
     p.add_argument("--collect-errors", action="store_true",
                    help="report every unsupported node, not just the first")
-    p.add_argument("--check", action="store_true",
-                   help="diff the generated rules against the hand-written models/<arch>.py")
     p.add_argument("--emit-custom", action="store_true",
                    help="also write a models/<arch>_custom.py stub for what errored (needs OUTPUT_FILE)")
     p.add_argument("--verbose", action="store_true")
@@ -47,7 +46,7 @@ def run(args) -> int:
     if args.verbose:
         cmd.append("--verbose")
     # the worker runs in its own interpreter: the vendored gguf-py must win over the installed one
-    if args.output and not args.check and not args.emit_custom:
+    if args.output and not args.emit_custom:
         from flow.formats.gguf import models
         with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
             rules_path = tmp.name
@@ -74,15 +73,5 @@ def run(args) -> int:
         custom = Path(models.__file__).parent / f"{arch}_custom.py"
         custom.write_text(emit.custom_stub(arch, data.get("error_summary", {})))
         print(f"wrote {args.output} and {custom}", file=sys.stderr)
-        return rc
-    if args.check:
-        # the diff imports flow (the hand-written module), so it runs here, not in the worker
-        from flow.ggufgen import check
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
-            rules_path = tmp.name
-        cmd += ["--rules", rules_path, "--collect-errors"]
-        rc = subprocess.run(cmd).returncode
-        data = json.loads(Path(rules_path).read_text())
-        print(check.format_report(data["arch"], check.diff(data["arch"], data["rules"])))
         return rc
     return subprocess.run(cmd).returncode

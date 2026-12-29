@@ -220,11 +220,30 @@
     null
    ]
   },
+  "DEFAULTS": {
+   "indexer_kv_heads": 1
+  },
   "DERIVED": {
    "linear_value_head_dim": "(m[f\"{p}.ssm.inner_size\"] // m[f\"{p}.ssm.time_step_rank\"])",
    "ple_layer_ids": "[x + 1 for x in m[f\"{p}.ple.layers\"]]",
    "layer_types": "[\"linear_attention\" if r else \"full_attention\" for r in m[f\"{p}.attention.recurrent_layers\"][:m[f\"{p}.block_count\"] - m.get(f\"{p}.nextn_predict_layers\", 0)]]",
-   "rope_parameters": "{\"rope_type\": \"default\", \"rope_theta\": m[f\"{p}.rope.freq_base\"], \"mrope_section\": [s for s in m[f\"{p}.rope.dimension_sections\"] if s], \"partial_rotary_factor\": m[f\"{p}.rope.dimension_count\"] / m[f\"{p}.attention.key_length\"]}"
+   "rope_parameters": "{\"rope_type\": \"default\", \"rope_theta\": m[f\"{p}.rope.freq_base\"], \"mrope_section\": [s for s in m[f\"{p}.rope.dimension_sections\"] if s], \"partial_rotary_factor\": m[f\"{p}.rope.dimension_count\"] / m[f\"{p}.attention.key_length\"]}",
+   "intermediate_size": {
+    "kind": "metadata",
+    "suffix": "expert_shared_feed_forward_length"
+   },
+   "ple_embed_dim": {
+    "kind": "ple_embed_dim",
+    "optional": true
+   },
+   "ngram_vocab_size_base": {
+    "kind": "prime_base",
+    "optional": true
+   },
+   "indexer_compress_ratio": {
+    "kind": "first_nonzero",
+    "suffix": "attention.compress_ratios"
+   }
   },
   "CONFIG_OVERRIDES": {
    "eos_token_id": "ple.eos_token_id"
@@ -275,5 +294,6 @@
    "aten.cat.default": 1
   }
  },
+ "residuals": [],
  "custom": "qwen4exp_custom.py"
 }

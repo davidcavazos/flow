@@ -51,12 +51,17 @@ def load(spec, options: dict | None = None) -> Model:
         getattr(models.get(spec.arch), "FUSED", {}), skip,
         {ref.name: ref.slices for ref in spec.tensors.values()
          if ref.slices and ref.name not in mtp_names})
+    rename = {}
     if hasattr(model, "sanitize"):
         weights = model.sanitize(weights)
         rename = {p: next(iter(model.sanitize({p: mx.zeros(1)})), p)
                   for p in sorted(set(per_tensor) | set(perms))}
         per_tensor = {rename.get(p, p): c for p, c in per_tensor.items()}
         perms = {rename.get(p, p): v for p, v in perms.items()}
+
+    # A flat one-output weight is normalized against the actual target module, including packed
+    # per-tensor codecs. This replaces architecture-specific reshape_row curation.
+    ops.normalize_rows(model, weights, per_tensor, rename)
 
     # mlx-kquant's installer keys on mlx-lm's classes and will not see mlx-vlm's tree, so the leaf
     # swaps key on the module path -- and they run after it, on the leaves it built

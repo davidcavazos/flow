@@ -24,7 +24,8 @@ from .dtypes import bytes_per_row
 
 __all__ = ["bytes_per_row", "logical_in",
            "deinterleave_index", "packed_axis", "needs_values",
-           "reorder_index", "run_ops", "unstack", "weights_of", "fused_order", "ops_suffix"]
+           "reorder_index", "run_ops", "unstack", "weights_of", "fused_order", "ops_suffix",
+           "normalize_rows"]
 
 
 def logical_in(codec: str, wire_last: int) -> int:
@@ -88,6 +89,39 @@ def run_ops(value, ops, quantized=False):
         else:
             raise ValueError(f"op {kind!r} is not wired")
     return value
+
+
+def normalize_rows(model, weights: dict, per_tensor: dict, rename: dict | None = None) -> dict:
+    """Restore flat one-output Linear rows using the target module's shape.
+
+    Some converters write a ``[N]`` weight where the tree expects ``[1, N]``. This is a layout
+    normalization, not a trace-derived op: reshape only when the target shape proves that contract.
+    For a per-tensor codec, the flat value is packed bytes, so ``logical_in`` recovers the logical
+    input width before comparing it with the target. Other shapes are left alone; a mismatch on a
+    one-output target is an error rather than a silent bad load.
+    """
+    from mlx.utils import tree_flatten
+    targets = {path: tuple(value.shape) for path, value in tree_flatten(model.parameters())}
+    rename = rename or {}
+    for path, value in list(weights.items()):
+        if value.ndim != 1:
+            continue
+        canonical = rename.get(path, path)
+        target = targets.get(canonical, targets.get(path))
+        if target is None or len(target) != 2 or target[0] != 1:
+            continue
+        codec = per_tensor.get(path, per_tensor.get(canonical))
+        if codec is None:
+            codec = per_tensor.get(path + ".weight", per_tensor.get(canonical + ".weight"))
+        try:
+            width = logical_in(codec, value.shape[0]) if codec else value.shape[0]
+        except (KeyError, ValueError) as e:
+            raise ValueError(f"{path}: cannot normalize quantized flat row with {codec!r}") from e
+        if width != target[1]:
+            raise ValueError(
+                f"{path}: flat wire width {width} does not match target shape {target}")
+        weights[path] = value.reshape(1, value.shape[0])
+    return weights
 
 
 def unstack(mapping, arrays, codecs, stacked) -> tuple:

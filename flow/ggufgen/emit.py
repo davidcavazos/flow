@@ -1,6 +1,6 @@
 """The ``<arch>_custom.py`` stub (§9): the flow-side facts the generator cannot derive, listed as
-comments with the generator's error breakdown as the guide. An all-comment module is safe to load
--- every consumer getattr's with a default -- so the stub never silently overrides a rule.
+comments with the generator's error breakdown as the guide. An all-comment module never silently
+overrides a rule; declared inspection residuals still require an explicit custom fallback.
 """
 
 
@@ -11,7 +11,8 @@ def custom_stub(arch: str, summary: dict) -> str:
              "",
              "The JSON (<arch>.json) carries the derived rules (NAME_MAP, ROOT_MAP, OPS, KEYS,",
              "SPLIT). This module carries what the generator cannot: fill in the symbols below",
-             "as needed. An absent symbol falls back at the use site, so an unfilled stub is safe.",
+             "as needed. An absent symbol normally falls back at the use site; a declared inspection "
+             "residual is an error until its named custom rule is supplied.",
              ""]
     categories = summary.get("categories") or {}
     if categories:
@@ -23,7 +24,7 @@ def custom_stub(arch: str, summary: dict) -> str:
             lines.append("  op kinds: " + ", ".join(f"{k}={v}" for k, v in sorted(ops.items())))
     lines.append('"""')
     lines += ["",
-              "# Flow-side symbols this arch may need (uncomment and fill):",
+              "# Flow-side symbols this arch may need (uncomment and fill; residuals require one):",
               "# MODEL_TYPE = ...",
               "# PREFIX = ...",
               "# DEFAULTS = {...}",

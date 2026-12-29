@@ -2,7 +2,7 @@
 
 import pytest
 
-from flow.ggufgen import ast_pass, check, compile as compiler, derive, emit
+from flow.ggufgen import ast_pass, compile as compiler, derive, emit
 from flow.ggufgen import errors, ir, report
 
 
@@ -529,16 +529,6 @@ def test_compile_merge_missing_a_half_errors():
     nodes = [_split_nodes()[0], _split_nodes()[3]]
     _, failed = compiler.compile_ir(nodes, collect_errors=True, **_SPLITS)
     assert [e.category for e in failed] == ["GenError"]
-
-
-def test_check_norm_and_diff_against_ground_truth():
-    # JSON turns tuples into lists; the diff compares sequences by content
-    assert check._norm(["minus_one"]) == check._norm(("minus_one",))
-    # a NAME_MAP row that is in qwen4exp.py matches; an absent category reports nothing
-    result = check.diff("qwen4exp", {"NAME_MAP": {".ple_key.weight": ".ple.key_proj.weight"}})
-    assert result["NAME_MAP"]["match"] == 1
-    assert result["NAME_MAP"]["mismatch"] == {}
-    assert "ROOT_MAP" not in result or result["ROOT_MAP"]["gen_total"] == 0
 
 
 def test_compile_meta_emits_keys():

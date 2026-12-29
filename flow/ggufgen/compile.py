@@ -41,9 +41,8 @@ def hf_suffix(name: str) -> str:
 # and the store's expert regexes (PEREXPERT_RE/STACKED_RE) key on that spelling -- an ``experts.*``
 # target groups as ``fused`` (no projection) and is flagged unstreamable. The converter's expert
 # split (conversion/qwen.py) already produces the separate projections; the tree's name is a
-# flow-side fact the trace cannot state, so the rule completes it here. Verified: the hand-written
-# qwen35/qwen4exp tables map ``ffn_*_exps`` to ``switch_mlp.*_proj.weight``, and ``flow inspect`` on
-# the swift canary is "supported yes" only with that spelling.
+# flow-side fact the trace cannot state, so the rule completes it here. The canonical tree and
+# HF/model round trips validate the ``ffn_*_exps`` -> ``switch_mlp.*_proj.weight`` landing.
 _EXPERT_PROJECTIONS = ("gate", "up", "down")
 
 
@@ -122,7 +121,7 @@ def _mtp_special_map(nodes: list) -> tuple:
 
     The MTP head's fusion tensors are the one place the tree is neither HF-named nor spelled by the
     main table: the drafter is filled by ``mtp.fill`` from ``MTP_SPECIAL`` (drafter paths), and the
-    hand-written file keeps them out of NAME_MAP. The values are the canonical HF head names -- the
+    MTP loader keeps them out of NAME_MAP. The values are the canonical HF head names -- the
     hand-rolled head's ``state_dict`` keys minus ``mtp.`` -- and the trace carries the whole chain:
     the filter event (head -> the converter's intermediate name, a ``repair`` node) and the rename
     event (intermediate -> GGUF). Inverting both recovers the head name per nextn tensor; the op

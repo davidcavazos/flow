@@ -168,6 +168,46 @@ def derive(events: list, config: dict | None = None) -> dict:
     return out
 
 
+def tree_derived(events: list, config: dict, tree_paths: dict) -> dict:
+    """Derive composed config rules only when the target tree supports them.
+
+    The all-MoE tree has no dense FFN landings, so its shared-expert width is the only FFN width
+    the file states. PLE rules are emitted only for a tree that actually contains PLE modules and
+    for the metadata writes needed by each composition. The structured rules validate their inputs
+    at flow load time; in particular, a prime sequence is accepted only for one PLE layer.
+    """
+    if not tree_paths:
+        return {}
+    section = config.get("text_config", config)
+    writer_keys = ast_pass.index_writer_keys()
+    suffixes = {writer_keys.get(e.get("method")) for e in events
+                if e.get("kind") == "writer"}
+    paths = list(tree_paths)
+    out = {}
+
+    shared = any(path.endswith(".mlp.shared_expert.gate_proj.weight") for path in paths)
+    dense = any(path.endswith(".mlp.gate_proj.weight") for path in paths)
+    if shared and not dense and "expert_shared_feed_forward_length" in suffixes:
+        out["intermediate_size"] = {
+            "kind": "metadata", "suffix": "expert_shared_feed_forward_length"}
+
+    ple = any(".ple.ple_embedding." in path for path in paths)
+    ple_writes = {"ple.layers", "ple.ngram_size", "ple.heads_per_ngram",
+                  "ple.head_vocab_sizes", "ple.head_offsets",
+                  "embedding_length_per_layer_input"}
+    if ple and ple_writes <= suffixes:
+        out["ple_embed_dim"] = {"kind": "ple_embed_dim", "optional": True}
+        # Multiple PLE layers need a layer-aware prime sequence; do not pretend that the
+        # single-layer canonicalization is valid for them.
+        if len(section.get("ple_layer_ids") or []) == 1:
+            out["ngram_vocab_size_base"] = {"kind": "prime_base", "optional": True}
+
+    if "attention.compress_ratios" in suffixes:
+        out["indexer_compress_ratio"] = {
+            "kind": "first_nonzero", "suffix": "attention.compress_ratios"}
+    return out
+
+
 def mtp_split(events: list, drafter_paths: dict) -> dict:
     """Derive fused MTP input projections from pop order, cat geometry, and drafter shapes."""
     if not drafter_paths:

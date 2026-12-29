@@ -36,6 +36,7 @@ def build(arch: str, metadata: dict, spec) -> tuple[dict, str, list]:
     names = tuple(spec.tensors)
     module = models.get(arch)
     config = {}
+    gaps = []
     for suffix, hf in GENERIC.items():
         if f"{arch}.{suffix}" in metadata:
             config[hf] = metadata[f"{arch}.{suffix}"]
@@ -48,7 +49,13 @@ def build(arch: str, metadata: dict, spec) -> tuple[dict, str, list]:
             if f"{arch}.{suffix}" in metadata:
                 config[hf] = metadata[f"{arch}.{suffix}"]
         for hf, derive in getattr(module, "DERIVED", {}).items():
-            config[hf] = derive(metadata, arch)
+            try:
+                value = derive(metadata, arch)
+            except models.DerivedRuleError as e:
+                gaps.append(f"config: {hf}: {e}")
+                continue
+            if value is not None:
+                config[hf] = value
         for hf, value in getattr(module, "DEFAULTS", {}).items():
             config.setdefault(hf, value)
     # a float32 metadata value round-trips as 9.999999974752427e-07 for 1e-06, and an epsilon
@@ -69,4 +76,4 @@ def build(arch: str, metadata: dict, spec) -> tuple[dict, str, list]:
         config = module.fix_config(config, metadata, spec)
     if isinstance(config.get("rope_parameters"), dict):
         config["rope_parameters"].setdefault("rope_type", "default")
-    return config, f"flow's builder ({arch})", []
+    return config, f"flow's builder ({arch})", gaps
