@@ -300,6 +300,34 @@ def install_merge_tracking(model, rec: Recorder) -> None:
     model._merge_shared_input = _merge_shared_input
 
 
+def install_backed_tracking(model, rec: Recorder) -> None:
+    """Record hash constants read for metadata rather than yielded as weights."""
+    original = getattr(model, "_read_hash_constants", None)
+    if original is None:
+        return
+
+    def read(suffix):
+        for name in model.model_tensors:
+            if name.endswith(suffix):
+                rec.add("backed", name=name, suffix=suffix, location=_loc())
+        return original(suffix)
+
+    model._read_hash_constants = read
+
+
+def install_mtp_tracking(model, rec: Recorder) -> None:
+    """Record the order in which the two MTP input projections are popped for a cat."""
+    if not hasattr(model, "_mtp_fc"):
+        return
+
+    class TrackedFC(dict):
+        def pop(self, key, *args):
+            rec.add("mtp_fc_pop", key=key, producer=rec.current, location=_loc())
+            return super().pop(key, *args)
+
+    model._mtp_fc = TrackedFC(model._mtp_fc)
+
+
 def run(dir_model: Path, outtype: str, arch_override: str | None, rec: Recorder) -> dict:
     """The instrumented converter run. Returns ``{"arch", "merges", "tensor_names"}``: the GGUF
     arch string, the class's ``_SHARED_INPUT_MERGES`` (enum names, for the compiler's SPLIT
@@ -329,6 +357,8 @@ def run(dir_model: Path, outtype: str, arch_override: str | None, rec: Recorder)
         model.hparams = TrackedDict(model.hparams, rec)
         tag_producers(model, rec)
         install_merge_tracking(model, rec)
+        install_backed_tracking(model, rec)
+        install_mtp_tracking(model, rec)
         with DispatchTrace(rec):
             model.write()
     merges = [(m.name, [p.name for p in parts], bool(linear_only))

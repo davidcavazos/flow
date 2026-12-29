@@ -99,6 +99,75 @@ def test_derive_leaves_ambiguous_and_opaque_writes_alone():
     assert derive.derive(events) == {}
 
 
+def test_derive_shard_table_from_tree_shapes():
+    events = [
+        {"kind": "writer", "method": "add_ple_layers", "args": [[1]]},
+        {"kind": "tensor", "name": "per_layer_token_embd.weight", "shape": [5, 4]},
+    ]
+    paths = {
+        "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight": [2, 4],
+        "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.1.weight": [3, 4],
+    }
+    got = derive.shard_tables(events, paths, {"text_config": {"split_ngram_parts": 2}},
+                              "language_model.")
+    assert got == {"per_layer_token_embd.weight": {
+        "target": "model.layers.{layer}.ple.ple_embedding.ngram_embedding.shards.{shard}.weight",
+        "layer": "ple.layers", "layer_index": 0, "parts": "split_ngram_parts", "axis": 0}}
+
+
+def test_checkpoint_close_requires_a_rendered_terminal_marker():
+    class Tokenizer:
+        eos_token = "<end>"
+        def apply_chat_template(self, *_args, **_kwargs):
+            return "prefix<end>\n"
+    assert derive.checkpoint_close(Tokenizer()) == "<end>"
+    Tokenizer.apply_chat_template = lambda *_args, **_kwargs: "prefix"
+    assert derive.checkpoint_close(Tokenizer()) is None
+
+
+def test_derive_mtp_split_from_pop_order_and_drafter_shapes():
+    events = [
+        {"kind": "filter", "name": "mtp.fc_embedding.weight",
+         "mapped": "model.layers.40.nextn_fc_embedding.weight", "kept": True},
+        {"kind": "filter", "name": "mtp.fc_hidden.weight",
+         "mapped": "model.layers.40.nextn_fc_hidden.weight", "kept": True},
+        {"kind": "mtp_fc_pop", "key": "nextn_fc_embedding",
+         "producer": {"bid": 40, "name": "model.layers.40.nextn_fc_hidden.weight"}},
+        {"kind": "mtp_fc_pop", "key": "nextn_fc_hidden",
+         "producer": {"bid": 40, "name": "model.layers.40.nextn_fc_hidden.weight"}},
+        {"kind": "op", "op": "aten.cat.default",
+         "inputs": [{"shape": [256, 128]}, {"shape": [256, 256]}, 1],
+         "out": {"shape": [256, 384]},
+         "producer": {"bid": 40, "name": "model.layers.40.nextn_fc_hidden.weight"}},
+        {"kind": "tensor", "name": "blk.40.nextn.eh_proj.weight", "shape": [256, 384],
+         "producer": {"bid": 40, "name": "model.layers.40.nextn_fc_hidden.weight"}},
+    ]
+    paths = {"fc_embedding.weight": [256, 128], "fc_hidden.weight": [256, 256]}
+    assert derive.mtp_split(events, paths) == {
+        "nextn.eh_proj.weight": {
+            "targets": ["fc_embedding.weight", "fc_hidden.weight"], "axis": 1}}
+    assert derive.mtp_split(events, {}) == {}
+
+
+def test_derive_backed_paths_from_hash_reads_and_tree():
+    events = [
+        {"kind": "filter", "name": "model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
+         "mapped": "model.layers.1.ple.ple_embedding.layer_multipliers", "kept": True},
+        {"kind": "backed", "name": "model.layers.1.ple.ple_embedding.layer_multipliers"},
+    ]
+    paths = {"language_model.model.layers.1.ple.ple_embedding.layer_multipliers": [3]}
+    assert derive.backed(events, paths, "language_model.") == [
+        "language_model.model.layers.1.ple.ple_embedding.layer_multipliers"]
+    assert derive.backed(events, {}, "language_model.") == []
+
+
+def test_derive_ple_eos_config_override():
+    events = [{"kind": "writer", "method": "add_ple_eos_token_id",
+               "location": "conversion/qwen4exp.py:149"}]
+    assert derive.config_overrides(events) == {"eos_token_id": "ple.eos_token_id"}
+    assert derive.config_overrides([]) == {}
+
+
 def test_derive_prefix_reads_the_stripped_wrapper_segment():
     # the converter's filter_tensors strips the wrapper (model.language_model.X -> model.X); the
     # removed segment is flow's PREFIX. A repair that is not a single-segment removal (the MTP

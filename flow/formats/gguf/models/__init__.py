@@ -14,7 +14,7 @@ optional:
 ``OPS`` / ``REORDER`` / ``SWAP`` / ``FUSED``
     What the loader does to a tensor's bytes on the way in: a layout op, the converter's row
     permutation, the rope interleaving to undo, and the file tensors stacked into one module.
-``SPLIT`` / ``SPLIT_ROWS`` / ``split_rows`` / ``split_axis`` / ``shard_table``
+``SPLIT`` / ``SPLIT_ROWS`` / ``SHARD_TABLE`` / ``split_rows`` / ``split_axis`` / ``shard_table``
     The reverse of ``FUSED``: a stacked tensor cut into its landings, their config expressions for
     row counts, and a flat table cut into the row shards the tree keeps it in.
 ``MODEL_TYPE``
@@ -67,6 +67,24 @@ def _split_rows_lambda(expressions: dict):
     return split_rows
 
 
+def _shard_table_lambda(rules: dict, arch: str):
+    """Generated shard rules -> the existing ``shard_table`` callable interface."""
+    def shard_table(name, shape, metadata, config):
+        rule = rules.get(name)
+        if rule is None or shape is None:
+            return None
+        layers = metadata.get(f"{arch}.{rule['layer']}") or []
+        if not layers:
+            return None
+        layer = int(layers[rule.get("layer_index", 0)])
+        parts = int(config[rule["parts"]])
+        axis = rule.get("axis", 0)
+        base, remainder = divmod(int(shape[axis]), parts)
+        return [(rule["target"].format(layer=layer, shard=j),
+                 base + (1 if j < remainder else 0)) for j in range(parts)]
+    return shard_table
+
+
 def get(arch: str):
     """The module (or namespace) for an architecture, or None when the directory has nothing for
     it. Loaded on first use, one architecture at a time: a file that fails to import breaks its own
@@ -93,6 +111,9 @@ def _load(arch: str, directory: Path | None = None):
         split_rows = rules.get("SPLIT_ROWS")
         if isinstance(split_rows, dict):
             setattr(namespace, "split_rows", _split_rows_lambda(split_rows))
+        shard_table = rules.get("SHARD_TABLE")
+        if isinstance(shard_table, dict):
+            setattr(namespace, "shard_table", _shard_table_lambda(shard_table, arch))
         if data.get("custom"):
             custom = importlib.import_module(f"{__name__}.{data['custom'][:-3]}")
             for name in dir(custom):

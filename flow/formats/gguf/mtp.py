@@ -9,6 +9,7 @@ embedding+hidden projection) is small enough to dequantize and cut in two.
 
 import mlx.core as mx
 import mlx_kquant as kq
+from mlx.utils import tree_flatten
 from mlx_kquant.nn import install_kquant_modules
 
 from flow.runtime import leaves, mtp, ops
@@ -55,19 +56,34 @@ def fill(drafter, spec, arrays, codecs) -> tuple:
     assert not perms, "the MTP block carries no packed-axis reorder"
 
     # the fused input projection (llama.cpp: mm(eh_proj, [enorm(e); hnorm(h)])) -- small, so
-    # densify and cut along the input into the drafter's Linear(s): two for the
-    # hyper-connection head (fc_embedding | fc_hidden), one for the single-fc architecture.
-    # Only a quantized file carries a codec; an unquantized one (bf16/f32) is already dense
-    for name, targets in ((prefix + k, v) for k, v in mtp_split.items()):
+    # densify and cut along the input into the drafter's Linear(s). Structured rules carry the
+    # axis and use target shapes; legacy tuples retain the original equal split.
+    params = dict(tree_flatten(drafter.parameters()))
+    for name, rule in ((prefix + k, v) for k, v in mtp_split.items()):
         wire = arrays.get(name)
         if wire is None:
             continue
         if codecs.get(name) is not None:
             wire = kq.dequantize(wire, arrays.get(name[: -len(".weight")] + ".scales"),
                                  codecs[name], dtype=mx.bfloat16)
-        width = wire.shape[1] // len(targets)
-        for i, target in enumerate(targets):
-            weights[target] = wire[:, i * width:(i + 1) * width]
+        structured = isinstance(rule, dict)
+        targets = rule["targets"] if structured else rule
+        axis = rule.get("axis", 1) if structured else 1
+        if structured:
+            try:
+                widths = [params[target].shape[axis] for target in targets]
+            except KeyError as e:
+                raise ValueError(f"MTP target {e.args[0]!r} is missing from the drafter") from e
+            if sum(widths) != wire.shape[axis]:
+                raise ValueError(f"MTP split widths do not cover {name}")
+        else:
+            widths = [wire.shape[axis] // len(targets)] * len(targets)
+        offset = 0
+        for target, width in zip(targets, widths):
+            index = [slice(None)] * wire.ndim
+            index[axis] = slice(offset, offset + width)
+            weights[target] = wire[tuple(index)]
+            offset += width
 
     install_kquant_modules(drafter, per_tensor)          # the 2-D Linears
     n_sw = leaves.install_switches(drafter, per_tensor)  # the 3-D expert stacks

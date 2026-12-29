@@ -1,5 +1,8 @@
 import copy
+import json
+from types import SimpleNamespace
 
+from flow.formats.gguf import config as gguf_config
 from flow.formats.gguf import models as models_pkg
 from flow.ggufgen import rows
 
@@ -83,6 +86,28 @@ def _fake_row_derivation():
 
 def test_shape_probes_derive_split_rows():
     _fake_row_derivation()
+
+
+def test_config_overrides_are_applied_by_the_builder(monkeypatch):
+    module = SimpleNamespace(CONFIG_OVERRIDES={"eos_token_id": "ple.eos_token_id"})
+    monkeypatch.setattr(models_pkg, "get", lambda _arch: module)
+    metadata = {"fakearch.ple.eos_token_id": 42, "tokenizer.ggml.tokens": [1, 2],
+                "tokenizer.ggml.eos_token_id": 1}
+    config = gguf_config.build("fakearch", metadata, SimpleNamespace(tensors={}))[0]
+    assert config["eos_token_id"] == 42
+
+
+def test_json_shard_table_uses_the_existing_interface(tmp_path):
+    rule = {"target": "model.layers.{layer}.ple.ple_embedding.ngram_embedding.shards.{shard}.weight",
+            "layer": "ple.layers", "layer_index": 0, "parts": "split_ngram_parts", "axis": 0}
+    (tmp_path / "fakearch.json").write_text(json.dumps(
+        {"arch": "fakearch", "rules": {"SHARD_TABLE": {"per_layer_token_embd.weight": rule}}}))
+    ns = models_pkg._load("fakearch", tmp_path)
+    cuts = ns.shard_table("per_layer_token_embd.weight", (5, 4),
+                          {"fakearch.ple.layers": [1]}, {"split_ngram_parts": 2})
+    assert cuts == [
+        ("model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight", 3),
+        ("model.layers.1.ple.ple_embedding.ngram_embedding.shards.1.weight", 2)]
 
 
 def test_json_split_rows_use_the_existing_interface(tmp_path):

@@ -1,9 +1,8 @@
 """qwen4exp custom rules -- the flow-side facts the generator cannot derive.
 
-The JSON (qwen4exp.json, from `flow generate-gguf-arch`) carries the derived rules: NAME_MAP,
-ROOT_MAP, OPS, KEYS, SPLIT, SPLIT_ROWS, FUSED, REORDER. This module carries what the trace cannot
-state: the remaining config arithmetic (DERIVED), the defaults mlx-vlm's dataclass requires, the
-PLE shard table, the MTP drafter's mapping, and the checkpoint marker.
+The JSON (qwen4exp.json, from `flow generate-gguf-arch`) carries the derived rules, including
+BACKED, CONFIG_OVERRIDES, CHECKPOINT_CLOSE, MTP_SPLIT, and SHARD_TABLE. This module carries the
+remaining config arithmetic (DERIVED) and defaults.
 
 The NAME_MAP targets are the tree's own spellings, not HF's. mlx-vlm's ``sanitize`` does NOT do the
 expert hop for these keys: it renames ``model.language_model.layers.N.mlp.experts.*`` (the HF
@@ -12,19 +11,9 @@ checkpoint's spelling), but flow's names carry the ``language_model.`` wrapper p
 emits the routed experts straight onto the tree's ``switch_mlp.{gate,up,down}_proj.weight`` (the
 spelling the store's expert regexes and the tree's leaves both key on), and this module does not
 re-state them. The MTP block is the one place sanitize's domain differs: flow hands the nextn
-tensors to the drafter's own tree (flow.runtime.mtp); MTP_SPECIAL is derived into the JSON, and
-MTP_SPLIT below carries the one fused projection the trace cannot name.
+tensors to the drafter's own tree (flow.runtime.mtp); MTP_SPECIAL and MTP_SPLIT are derived into
+the JSON.
 """
-
-from . import qwen35moe
-
-ARCH = "qwen4exp"
-
-# module paths the file does not feed: the PLE embedding's per-head bookkeeping is config-backed
-# (the metadata states ple.layer_multipliers / head_offsets / head_vocab_sizes), not a weight
-BACKED = ("ple.ple_embedding.layer_multipliers",
-          "ple.ple_embedding.ngram_heads_offsets",
-          "ple.ple_embedding.ngram_heads_vocab_sizes")
 
 # keys the GGUF cannot state, at HF's own defaults (mlx-vlm's dataclass requires them)
 DEFAULTS = {"output_gate_type": "sigmoid", "split_ngram_parts": 128, "indexer_kv_heads": 1,
@@ -37,10 +26,6 @@ DEFAULTS = {"output_gate_type": "sigmoid", "split_ngram_parts": 128, "indexer_kv
 # generated OPS by models.get (a custom row extends the table, it does not replace it).
 OPS = {".ffn_gate_inp_shexp.weight": ("reshape_row",)}
 
-# the final hyper-connection mixer is the last op before the head -- there is no model.norm
-CHECKPOINT_CLOSE = qwen35moe.CHECKPOINT_CLOSE
-
-
 # Remaining keys need flow-specific composition; converter-derivable keys are in the JSON.
 DERIVED = {
     # the only size an all-MoE checkpoint has for the dense FFN
@@ -51,33 +36,3 @@ DERIVED = {
     "indexer_compress_ratio": lambda m, p: next((c for c in m[f"{p}.attention.compress_ratios"]
                                                  if c), 4),
 }
-
-
-def fix_config(config: dict, metadata: dict, spec) -> dict:
-    # the model's eos, not the tokenizer's: the n-gram layer hashes it (it is the context fill value)
-    ple_eos = metadata.get(f"{ARCH}.ple.eos_token_id")
-    if ple_eos:
-        config["eos_token_id"] = ple_eos
-    return config
-
-
-# MTP: llama.cpp stores the nextn block as the layer after the decoder stack. MTP_SPECIAL (the
-# drafter-path exceptions) is DERIVED into the JSON by the generator -- it inverts the trace's
-# filter+rename chain to recover the canonical HF head name per nextn tensor. What stays here is
-# MTP_SPLIT: eh_proj is [fc_embedding | fc_hidden] fused along the input (a cat whose operands the
-# trace records without names), and the drafter's two Linears want it split -- not derivable.
-MTP_SPLIT = {"nextn.eh_proj.weight": ("fc_embedding.weight", "fc_hidden.weight")}
-
-
-def shard_table(name, shape, metadata, config):
-    """The PLE n-gram table: the file writes it as one flat tensor, the tree splits it into
-    ``split_ngram_parts`` row shards. ``None`` when this tensor is not the PLE table."""
-    if name != "per_layer_token_embd.weight" or shape is None:
-        return None
-    layers = metadata.get(f"{ARCH}.ple.layers") or []
-    if not layers:
-        return None
-    layer, parts = int(layers[0]), config["split_ngram_parts"]
-    base, rem = divmod(int(shape[0]), parts)
-    return [(f"model.layers.{layer}.ple.ple_embedding.ngram_embedding.shards.{j}.weight",
-             base + (1 if j < rem else 0)) for j in range(parts)]

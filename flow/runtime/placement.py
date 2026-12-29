@@ -98,7 +98,8 @@ def _ignored(path, spec, module) -> bool:
     m = re.search(r"layers\.(\d+)\.", path)
     if m and int(m.group(1)) >= layers:
         return True                                    # an MTP layer's own modules
-    return any(path.endswith(suffix) for suffix in getattr(module, "BACKED", ()))
+    return any(_norm(path).endswith(_norm(suffix))
+               for suffix in getattr(module, "BACKED", ()))
 
 
 def _facts(spec, module) -> set:

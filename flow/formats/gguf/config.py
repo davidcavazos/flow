@@ -61,6 +61,10 @@ def build(arch: str, metadata: dict, spec) -> tuple[dict, str, list]:
     config["tie_word_embeddings"] = "output.weight" not in names
     for hf, suffix in SPECIAL_IDS:
         config[hf] = metadata.get(f"tokenizer.ggml.{suffix}")
+    for hf, suffix in getattr(module, "CONFIG_OVERRIDES", {}).items():
+        value = metadata.get(f"{arch}.{suffix}")
+        if value:
+            config[hf] = value
     if module and hasattr(module, "fix_config"):
         config = module.fix_config(config, metadata, spec)
     if isinstance(config.get("rope_parameters"), dict):

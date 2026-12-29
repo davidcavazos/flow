@@ -12,6 +12,8 @@ metadata suffix; ``KEYS`` (the direct-var writes) give the hparam -> metadata ma
 reads the other operand from.
 """
 
+import re
+
 try:  # package context (tests); the worker imports these as top-level modules
     from . import ast_pass
 except ImportError:
@@ -164,6 +166,159 @@ def derive(events: list, config: dict | None = None) -> dict:
                 'm[f"{p}.attention.key_length"]}'
             )
     return out
+
+
+def mtp_split(events: list, drafter_paths: dict) -> dict:
+    """Derive fused MTP input projections from pop order, cat geometry, and drafter shapes."""
+    if not drafter_paths:
+        return {}
+    filters = [e for e in events if e["kind"] == "filter" and e.get("kept")]
+    groups = {}
+    for event in events:
+        if event["kind"] == "mtp_fc_pop":
+            bid = (event.get("producer") or {}).get("bid")
+            groups.setdefault(bid, []).append(event)
+    out = {}
+    for bid, pops in groups.items():
+        if bid is None or len(pops) != 2:
+            continue
+        targets = []
+        for pop in pops:
+            key = pop["key"]
+            matches = [e for e in filters
+                       if (e.get("mapped") or "").startswith(f"model.layers.{bid}.")
+                       and e["mapped"].endswith(f".{key}.weight")
+                       and e["name"].startswith("mtp.")]
+            if len(matches) != 1:
+                break
+            targets.append(matches[0]["name"][len("mtp."):])
+        else:
+            tensors = [e for e in events if e["kind"] == "tensor"
+                       and (e.get("producer") or {}).get("bid") == bid
+                       and ".nextn.eh_proj." in e["name"]]
+            for tensor in tensors:
+                base = tensor["name"].split(".", 2)[2] if tensor["name"].startswith("blk.") \
+                    else tensor["name"]
+                producer = (tensor.get("producer") or {}).get("name")
+                cats = [e for e in events if e["kind"] == "op"
+                        and e["op"] == "aten.cat.default"
+                        and (e.get("producer") or {}).get("name") == producer
+                        and (e.get("out") or {}).get("shape") == tensor.get("shape")]
+                for cat in cats:
+                    axes = [x for x in cat["inputs"] if type(x) is int]
+                    shapes = [x["shape"] for x in cat["inputs"] if isinstance(x, dict)]
+                    if len(axes) != 1 or len(shapes) != 2:
+                        continue
+                    axis = axes[0]
+                    if axis not in (0, 1) or any(
+                            drafter_paths.get(target) != shape
+                            for target, shape in zip(targets, shapes)):
+                        continue
+                    if sum(shape[axis] for shape in shapes) != tensor["shape"][axis]:
+                        continue
+                    out[base] = {"targets": targets, "axis": axis}
+                    break
+                if base in out:
+                    break
+    return out
+
+
+def backed(events: list, tree_paths: dict, prefix: str) -> list:
+    """Tree paths for tensors read as config-backed constants, validated against the skeleton."""
+    originals = {}
+    for event in events:
+        if event["kind"] == "filter" and event.get("kept") and event.get("mapped") != event["name"]:
+            originals.setdefault(event["mapped"], event["name"])
+    out = set()
+    for event in events:
+        if event["kind"] != "backed":
+            continue
+        name = event["name"]
+        original = originals.get(name, name)
+        candidates = []
+        if name.startswith("model."):
+            candidates.append(prefix + name)
+        if original.startswith("model.language_model."):
+            candidates.append(prefix + "model." + original[len("model.language_model."):])
+        candidates.append(name)
+        out.update(path for path in candidates if path in tree_paths)
+    return sorted(out)
+
+
+def shard_tables(events: list, tree_paths: dict, config: dict, prefix: str) -> dict:
+    """Derive flat-table-to-shard rules from tree shard paths and shapes."""
+    section = config.get("text_config", config)
+    parts = section.get("split_ngram_parts")
+    if not isinstance(parts, int) or isinstance(parts, bool) or parts <= 0:
+        return {}
+    layer_write = next((e for e in events if e["kind"] == "writer"
+                        and e["method"] == "add_ple_layers"), None)
+    if layer_write is None or not layer_write.get("args"):
+        return {}
+    layer_values = layer_write["args"][0]
+    if not isinstance(layer_values, list):
+        return {}
+    groups = {}
+    for path, shape in tree_paths.items():
+        normalized = path[len(prefix):] if prefix and path.startswith(prefix) else path
+        match = re.match(r"model\.layers\.(\d+)\.(.*)\.shards\.(\d+)\.weight$", normalized)
+        if not match:
+            continue
+        layer, tail, index = match.groups()
+        groups.setdefault((int(layer), tail), []).append((int(index), shape))
+    tensors = [e for e in events if e["kind"] == "tensor" and not e["name"].startswith("blk.")]
+    out = {}
+    for (layer, tail), shards in groups.items():
+        shards.sort()
+        if [index for index, _ in shards] != list(range(len(shards))) or len(shards) != parts:
+            continue
+        if int(layer) not in layer_values:
+            continue
+        shapes = [shape for _, shape in shards]
+        matches = []
+        for tensor in tensors:
+            shape = tensor.get("shape")
+            if not shape:
+                continue
+            axes = []
+            for axis in (0, 1):
+                if len(shape) != len(shapes[0]):
+                    continue
+                if all(len(s) == len(shape) and
+                       all(s[d] == shape[d] for d in range(len(shape)) if d != axis)
+                       for s in shapes) and sum(s[axis] for s in shapes) == shape[axis]:
+                    axes.append(axis)
+            if len(axes) == 1:
+                matches.append((tensor, axes[0]))
+        if len(matches) != 1:
+            continue
+        tensor, axis = matches[0]
+        out[tensor["name"]] = {
+            "target": f"model.layers.{{layer}}.{tail}.shards.{{shard}}.weight",
+            "layer": "ple.layers", "layer_index": layer_values.index(layer),
+            "parts": "split_ngram_parts", "axis": axis,
+        }
+    return out
+
+
+def checkpoint_close(tokenizer) -> str | None:
+    """Return EOS when a rendered turn ends with it; otherwise leave the marker curated."""
+    eos = getattr(tokenizer, "eos_token", None)
+    if not eos:
+        return None
+    try:
+        text = tokenizer.apply_chat_template(
+            [{"role": "user", "content": "x"}], tokenize=False, add_generation_prompt=False)
+    except Exception:
+        return None
+    return eos if isinstance(text, str) and text.rstrip().endswith(eos) else None
+
+
+def config_overrides(events: list) -> dict:
+    """Declarative config corrections visible in the converter's metadata writes."""
+    if any(e["kind"] == "writer" and e["method"] == "add_ple_eos_token_id" for e in events):
+        return {"eos_token_id": "ple.eos_token_id"}
+    return {}
 
 
 def derive_prefix(nodes: list) -> str | None:
