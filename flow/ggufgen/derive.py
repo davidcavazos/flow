@@ -49,11 +49,38 @@ def _known(x, meta_of: dict) -> bool:
     return x[0] == "const" or (x[0] == "var" and x[1] in meta_of)
 
 
+def _invert_elt(elt):
+    """Invert a list-comp element that shifts the loop var by a constant: ``x+k`` <-> ``x-k``."""
+    if elt[0] == "bin" and elt[2] == ("loopvar",) and elt[3][0] == "const":
+        inv = {"Add": "Sub", "Sub": "Add"}.get(elt[1])
+        if inv:
+            return ("bin", inv, ("loopvar",), elt[3])
+    return None
+
+
+def _ser_loop(elt) -> str | None:
+    """Serialize an inverted list-comp element with the loop var as ``x``."""
+    return f"x {_OP[elt[1]]} {elt[3][1]!r}" if elt[0] == "bin" else None
+
+
+def _invert_listcomp(expr, target: str, out_suffix: str) -> str | None:
+    """``M = [x - k for x in A]`` with ``A`` the target -> ``A = [x + k for x in M]`` (a shift the
+    inverse of the converter's). Only the iterated hparam inverts; the element must be a constant
+    shift of the loop var."""
+    elt, iter_var = expr[1], expr[2]
+    if iter_var != target:
+        return None
+    inv = _invert_elt(elt)
+    return f"[{_ser_loop(inv)} for x in {_meta(out_suffix)}]" if inv else None
+
+
 def _invert(expr, target: str, meta_of: dict, out_suffix: str) -> str | None:
     """Solve ``M = expr`` for the hparam ``target`` (M is written to metadata ``out_suffix``).
     Only a single binary op with the target as one operand and the other operand known inverts;
     the inverse of ``*`` is ``//``, of ``+``/``-`` the opposite, and a target on the right of a
-    ``-``/``/`` flips the order."""
+    ``-``/``/`` flips the order. A list comp inverts as a constant shift (see :func:`_invert_listcomp`)."""
+    if expr[0] == "listcomp":
+        return _invert_listcomp(expr, target, out_suffix)
     if expr[0] != "bin":
         return None
     _, op, left, right = expr
@@ -78,6 +105,8 @@ def _vars(expr) -> list:
         return [expr[1]]
     if expr[0] == "bin":
         return _vars(expr[2]) + _vars(expr[3])
+    if expr[0] == "listcomp":
+        return [expr[2]]  # the iterated hparam is the candidate
     return []
 
 
@@ -101,7 +130,7 @@ def derive(events: list) -> dict:
             meta_of.setdefault(expr[1], suffix)
     out: dict = {}
     for expr, suffix in writes:
-        if not expr or expr[0] != "bin" or not suffix:
+        if not expr or expr[0] not in ("bin", "listcomp") or not suffix:
             continue
         for target in _vars(expr):
             if target in meta_of:
@@ -110,3 +139,21 @@ def derive(events: list) -> dict:
             if inv:
                 out[target] = inv
     return out
+
+
+def derive_prefix(nodes: list) -> str | None:
+    """The wrapper prefix the converter's ``filter_tensors`` strips from every HF name (flow adds it
+    back as ``PREFIX``). Read off the repair nodes: the GGUF name is the HF name with one wrapper
+    segment removed (a dot-delimited segment, so a shared prefix like ``language``/``layers`` does not
+    confuse it). Nodes that are not a single-segment removal are a different kind of repair (the MTP
+    filter chain) and are skipped; the rest must agree on one segment, else it stays curated (None)."""
+    segs = set()
+    for n in nodes:
+        if n["kind"] != "repair":
+            continue
+        hf, gguf = n["context"]["hf"].split("."), n["context"]["gguf"].split(".")
+        for i in range(len(hf)):
+            if hf[:i] + hf[i + 1:] == gguf:
+                segs.add(hf[i] + ".")
+                break
+    return segs.pop() if len(segs) == 1 else None

@@ -19,7 +19,6 @@ MTP_SPLIT below carries the one fused projection the trace cannot name.
 from . import qwen35moe
 
 ARCH = "qwen4exp"
-MODEL_TYPE = "qwen4_moe"
 
 # module paths the file does not feed: the PLE embedding's per-head bookkeeping is config-backed
 # (the metadata states ple.layer_multipliers / head_offsets / head_vocab_sizes), not a weight
@@ -30,9 +29,6 @@ BACKED = ("ple.ple_embedding.layer_multipliers",
 # keys the GGUF cannot state, at HF's own defaults (mlx-vlm's dataclass requires them)
 DEFAULTS = {"output_gate_type": "sigmoid", "split_ngram_parts": 128, "indexer_kv_heads": 1,
             "rope_parameters": {"rope_type": "default"}}
-
-# a prefix the tree wants on every name (the text model lives under a wrapper)
-PREFIX = "language_model."
 
 # ops the generator cannot derive from the trace. The shared-expert gate is a 1-output Linear;
 # the real converter stores it flat (N,), which reshape_row lifts back to (1, N). The generator's
@@ -52,13 +48,12 @@ def _decoder_layers(m: dict, p: str) -> int:
 
 # keys that need arithmetic, not a lookup. num_hidden_layers and linear_num_value_heads are not
 # here: the generic builder already derives them (block_count minus nextn; ssm.time_step_rank is a
-# KEYS lookup). linear_value_head_dim is not here either: the generator derives it (§6.2, the
-# symbolic inversion of ssm.inner_size = vhd * nvh) into the JSON's DERIVED.
+# KEYS lookup). linear_value_head_dim and ple_layer_ids are not here either: the generator derives
+# them (§6.2 -- the symbolic inversion of ssm.inner_size = vhd * nvh, and the list-shift of
+# ple.layers = [i-1 for i in ple_layer_ids]) into the JSON's DERIVED.
 DERIVED = {
     # the only size an all-MoE checkpoint has for the dense FFN
     "intermediate_size": lambda m, p: m[f"{p}.expert_shared_feed_forward_length"],
-    # llama.cpp numbers the PLE layers from zero, mlx-vlm from one
-    "ple_layer_ids": lambda m, p: [int(x) + 1 for x in m[f"{p}.ple.layers"]],
     "ngram_vocab_size_base": lambda m, p: min(m[f"{p}.ple.head_vocab_sizes"]) - 1,
     "layer_types": lambda m, p: ["linear_attention" if r else "full_attention"
                                  for r in m[f"{p}.attention.recurrent_layers"]

@@ -63,9 +63,10 @@ def main() -> int:
     # config's keys let a find_hparam resolve to the candidate the config actually has.
     cfg = json.loads((synth_dir / "config.json").read_text())
     hparam_keys = set(cfg) | set(cfg.get("text_config", cfg))
+    nodes = ir.to_ir(rec.events, hparam_keys)
     compiled, failed = [], []
     try:
-        compiled, failed = compiler.compile_ir(ir.to_ir(rec.events, hparam_keys),
+        compiled, failed = compiler.compile_ir(nodes,
                                                collect_errors=args.collect_errors,
                                                merges=meta["merges"],
                                                tensor_names=meta["tensor_names"],
@@ -80,6 +81,13 @@ def main() -> int:
     derived = derive.derive(rec.events)
     if derived:
         rules.setdefault("DERIVED", {}).update(derived)
+    # the mlx-vlm module is the config's own model_type; the wrapper prefix is what the converter's
+    # filter_tensors strips (flow adds it back)
+    if cfg.get("model_type"):
+        rules["MODEL_TYPE"] = cfg["model_type"]
+    prefix = derive.derive_prefix(nodes)
+    if prefix:
+        rules["PREFIX"] = prefix
     if rules:
         print("rules: " + json.dumps(rules, sort_keys=True), file=sys.stderr)
     if args.rules:

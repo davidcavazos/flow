@@ -221,8 +221,11 @@
    ]
   },
   "DERIVED": {
-   "linear_value_head_dim": "(m[f\"{p}.ssm.inner_size\"] // m[f\"{p}.ssm.time_step_rank\"])"
-  }
+   "linear_value_head_dim": "(m[f\"{p}.ssm.inner_size\"] // m[f\"{p}.ssm.time_step_rank\"])",
+   "ple_layer_ids": "[x + 1 for x in m[f\"{p}.ple.layers\"]]"
+  },
+  "MODEL_TYPE": "qwen4_moe",
+  "PREFIX": "language_model."
  },
  "custom": "qwen4exp_custom.py"
 }

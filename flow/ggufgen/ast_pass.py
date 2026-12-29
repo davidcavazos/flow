@@ -81,14 +81,18 @@ def _var_keys(func: ast.AST, hparam_keys=None) -> dict:
     return out
 
 
-def _expr_of(node, env: dict):
+def _expr_of(node, env: dict, loop_var: str | None = None):
     """An AST value node -> an expression IR: ``("var", hparam)`` / ``("const", v)`` /
-    ``("bin", opname, l, r)`` / ``("opaque",)``. A local resolves through ``env`` (built by
-    :func:`_expr_env`); anything not a plain hparam read / constant / binary op is opaque -- the
-    symbolic inverter (§6.2) only works on the clean arithmetic, and opaque is its stop signal."""
+    ``("bin", opname, l, r)`` / ``("listcomp", elt, hparam)`` / ``("opaque",)``. A local resolves
+    through ``env`` (built by :func:`_expr_env`); inside a comprehension the loop variable is
+    ``("loopvar",)``. Anything not a plain hparam read / constant / binary op / simple list comp is
+    opaque -- the symbolic inverter (§6.2) only works on the clean arithmetic, and opaque is its
+    stop signal."""
     if isinstance(node, ast.Constant):
         return ("const", node.value)
     if isinstance(node, ast.Name):
+        if loop_var is not None and node.id == loop_var:
+            return ("loopvar",)
         return env.get(node.id, ("opaque",))
     if isinstance(node, ast.Subscript) and _is_hparams(node.value) \
             and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
@@ -99,10 +103,37 @@ def _expr_of(node, env: dict):
             and _is_hparams(node.func.value):
         return ("var", node.args[0].value)
     if isinstance(node, ast.BinOp):
-        left, right = _expr_of(node.left, env), _expr_of(node.right, env)
+        left, right = _expr_of(node.left, env, loop_var), _expr_of(node.right, env, loop_var)
         if left[0] != "opaque" and right[0] != "opaque":
             return ("bin", type(node.op).__name__, left, right)
+    if isinstance(node, ast.ListComp) and len(node.generators) == 1:
+        return _listcomp(node, env)
     return ("opaque",)
+
+
+def _listcomp(node, env):
+    """``[elt for var in hparam (or [])]`` -> ``("listcomp", elt, hparam)``; the loop var is a
+    binder (``("loopvar",)``), the iterated source must be a single hparam read."""
+    gen = node.generators[0]
+    if not isinstance(gen.target, ast.Name):
+        return ("opaque",)
+    it = _iter_var(gen.iter, env)
+    if it is None:
+        return ("opaque",)
+    elt = _expr_of(node.elt, env, loop_var=gen.target.id)
+    return ("listcomp", elt, it) if elt[0] != "opaque" else ("opaque",)
+
+
+def _iter_var(node, env):
+    """The hparam a comprehension iterates over, unwrapping a trailing ``or []``."""
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        for v in node.values:
+            r = _expr_of(v, env)
+            if r[0] == "var":
+                return r[1]
+        return None
+    r = _expr_of(node, env)
+    return r[1] if r[0] == "var" else None
 
 
 def _expr_env(func: ast.AST) -> dict:

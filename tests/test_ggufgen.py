@@ -47,21 +47,44 @@ def test_derive_inverts_computed_write_to_derived_expression():
          "location": "conversion/qwen.py:462"},
         {"kind": "writer", "method": "add_ssm_inner_size", "args": [1024], "kwargs": {},
          "location": "conversion/qwen.py:463"},
+        {"kind": "writer", "method": "add_ple_layers", "args": [[1]], "kwargs": {},
+         "location": "conversion/qwen4exp.py:145"},
     ]
     assert derive.derive(events) == {
-        "linear_value_head_dim": '(m[f"{p}.ssm.inner_size"] // m[f"{p}.ssm.time_step_rank"])'}
+        "linear_value_head_dim": '(m[f"{p}.ssm.inner_size"] // m[f"{p}.ssm.time_step_rank"])',
+        # the list-shift: ple.layers = [i-1 for i in ple_layer_ids] -> ple_layer_ids = [x+1 for x in ...]
+        "ple_layer_ids": '[x + 1 for x in m[f"{p}.ple.layers"]]'}
 
 
 def test_derive_leaves_ambiguous_and_opaque_writes_alone():
     # a computed write whose other operand is not a known metadata key does not invert (ambiguous),
-    # and an opaque expression (a list comprehension) is skipped entirely
+    # and an opaque expression (a list comp + concat) is skipped entirely
     events = [
         {"kind": "writer", "method": "add_ssm_inner_size", "args": [1024], "kwargs": {},
          "location": "conversion/qwen.py:463"},   # no KEYS write fired: other operand unknown
-        {"kind": "writer", "method": "add_ple_layers", "args": [[1]], "kwargs": {},
-         "location": "conversion/qwen4exp.py:145"},  # opaque (ListComp)
+        {"kind": "writer", "method": "add_recurrent_layers", "args": [[True]], "kwargs": {},
+         "location": "conversion/qwen.py:470"},  # opaque (ListComp + concat)
     ]
     assert derive.derive(events) == {}
+
+
+def test_derive_prefix_reads_the_stripped_wrapper_segment():
+    # the converter's filter_tensors strips the wrapper (model.language_model.X -> model.X); the
+    # removed segment is flow's PREFIX. A repair that is not a single-segment removal (the MTP
+    # filter chain) is skipped, not treated as a prefix.
+    nodes = [
+        {"kind": "repair", "location": "a.py:1", "context": {
+            "hf": "model.language_model.embed_tokens.weight", "gguf": "model.embed_tokens.weight"}},
+        {"kind": "repair", "location": "a.py:2", "context": {
+            "hf": "model.language_model.layers.0.x.weight", "gguf": "model.layers.0.x.weight"}},
+        {"kind": "repair", "location": "a.py:3", "context": {
+            "hf": "mtp.fc_embedding.weight", "gguf": "model.layers.40.nextn_fc_embedding.weight"}},
+    ]
+    assert derive.derive_prefix(nodes) == "language_model."
+    # inconsistent wrapper segments -> not a clean prefix
+    bad = nodes[:2] + [{"kind": "repair", "location": "a.py:4", "context": {
+        "hf": "model.other.layers.0.x.weight", "gguf": "model.layers.0.x.weight"}}]
+    assert derive.derive_prefix(bad) is None
 
 
 def test_ast_pass_links_qwen4exp_writers_to_hparams():
