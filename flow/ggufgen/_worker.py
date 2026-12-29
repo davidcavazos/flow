@@ -20,6 +20,7 @@ import errors  # noqa: E402
 import ir  # noqa: E402
 import report  # noqa: E402
 import resolve  # noqa: E402
+import rows  # noqa: E402
 import synth  # noqa: E402
 
 
@@ -78,7 +79,7 @@ def main() -> int:
         for key, value in fragment.items():
             rules.setdefault(key, {}).update(value)
     # §6.2: the computed metadata writes that invert cleanly become DERIVED expressions
-    derived = derive.derive(rec.events)
+    derived = derive.derive(rec.events, cfg)
     if derived:
         rules.setdefault("DERIVED", {}).update(derived)
     # the mlx-vlm module is the config's own model_type; the wrapper prefix is what the converter's
@@ -88,6 +89,13 @@ def main() -> int:
     prefix = derive.derive_prefix(nodes)
     if prefix:
         rules["PREFIX"] = prefix
+    # SPLIT landings need their source row counts. Fit them from weightless shape probes, but only
+    # emit expressions for config keys flow can reconstruct from the generated rules.
+    available = set(rules.get("KEYS", {})) | set(rules.get("DERIVED", {}))
+    split_rows = rows.derive_split_rows(rec.events, cfg, inventory, meta["merges"],
+                                        meta["tensor_names"], synth._inventory, available)
+    if split_rows:
+        rules["SPLIT_ROWS"] = split_rows
     if rules:
         print("rules: " + json.dumps(rules, sort_keys=True), file=sys.stderr)
     if args.rules:

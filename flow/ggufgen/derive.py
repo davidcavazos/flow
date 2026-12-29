@@ -4,8 +4,8 @@ expressions (a config key as arithmetic over the metadata).
 The converter writes ``metadata = f(hparams)``; flow wants ``config_key = g(metadata)``. The hparam
 name *is* the config key, so inverting a write gives the derivation. Only the clean arithmetic
 inverts: a single binary op whose other operand is a known metadata key (a ``KEYS`` lookup) or a
-constant. A list comprehension, a dict build, or a multi-term expression is opaque and stays
-curated -- the inverter's job is the few keys that fall out, not a general solver.
+constant. Other list/dict expressions stay curated except for two closed-form compositions:
+recurrent layer labels and default interleaved rope metadata.
 
 The writer events that fired (the trace) pick the writes; the AST gives each write's expression and
 metadata suffix; ``KEYS`` (the direct-var writes) give the hparam -> metadata map the inversion
@@ -110,7 +110,7 @@ def _vars(expr) -> list:
     return []
 
 
-def derive(events: list) -> dict:
+def derive(events: list, config: dict | None = None) -> dict:
     """``{config_key: expression_string}`` for the DERIVED keys invertible from the writes that
     fired. A key already a ``KEYS`` entry (a direct lookup) is left to the generic path."""
     add_x = ast_pass.index_add_x()
@@ -138,6 +138,31 @@ def derive(events: list) -> dict:
             inv = _invert(expr, target, meta_of, suffix)
             if inv:
                 out[target] = inv
+    if config is not None:
+        section = config.get("text_config", config)
+        layer_types = section.get("layer_types")
+        if ("add_recurrent_layers" in fired.values() and isinstance(layer_types, list)
+                and all(isinstance(x, str) for x in layer_types)
+                and set(layer_types) <= {"linear_attention", "full_attention"}):
+            # The converter appends full-attention entries for MTP layers. Flow wants the decoder
+            # labels only, so drop those entries using nextn_predict_layers.
+            out["layer_types"] = (
+                '["linear_attention" if r else "full_attention" for r in '
+                'm[f"{p}.attention.recurrent_layers"][:m[f"{p}.block_count"] - '
+                'm.get(f"{p}.nextn_predict_layers", 0)]]'
+            )
+        rope = section.get("rope_parameters")
+        suffixes = {writer_keys.get(method) for method in fired.values()}
+        rope_keys = {"rope.freq_base", "rope.dimension_sections", "rope.dimension_count",
+                     "attention.key_length"}
+        if (isinstance(rope, dict) and rope.get("rope_type", "default") == "default"
+                and rope.get("mrope_interleaved") is True and rope_keys <= suffixes):
+            out["rope_parameters"] = (
+                '{"rope_type": "default", "rope_theta": m[f"{p}.rope.freq_base"], '
+                '"mrope_section": [s for s in m[f"{p}.rope.dimension_sections"] if s], '
+                '"partial_rotary_factor": m[f"{p}.rope.dimension_count"] / '
+                'm[f"{p}.attention.key_length"]}'
+            )
     return out
 
 

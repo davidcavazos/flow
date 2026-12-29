@@ -1,8 +1,8 @@
 """``flow generate-gguf-arch HF_MODEL`` -- derive the GGUF arch rules by instrumenting the
 vendored llama.cpp converter on a synthetic, weightless checkpoint.
 
-Phase 0: no compiler yet. The run produces a raw trace (``--trace``); the JSON rule file and the
-``--check`` / ``--sweep`` verification land in later phases.
+The worker runs in a separate interpreter so the vendored gguf-py wins over an installed gguf.
+With OUTPUT_FILE, the complete generated JSON is written from the worker's rules.
 """
 
 import json
@@ -17,7 +17,7 @@ WORKER = Path(__file__).resolve().parents[2] / "flow" / "ggufgen" / "_worker.py"
 def add(sub, name):
     p = sub.add_parser(name, help="derive GGUF arch rules from the converter (phase 0: trace only)")
     p.add_argument("model", help="local directory, HF repo id, or HF URL")
-    p.add_argument("output", nargs="?", help="where to write the JSON (not yet implemented)")
+    p.add_argument("output", nargs="?", help="where to write the complete generated JSON")
     p.add_argument("--arch", help="override the detected GGUF arch string")
     p.add_argument("--outtype", choices=["f32", "f16", "bf16"], default="bf16")
     p.add_argument("--shrink", type=int, default=8, help="width-shrink divisor for the synthetic config")
@@ -47,6 +47,19 @@ def run(args) -> int:
     if args.verbose:
         cmd.append("--verbose")
     # the worker runs in its own interpreter: the vendored gguf-py must win over the installed one
+    if args.output and not args.check and not args.emit_custom:
+        from flow.formats.gguf import models
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+            rules_path = tmp.name
+        cmd += ["--rules", rules_path, "--collect-errors"]
+        rc = subprocess.run(cmd).returncode
+        data = json.loads(Path(rules_path).read_text())
+        custom = Path(models.__file__).parent / f"{data['arch']}_custom.py"
+        if custom.exists():
+            data["custom"] = custom.name
+        Path(args.output).write_text(json.dumps(data, indent=1))
+        print(f"wrote {args.output}", file=sys.stderr)
+        return rc
     if args.emit_custom:
         from flow.formats.gguf import models
         from flow.ggufgen import emit

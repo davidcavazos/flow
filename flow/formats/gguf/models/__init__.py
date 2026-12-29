@@ -14,9 +14,9 @@ optional:
 ``OPS`` / ``REORDER`` / ``SWAP`` / ``FUSED``
     What the loader does to a tensor's bytes on the way in: a layout op, the converter's row
     permutation, the rope interleaving to undo, and the file tensors stacked into one module.
-``SPLIT`` / ``split_rows`` / ``split_axis`` / ``shard_table``
-    The reverse of ``FUSED``: a stacked tensor cut into its landings, and a flat table cut into the
-    row shards the tree keeps it in.
+``SPLIT`` / ``SPLIT_ROWS`` / ``split_rows`` / ``split_axis`` / ``shard_table``
+    The reverse of ``FUSED``: a stacked tensor cut into its landings, their config expressions for
+    row counts, and a flat table cut into the row shards the tree keeps it in.
 ``MODEL_TYPE``
     The mlx-vlm module to build, when the config's own name is not one.
 ``CHECKPOINTS`` / ``CHECKPOINT_CLOSE``
@@ -54,6 +54,19 @@ def _derived_lambda(expr: str):
     return fn
 
 
+def _split_rows_lambda(expressions: dict):
+    """Generated row expressions -> the existing ``split_rows(suffix, config)`` interface."""
+    codes = {suffix: compile(expr, "<split-rows>", "eval")
+             for suffix, expr in expressions.items()}
+
+    def split_rows(suffix, config):
+        code = codes.get(suffix)
+        if code is None:
+            return 0
+        return eval(code, {"__builtins__": {}}, {"c": config})
+    return split_rows
+
+
 def get(arch: str):
     """The module (or namespace) for an architecture, or None when the directory has nothing for
     it. Loaded on first use, one architecture at a time: a file that fails to import breaks its own
@@ -77,6 +90,9 @@ def _load(arch: str, directory: Path | None = None):
         if isinstance(derived, dict):
             setattr(namespace, "DERIVED",
                     {k: _derived_lambda(v) if isinstance(v, str) else v for k, v in derived.items()})
+        split_rows = rules.get("SPLIT_ROWS")
+        if isinstance(split_rows, dict):
+            setattr(namespace, "split_rows", _split_rows_lambda(split_rows))
         if data.get("custom"):
             custom = importlib.import_module(f"{__name__}.{data['custom'][:-3]}")
             for name in dir(custom):

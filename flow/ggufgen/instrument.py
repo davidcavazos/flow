@@ -295,7 +295,7 @@ def install_merge_tracking(model, rec: Recorder) -> None:
             added = (a - b) if key in model._merge_parts else (set(range(n_parts[key[1]])) - b)
             for idx in sorted(added):
                 rec.add("buffer", name=hf, bid=bid, merged=key[1].name, idx=idx,
-                        location=_loc())
+                        shape=list(data.shape), location=_loc())
 
     model._merge_shared_input = _merge_shared_input
 

@@ -1,9 +1,9 @@
 """qwen4exp custom rules -- the flow-side facts the generator cannot derive.
 
 The JSON (qwen4exp.json, from `flow generate-gguf-arch`) carries the derived rules: NAME_MAP,
-ROOT_MAP, OPS, KEYS, SPLIT, FUSED, REORDER. This module carries what the trace cannot state: the
-config arithmetic (DERIVED), the defaults mlx-vlm's dataclass requires, the PLE shard table, the
-MTP drafter's mapping, and the checkpoint marker.
+ROOT_MAP, OPS, KEYS, SPLIT, SPLIT_ROWS, FUSED, REORDER. This module carries what the trace cannot
+state: the remaining config arithmetic (DERIVED), the defaults mlx-vlm's dataclass requires, the
+PLE shard table, the MTP drafter's mapping, and the checkpoint marker.
 
 The NAME_MAP targets are the tree's own spellings, not HF's. mlx-vlm's ``sanitize`` does NOT do the
 expert hop for these keys: it renames ``model.language_model.layers.N.mlp.experts.*`` (the HF
@@ -41,31 +41,15 @@ OPS = {".ffn_gate_inp_shexp.weight": ("reshape_row",)}
 CHECKPOINT_CLOSE = qwen35moe.CHECKPOINT_CLOSE
 
 
-def _decoder_layers(m: dict, p: str) -> int:
-    """block_count counts the MTP/nextn blocks too; the decoder stack is everything before them."""
-    return m[f"{p}.block_count"] - m.get(f"{p}.nextn_predict_layers", 0)
-
-
-# keys that need arithmetic, not a lookup. num_hidden_layers and linear_num_value_heads are not
-# here: the generic builder already derives them (block_count minus nextn; ssm.time_step_rank is a
-# KEYS lookup). linear_value_head_dim and ple_layer_ids are not here either: the generator derives
-# them (§6.2 -- the symbolic inversion of ssm.inner_size = vhd * nvh, and the list-shift of
-# ple.layers = [i-1 for i in ple_layer_ids]) into the JSON's DERIVED.
+# Remaining keys need flow-specific composition; converter-derivable keys are in the JSON.
 DERIVED = {
     # the only size an all-MoE checkpoint has for the dense FFN
     "intermediate_size": lambda m, p: m[f"{p}.expert_shared_feed_forward_length"],
     "ngram_vocab_size_base": lambda m, p: min(m[f"{p}.ple.head_vocab_sizes"]) - 1,
-    "layer_types": lambda m, p: ["linear_attention" if r else "full_attention"
-                                 for r in m[f"{p}.attention.recurrent_layers"]
-                                 [:_decoder_layers(m, p)]],
     "ple_embed_dim": lambda m, p: m[f"{p}.embedding_length_per_layer_input"] \
         * m[f"{p}.ple.heads_per_ngram"] * (m[f"{p}.ple.ngram_size"] - 1),
     "indexer_compress_ratio": lambda m, p: next((c for c in m[f"{p}.attention.compress_ratios"]
                                                  if c), 4),
-    "rope_parameters": lambda m, p: {
-        "rope_type": "default", "rope_theta": m[f"{p}.rope.freq_base"],
-        "mrope_section": [s for s in m[f"{p}.rope.dimension_sections"] if s],
-        "partial_rotary_factor": m[f"{p}.rope.dimension_count"] / m[f"{p}.attention.key_length"]},
 }
 
 
@@ -97,17 +81,3 @@ def shard_table(name, shape, metadata, config):
     base, rem = divmod(int(shape[0]), parts)
     return [(f"model.layers.{layer}.ple.ple_embedding.ngram_embedding.shards.{j}.weight",
              base + (1 if j < rem else 0)) for j in range(parts)]
-
-
-def split_rows(suffix: str, config: dict) -> int:
-    """How many rows of a stacked tensor one landing takes -- the landing's own row count."""
-    key = config["linear_key_head_dim"] * config["linear_num_key_heads"]
-    value = config["linear_value_head_dim"] * config["linear_num_value_heads"]
-    heads = config["linear_num_value_heads"]
-    return {".attn_qkv.weight": 2 * key + value,          # q | k | v
-            ".attn_gate.weight": value,                   # the output gate
-            ".ssm_beta.weight": heads, ".ssm_alpha.weight": heads,
-            ".hc_attn_down.weight": config["hc_lowrank"],
-            ".hc_ffn_down.weight": config["hc_lowrank"],
-            ".hc_attn_inject.weight": config["hc_count"],
-            ".hc_ffn_inject.weight": config["hc_count"]}[suffix]

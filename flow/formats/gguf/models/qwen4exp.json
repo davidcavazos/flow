@@ -222,10 +222,31 @@
   },
   "DERIVED": {
    "linear_value_head_dim": "(m[f\"{p}.ssm.inner_size\"] // m[f\"{p}.ssm.time_step_rank\"])",
-   "ple_layer_ids": "[x + 1 for x in m[f\"{p}.ple.layers\"]]"
+   "ple_layer_ids": "[x + 1 for x in m[f\"{p}.ple.layers\"]]",
+   "layer_types": "[\"linear_attention\" if r else \"full_attention\" for r in m[f\"{p}.attention.recurrent_layers\"][:m[f\"{p}.block_count\"] - m.get(f\"{p}.nextn_predict_layers\", 0)]]",
+   "rope_parameters": "{\"rope_type\": \"default\", \"rope_theta\": m[f\"{p}.rope.freq_base\"], \"mrope_section\": [s for s in m[f\"{p}.rope.dimension_sections\"] if s], \"partial_rotary_factor\": m[f\"{p}.rope.dimension_count\"] / m[f\"{p}.attention.key_length\"]}"
   },
   "MODEL_TYPE": "qwen4_moe",
-  "PREFIX": "language_model."
+  "PREFIX": "language_model.",
+  "SPLIT_ROWS": {
+   ".attn_qkv.weight": "(2 * c[\"linear_key_head_dim\"] * c[\"linear_num_key_heads\"]) + c[\"linear_num_value_heads\"] * c[\"linear_value_head_dim\"]",
+   ".attn_gate.weight": "c[\"linear_num_value_heads\"] * c[\"linear_value_head_dim\"]",
+   ".ssm_beta.weight": "c[\"linear_num_value_heads\"]",
+   ".ssm_alpha.weight": "c[\"linear_num_value_heads\"]",
+   ".hc_attn_down.weight": "c[\"hc_lowrank\"]",
+   ".hc_attn_inject.weight": "c[\"hc_count\"]",
+   ".hc_ffn_down.weight": "c[\"hc_lowrank\"]",
+   ".hc_ffn_inject.weight": "c[\"hc_count\"]"
+  }
+ },
+ "error_summary": {
+  "categories": {
+   "UnknownWriterMethod": 39,
+   "UnknownTorchOp": 1
+  },
+  "ops": {
+   "aten.cat.default": 1
+  }
  },
  "custom": "qwen4exp_custom.py"
 }

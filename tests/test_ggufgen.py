@@ -56,6 +56,37 @@ def test_derive_inverts_computed_write_to_derived_expression():
         "ple_layer_ids": '[x + 1 for x in m[f"{p}.ple.layers"]]'}
 
 
+def test_derive_layer_types_from_recurrent_metadata():
+    events = [{"kind": "writer", "method": "add_recurrent_layers", "args": [[True, False, False]],
+               "kwargs": {}, "location": "conversion/qwen.py:470"}]
+    config = {"text_config": {"layer_types": ["linear_attention", "full_attention"]}}
+    got = derive.derive(events, config)
+    metadata = {"qwen4exp.attention.recurrent_layers": [True, False, False],
+                "qwen4exp.block_count": 3, "qwen4exp.nextn_predict_layers": 1}
+    assert eval(got["layer_types"], {"__builtins__": {}},
+                {"m": metadata, "p": "qwen4exp"}) == ["linear_attention", "full_attention"]
+
+
+def test_derive_default_mrope_from_metadata():
+    events = [
+        {"kind": "writer", "method": "add_rope_dimension_sections", "location": "conversion/base.py:2084"},
+        {"kind": "writer", "method": "add_rope_freq_base", "location": "conversion/base.py:2088"},
+        {"kind": "writer", "method": "add_key_length", "location": "conversion/base.py:2132"},
+        {"kind": "writer", "method": "add_rope_dimension_count", "location": "conversion/qwen.py:474"},
+    ]
+    config = {"text_config": {"rope_parameters": {
+        "rope_type": "default", "mrope_interleaved": True, "mrope_section": [1, 1, 2]}}}
+    got = derive.derive(events, config)
+    metadata = {"qwen4exp.rope.freq_base": 10000000,
+                "qwen4exp.rope.dimension_sections": [1, 1, 2, 0],
+                "qwen4exp.rope.dimension_count": 8,
+                "qwen4exp.attention.key_length": 32}
+    assert eval(got["rope_parameters"], {"__builtins__": {}},
+                {"m": metadata, "p": "qwen4exp"}) == {
+                    "rope_type": "default", "rope_theta": 10000000,
+                    "mrope_section": [1, 1, 2], "partial_rotary_factor": 0.25}
+
+
 def test_derive_leaves_ambiguous_and_opaque_writes_alone():
     # a computed write whose other operand is not a known metadata key does not invert (ambiguous),
     # and an opaque expression (a list comp + concat) is skipped entirely
