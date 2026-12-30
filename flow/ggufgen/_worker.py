@@ -115,8 +115,10 @@ def main() -> int:
     # §6.2: the computed metadata writes that invert cleanly become DERIVED expressions
     derived = derive.derive(rec.events, cfg)
     derived.update(derive.tree_derived(rec.events, cfg, tree_paths))
-    if tree_defaults:
-        rules["DEFAULTS"] = tree_defaults
+    defaults = derive.engine_defaults(cfg)
+    defaults.update(tree_defaults)
+    if defaults:
+        rules.setdefault("DEFAULTS", {}).update(defaults)
     if derived:
         rules.setdefault("DERIVED", {}).update(derived)
     if not tree_ok:

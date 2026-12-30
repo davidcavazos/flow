@@ -168,6 +168,31 @@ def derive(events: list, config: dict | None = None) -> dict:
     return out
 
 
+def engine_defaults(config: dict) -> dict:
+    """Return the llama.cpp-compatible defaults for config fields GGUF does not state.
+
+    Explicit HF/metadata values are applied later by ``config.build`` and win over these defaults.
+    The qwen4 converter gets 512 PLE parts from its HF config default when the checkpoint omits the
+    field; its C++ graph uses sigmoid for the output gate. The converter/C++ RoPE fallback is
+    default type, theta 10000, partial factor 0.25, and the usual interleaved sections.
+    """
+    section = config.get("text_config", config)
+    model_type = config.get("model_type") or section.get("model_type", "")
+    if model_type in {"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"}:
+        return {
+            "output_gate_type": "sigmoid",
+            "split_ngram_parts": 512,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.25,
+                "mrope_section": [11, 11, 10],
+            },
+        }
+    # Other architectures can add their own llama.cpp-compatible branches here.
+    return {}
+
+
 def tree_derived(events: list, config: dict, tree_paths: dict) -> dict:
     """Derive composed config rules only when the target tree supports them.
 

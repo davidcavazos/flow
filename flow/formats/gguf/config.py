@@ -8,9 +8,11 @@ shape, the vocabulary and the special tokens for any architecture. What only one
 ``KEYS`` (a direct lookup), ``DERIVED`` (arithmetic), ``DEFAULTS`` (what the file cannot state) and
 ``fix_config`` (a correction no table expresses); :func:`build` folds them in.
 
-Everything the file states about the model's shape is set even where it matches a default, since a
-default is one checkpoint's value and would silently apply to another.
+Explicit metadata/HF values always win. ``DEFAULTS`` are engine-compatible fallbacks for fields the
+file does not state; they are not copied from a particular checkpoint.
 """
+
+import copy
 
 from . import models
 
@@ -57,7 +59,12 @@ def build(arch: str, metadata: dict, spec) -> tuple[dict, str, list]:
             if value is not None:
                 config[hf] = value
         for hf, value in getattr(module, "DEFAULTS", {}).items():
-            config.setdefault(hf, value)
+            if hf not in config:
+                config[hf] = copy.deepcopy(value)
+            elif isinstance(value, dict) and isinstance(config[hf], dict):
+                # Fill missing engine defaults without overwriting explicit HF/metadata fields.
+                for key, default in value.items():
+                    config[hf].setdefault(key, copy.deepcopy(default))
     # a float32 metadata value round-trips as 9.999999974752427e-07 for 1e-06, and an epsilon
     # that is not the one the checkpoint was trained with is not the same norm
     for key in ("rms_norm_eps",):

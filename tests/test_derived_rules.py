@@ -65,6 +65,38 @@ def test_tree_defaults_require_validation_not_just_a_dataclass_value():
     assert tree._invariant_defaults(Config()) == {"indexer_kv_heads": 1}
 
 
+def test_engine_defaults_are_architecture_specific():
+    defaults = derive.engine_defaults({"model_type": "qwen4_moe"})
+    assert defaults["output_gate_type"] == "sigmoid"
+    assert defaults["split_ngram_parts"] == 512
+    assert defaults["rope_parameters"] == {
+        "rope_type": "default", "rope_theta": 10000.0,
+        "partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10]}
+    assert derive.engine_defaults({"model_type": "llama"}) == {}
+
+
+def test_explicit_values_override_engine_defaults(monkeypatch):
+    from flow.formats.gguf import config as gguf_config
+
+    module = SimpleNamespace(
+        KEYS={"output_gate_type": "output_gate_type", "split_ngram_parts": "split_ngram_parts"},
+        DEFAULTS=derive.engine_defaults({"model_type": "qwen4_moe"}),
+        DERIVED={"rope_parameters": lambda m, p: {"rope_type": "yarn", "rope_theta": 123.0}},
+    )
+    monkeypatch.setattr(models, "get", lambda _arch: module)
+    metadata = {"fakearch.output_gate_type": "silu", "fakearch.split_ngram_parts": 7,
+                "tokenizer.ggml.tokens": [1]}
+    config, _source, gaps = gguf_config.build(
+        "fakearch", metadata, SimpleNamespace(tensors={}))
+    assert not gaps
+    assert config["output_gate_type"] == "silu"
+    assert config["split_ngram_parts"] == 7
+    assert config["rope_parameters"]["rope_type"] == "yarn"
+    assert config["rope_parameters"]["rope_theta"] == 123.0
+    assert config["rope_parameters"]["partial_rotary_factor"] == 0.25
+    assert config["rope_parameters"]["mrope_section"] == [11, 11, 10]
+
+
 def test_tree_derived_rules_are_conditional_on_tree_and_writes():
     events = [
         {"kind": "writer", "method": "add_expert_shared_feed_forward_length"},
